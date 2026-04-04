@@ -256,7 +256,7 @@ class GitHubClient:
         date_end: str,
     ) -> List[MacroTargetData]:
         """Search for Macro-Targets (grant programs, ecosystem funds) directly."""
-        keywords = '"Grant Program" OR "Ecosystem Fund" OR "Paid Contributors" OR "Bounty"'
+        keywords = '"Grant Program" OR "Ecosystem Fund" OR "Paid Contributors" OR "Bounty" OR "Help Wanted" OR "Good First Issue" OR "Contribute"'
         pages_to_fetch = max(1, self._config.max_search_pages)
         
         all_macros = []

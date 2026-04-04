@@ -208,6 +208,7 @@ class Scanner:
         # Pending AI targets (Language-agnostic multi-batching)
         self._ai_pending_queue: List[Union[IssueContext, MacroTargetData]] = []
         self._ai_pending_tokens: int = 0
+        self._start_time: float = time.time()
         
         self._migrate_legacy_target_json()
 
@@ -230,11 +231,21 @@ class Scanner:
             issues = []
             repos = []
             
+            # Legacy items usually lacked entry_type, or were strictly issue/repo.
+            # If the file is all "friendly", it's the new sink, so do not migrate.
+            has_legacy_items = False
             for item in data:
-                if item.get("entry_type") == "issue":
+                e_type = item.get("entry_type")
+                if e_type == "issue" or e_type is None:
                     issues.append(item)
-                else:
+                    has_legacy_items = True
+                elif e_type == "repo":
                     repos.append(item)
+                    has_legacy_items = True
+                    
+            if not has_legacy_items:
+                logger.debug("target.json appears to be a pure Tier 3 sink or empty. Skipping migration.")
+                return
                     
             if issues:
                 issue_out = Path(self._config.resolved_issue_path)
@@ -317,6 +328,8 @@ class Scanner:
                 "Amnesia guard: skipping sink downgrade for %s (%s → %s)",
                 url, prev_sink, sink,
             )
+            self._scanned_history[url]["updated_at"] = updated_at
+            self._save_scanned_history()
             return
 
         # Bounty cancellation detection
@@ -468,9 +481,10 @@ class Scanner:
                         auth_passed, auth_reason = ctx.issue.passes_authority_filters()
                         if not auth_passed:
                             stats["authority_rejected"] += 1
-                            logger.info("Authority gate rejected %s: %s", ctx.issue.issue_url, auth_reason)
-                            self._record_scanned_target(ctx.issue.issue_url, "unknown", ctx.issue.updated_at or "")
-                            continue
+                            logger.info("Authority gate rejected %s: %s (Flagging unpaid, passing to AI for friendliness)", ctx.issue.issue_url, auth_reason)
+                            ctx.issue._force_unpaid = True
+                        else:
+                            ctx.issue._force_unpaid = False
 
                         mixed_contexts.append(ctx)
 
@@ -484,9 +498,20 @@ class Scanner:
                     self._ai_pending_tokens += tokens
                     
                 # Process if we've accumulated enough mixed-language targets
+                is_warmup = (time.time() - self._start_time) < 1800
+                should_flush_early = is_warmup and len(self._ai_pending_queue) >= 5
+
                 if self._ai_pending_tokens >= 45000:
                     logger.info("Language-agnostic token pool reached %d. Flushing batch...", self._ai_pending_tokens)
                     self._flush_ai_queue(qualified_entries, stats, force=False)
+                elif should_flush_early:
+                    logger.info("Warm-up phase: flushing AI queue early (%d targets).", len(self._ai_pending_queue))
+                    self._flush_ai_queue(qualified_entries, stats, force=True)
+                
+                # End of shard persistent forcing
+                if self._ai_pending_queue:
+                    logger.info("End of shard. Force flushing %d tokens.", self._ai_pending_tokens)
+                    self._flush_ai_queue(qualified_entries, stats, force=True)
 
         finally:
             self._flush_ai_queue(qualified_entries, stats, force=True)
@@ -572,6 +597,9 @@ class Scanner:
 
                     updated = ctx.issue.updated_at if isinstance(ctx, IssueContext) else ctx.updated_at
                     is_issue_ctx = isinstance(ctx, IssueContext)
+                    
+                    if is_issue_ctx and getattr(ctx.issue, "_force_unpaid", False):
+                        verdict.is_paid_bounty = False
 
                     # ── TIER 1: Paid Issue Bounty ─────────────────────────────
                     # If money is confirmed → route to target_issue.json. Friendliness irrelevant.
@@ -619,6 +647,17 @@ class Scanner:
                     # ── TIER 3: Friendly Training Ground ─────────────────────
                     # No money → STRICT filter. Only high-quality welcoming repos pass.
                     elif not verdict.is_paid_bounty:
+                        # ── PRIORITY GUARD ──
+                        # If a URL has already been written to target_issue.json or target_repo.json
+                        # it will never be moved to target_friendly.json in subsequent scans.
+                        prev_sink = self._scanned_history.get(url, {}).get("sink", "friendly")
+                        if prev_sink in ("issue", "repo"):
+                            logger.info(
+                                "🛡️ [PRIORITY GUARD] Preventing downgrade of %s to friendly (was %s).",
+                                url, prev_sink
+                            )
+                            continue
+
                         min_score = self._config.min_friendly_score
                         if verdict.friendliness_score >= min_score:
                             self._record_scanned_target(

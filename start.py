@@ -70,6 +70,7 @@ stats = {
     "status": "Starting...",
     "current_shard": "Locating Shard...",
     "hot_repos": [],
+    "known_issue_prices": {},
 }
 
 last_mtime = {"target": 0.0, "history": 0.0, "state": 0.0}
@@ -148,8 +149,8 @@ def update_stats() -> None:
                     else:
                         suspected_count += 1
 
-                # Track hot repos (issues only — repos are ecosystem-level)
-                if item.get("entry_type") == "issue":
+                # Track hot repos and hot target price changes
+                if is_issue:
                     repo_url = item.get("repo_url", "unknown")
                     if repo_url not in repo_counts:
                         repo_counts[repo_url] = {"count": 0, "usd": 0.0, "verified": 0}
@@ -157,6 +158,18 @@ def update_stats() -> None:
                     repo_counts[repo_url]["usd"] += usd
                     if vstatus == VERIFICATION_VERIFIED:
                         repo_counts[repo_url]["verified"] += 1
+
+                    # ── HOT TARGET PRICE CHANGE DETECTION ──
+                    issue_url = item.get("issue_url", "")
+                    if issue_url:
+                        prev_usd = stats.get("known_issue_prices", {}).get(issue_url)
+                        if prev_usd is not None and prev_usd != usd and usd > 0:
+                            if usd > prev_usd:
+                                log_queue.append(f"🚨 [bold red]HOT TARGET[/bold red]: Bounty increased from ${prev_usd:,.0f} to ${usd:,.0f} at {issue_url}")
+                            else:
+                                log_queue.append(f"🚨 [bold yellow]HOT TARGET[/bold yellow]: Bounty decreased from ${prev_usd:,.0f} to ${usd:,.0f} at {issue_url}")
+                        
+                        stats["known_issue_prices"][issue_url] = usd
 
             stats["verified_usd"] = verified_usd
             stats["potential_usd"] = potential_usd
@@ -317,8 +330,8 @@ def update_layout(layout: Layout) -> None:
     )
     table.add_row(
         "Data Storage",
-        f"[dim]{config.target_issue_file} / {config.target_repo_file} / {config.target_friendly_file}[/dim]",
-        f"[dim]{history_file}[/dim]",
+        f"Dir: {Path(config.output_dir).absolute()}\n[dim]{config.target_issue_file} / {config.target_repo_file} / {config.target_friendly_file}[/dim]",
+        f"[dim]{history_file.name}[/dim]",
     )
 
     header_panel = Panel(

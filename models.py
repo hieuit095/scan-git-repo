@@ -62,8 +62,8 @@ class ScanConfig(BaseModel):
     output_dir: str = Field(default=".")
     target_issue_file: str = Field(default="target_issue.json")
     target_repo_file: str = Field(default="target_repo.json")
-    target_friendly_file: str = Field(default="target.json")
-    min_friendly_score: float = Field(default=7.0, ge=1.0, le=10.0)
+    target_friendly_file: str = Field(default="target_friendly.json")
+    min_friendly_score: float = Field(default=6.0, ge=1.0, le=10.0)
     dry_run: bool = Field(default=False)
     verbose: bool = Field(default=False)
     daemon_mode: bool = Field(default=False)
@@ -142,8 +142,8 @@ class ScanConfig(BaseModel):
             "output_dir": os.getenv("SCAN_OUTPUT_DIR", "."),
             "target_issue_file": os.getenv("TARGET_ISSUE_FILE", "target_issue.json"),
             "target_repo_file": os.getenv("TARGET_REPO_FILE", "target_repo.json"),
-            "target_friendly_file": os.getenv("TARGET_FRIENDLY_FILE", "target.json"),
-            "min_friendly_score": float(os.getenv("MIN_FRIENDLY_SCORE", "7.0")),
+            "target_friendly_file": os.getenv("TARGET_FRIENDLY_FILE", "target_friendly.json"),
+            "min_friendly_score": float(os.getenv("MIN_FRIENDLY_SCORE", "6.0")),
             "daemon_mode": os.getenv("DAEMON_MODE", "false").lower() == "true",
             "daemon_sleep_minutes": int(os.getenv("DAEMON_SLEEP_MINUTES", "15")),
             "max_split_depth": int(os.getenv("MAX_SPLIT_DEPTH", "3")),
@@ -371,7 +371,7 @@ class MacroTargetData(BaseModel):
         return max(1, min(10, score))
 
     def passes_hard_filters(self) -> tuple[bool, str]:
-        if self.repo_value_score < 4:
+        if self.repo_value_score < 2:
             return False, f"Repo value score too low ({self.repo_value_score}/10)"
         if self.merge_rate < 0.15:
             return False, f"Merge rate too low ({self.merge_rate:.2f})"
