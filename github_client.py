@@ -104,6 +104,7 @@ query IssueContext($owner: String!, $name: String!, $number: Int!) {
     }
     issue(number: $number) {
       body
+      updatedAt
       comments(first: 15, orderBy: {field: UPDATED_AT, direction: ASC}) {
         nodes {
           author { login }
@@ -481,8 +482,16 @@ class GitHubClient:
             )
             return IssueContext(issue=issue)
 
-        # ── Extract issue body ──
+        # ── Extract issue body and live timestamp ──
         issue.body = issue_data.get("body") or ""
+        live_updated_at = issue_data.get("updatedAt")
+        search_updated_at = issue.updated_at
+        if live_updated_at and search_updated_at and live_updated_at > search_updated_at:
+            logger.info("Freshness sync: %s#%d live updatedAt (%s) is newer than search index (%s)",
+                        issue.repo_name_with_owner, issue.issue_number, live_updated_at, search_updated_at)
+            issue.updated_at = live_updated_at
+        elif live_updated_at:
+            issue.updated_at = live_updated_at
 
         # ── Extract comments ──
         comment_nodes = (

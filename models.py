@@ -27,6 +27,12 @@ KNOWN_BOUNTY_BOTS: frozenset[str] = frozenset({
     "bountysource-salt[bot]",
     "gitcoin-bot[bot]",
     "drip-bot[bot]",
+    "drife-bot",
+    "drife-bot[bot]",
+    "gitcoin-passport",
+    "gitcoin-passport[bot]",
+    "scaffold-eth-bot",
+    "scaffold-eth-bot[bot]",
 })
 
 # ── Authority Associations (who can legitimately post a /bounty command) ───────
@@ -34,8 +40,9 @@ AUTHORITY_ASSOCIATIONS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABOR
 
 # ── Regex: Valid Bounty Command Patterns ───────────────────────────────────────
 # Matches: /bounty $500  /bounty $1,000  /polar pledge $200  /algora bounty $100
+# Regex updated: Start-of-line anchor removed for inline command detection
 BOUNTY_COMMAND_REGEX = re.compile(
-    r"(?:^|\n)\s*(?:/bounty\s+\$[\d,]+|/polar\s+pledge|/algora\s+bounty\s+\$[\d,]+)",
+    r"(?:/bounty\s+\$[\d,]+|/polar\s+pledge|/algora\s+bounty\s+\$[\d,]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -62,6 +69,7 @@ class ScanConfig(BaseModel):
     daemon_mode: bool = Field(default=False)
     daemon_sleep_minutes: int = Field(default=15, ge=1)
     continuous_mode: bool = Field(default=False)
+    max_split_depth: int = Field(default=3, ge=1)
 
     @field_validator("stars_max")
     @classmethod
@@ -138,6 +146,7 @@ class ScanConfig(BaseModel):
             "min_friendly_score": float(os.getenv("MIN_FRIENDLY_SCORE", "7.0")),
             "daemon_mode": os.getenv("DAEMON_MODE", "false").lower() == "true",
             "daemon_sleep_minutes": int(os.getenv("DAEMON_SLEEP_MINUTES", "15")),
+            "max_split_depth": int(os.getenv("MAX_SPLIT_DEPTH", "3")),
         }
         merged = {k: v for k, v in env_map.items()}
         for k, v in cli_overrides.items():
@@ -419,6 +428,7 @@ class TargetEntry(BaseModel):
     issue_info: str = ""
     friendliness_score: int = 0
     ai_policy: str = "Unknown"
+    diamond_target: bool = False
     # Phase 4: Zero-Trust verification matrix
     verification_status: str = Field(
         default=VERIFICATION_SUSPECTED,

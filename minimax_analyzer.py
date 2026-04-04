@@ -290,13 +290,13 @@ class MiniMaxAnalyzer:
         
         results: List[MiniMaxVerdict] = []
         if micro_targets:
-            results.extend(self._analyze_batch_type(micro_targets, "micro"))
+            results.extend(self._analyze_batch_type(micro_targets, "micro", current_depth=0))
         if macro_targets:
-            results.extend(self._analyze_batch_type(macro_targets, "macro"))
+            results.extend(self._analyze_batch_type(macro_targets, "macro", current_depth=0))
             
         return results
 
-    def _analyze_batch_type(self, targets: List[Union[IssueContext, MacroTargetData]], target_type: str) -> List[MiniMaxVerdict]:
+    def _analyze_batch_type(self, targets: List[Union[IssueContext, MacroTargetData]], target_type: str, current_depth: int = 0) -> List[MiniMaxVerdict]:
         if not targets:
             return []
 
@@ -320,14 +320,27 @@ class MiniMaxAnalyzer:
 
         except (MiniMaxNullChoicesError, MiniMaxAnalyzerError, httpx.TimeoutException) as exc:
             # ── Phase 3: Recursive Binary Split Fail-Safe ──
+            if current_depth >= self._config.max_split_depth:
+                logger.critical(
+                    "MAX_SPLIT_DEPTH (%d) reached during batch processing! Failing %d targets.",
+                    self._config.max_split_depth, len(targets)
+                )
+                fallbacks = []
+                for t in targets:
+                    target_url = t.issue.issue_url if isinstance(t, IssueContext) else t.repo_url + "#ecosystem"
+                    fallback = _hard_reject_verdict(f"FAILED_ANALYSIS: Max split depth reached (error: {exc})")
+                    fallback.target_url = target_url
+                    fallbacks.append(fallback)
+                return fallbacks
+
             if len(targets) > 1:
                 logger.warning(
-                    "Batch failed (%s). Initiating Binary Split on %d targets.", 
-                    exc, len(targets)
+                    "Batch failed (%s). Initiating Binary Split on %d targets (Depth: %d).", 
+                    exc, len(targets), current_depth + 1
                 )
                 mid = len(targets) // 2
-                left = self._analyze_batch_type(targets[:mid], target_type)
-                right = self._analyze_batch_type(targets[mid:], target_type)
+                left = self._analyze_batch_type(targets[:mid], target_type, current_depth + 1)
+                right = self._analyze_batch_type(targets[mid:], target_type, current_depth + 1)
                 return left + right
             else:
                 target_url = targets[0].issue.issue_url if isinstance(targets[0], IssueContext) else targets[0].repo_url
@@ -490,11 +503,14 @@ class MiniMaxAnalyzer:
         try:
             cleaned = raw_content.strip()
 
-            # Strip markdown code fences if present
-            fence_pattern = r"```(?:json)?\s*\n?(.*?)\n?\s*```"
-            fence_match = re.search(fence_pattern, cleaned, re.DOTALL)
-            if fence_match:
-                cleaned = fence_match.group(1).strip()
+            # Strip markdown code fences robustly
+            if "```" in cleaned:
+                lines = cleaned.split('\n')
+                if lines[0].strip().startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip().startswith("```"):
+                    lines = lines[:-1]
+                cleaned = "\n".join(lines).strip()
 
             # Find JSON object if surrounded by other text
             if not cleaned.startswith("{"):

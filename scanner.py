@@ -48,17 +48,34 @@ class SearchSpaceSharder:
     """
     Stateful iterator that systematically shards the dimensions (Language x Star Range)
     to guarantee full coverage over time without being biased towards top-ranked repos.
+
+    Star-bucket width adapts automatically to repo density:
+      >= 5000 stars  → 50-star steps  (sparse high-star zone)
+      >= 1000 stars  → 25-star steps  (moderate density)
+       >= 500 stars  → 15-star steps  (higher density)
+         < 500 stars → 10-star steps  (very dense low-star zone)
     """
     def __init__(self, config: ScanConfig, state_path: Path):
         self.config = config
         self.state_path = state_path
-        self.star_step = 50
+        initial_step = self._step_for_tier(config.star_range_max)
         self.state = {
             "current_lang_index": 0,
             "current_star_max": config.star_range_max,
-            "current_star_min": max(config.star_range_min, config.star_range_max - self.star_step + 1)
+            "current_star_min": max(config.star_range_min, config.star_range_max - initial_step + 1)
         }
         self._load_state()
+
+    @staticmethod
+    def _step_for_tier(star_max: int) -> int:
+        """Return the appropriate bucket width for a given star ceiling."""
+        if star_max >= 5000:
+            return 50
+        if star_max >= 1000:
+            return 25
+        if star_max >= 500:
+            return 15
+        return 10
 
     def _load_state(self) -> None:
         if self.state_path.exists():
@@ -69,8 +86,10 @@ class SearchSpaceSharder:
                         data["current_lang_index"] = data.pop("current_lang_idx")
                     if "current_star_high" in data:
                         data["current_star_max"] = data.pop("current_star_high")
-                        step = data.pop("current_step", self.star_step)
-                        data["current_star_min"] = max(self.config.star_range_min, data["current_star_max"] - step + 1)
+                        loaded_star_max = data["current_star_max"]
+                        data.pop("current_step", None)
+                        step = self._step_for_tier(loaded_star_max)
+                        data["current_star_min"] = max(self.config.star_range_min, loaded_star_max - step + 1)
                     self.state.update(data)
             except Exception as e:
                 logger.warning("Failed to load sharder state: %s", e)
@@ -94,30 +113,71 @@ class SearchSpaceSharder:
         """Returns the current shard parameters without advancing."""
         idx = self.state.get("current_lang_index", 0) % len(self.config.target_languages)
         lang = self.config.target_languages[idx]
+        
+        sub_shards = self.state.get("sub_shards", [])
+        if sub_shards:
+            return lang, sub_shards[0][0], sub_shards[0][1]
+
         star_min = self.state.get("current_star_min", self.config.star_range_min)
         star_max = self.state.get("current_star_max", self.config.star_range_max)
         return lang, star_min, star_max
 
     def commit_and_advance(self, total_found: int) -> None:
-        """Advances the round-robin language cursor, dropping star tier only when completing all languages."""
+        """Advances the round-robin language cursor, dropping star tier only when completing all languages.
+        The step size for the NEXT tier is determined adaptively based on that tier's star_max.
+        If the current bucket returned >= 1000 nodes, it engages Sub-Shard mode to divide the bucket.
+        """
+        sub_shards = self.state.get("sub_shards", [])
+        if sub_shards:
+            sub_shards.pop(0)
+            self.state["sub_shards"] = sub_shards
+            if sub_shards:
+                self._save_state()
+                return  # Stay in sub-shard mode
+            else:
+                self.state.pop("sub_shards", None)
+                # Sub-shards exhausted; proceed to advance language
+        else:
+            cur_min = self.state.get("current_star_min", self.config.star_range_min)
+            cur_max = self.state.get("current_star_max", self.config.star_range_max)
+            if total_found >= 1000 and (cur_max - cur_min) > 9:
+                logger.info("Search blind spot detected! (1000+ nodes in %s ★%d..%d). Engaging Sub-Shard mode.", 
+                            self.config.target_languages[self.state.get("current_lang_index", 0) % len(self.config.target_languages)], cur_min, cur_max)
+                new_sub_shards = []
+                temp_max = cur_max
+                while temp_max >= cur_min:
+                    temp_min = max(cur_min, temp_max - 9)
+                    new_sub_shards.append([temp_min, temp_max])
+                    temp_max = temp_min - 1
+                self.state["sub_shards"] = new_sub_shards
+                self._save_state()
+                return  # Start processing sub-shards on next iter
+
         if total_found > 100:
-            logger.info("Density high (%d issues in %s). Results truncated.", total_found, self.get_current_shard()[0])
-            
+            logger.info("Density high (%d issues in %s).", total_found, self.get_current_shard()[0])
+
         nxt_lang_idx = (self.state.get("current_lang_index", 0) + 1)
-        
+
         if nxt_lang_idx >= len(self.config.target_languages):
             nxt_lang_idx = 0
-            # Advance to the next star tier
-            step_size = self.star_step
+            # Compute next tier boundary
             nxt_star_max = self.state["current_star_min"] - 1
-            nxt_star_min = max(self.config.star_range_min, nxt_star_max - step_size + 1)
-            
+
             if nxt_star_max < self.config.star_range_min:
+                # Full grid exhausted — wrap back to the top
                 nxt_star_max = self.config.star_range_max
-                nxt_star_min = max(self.config.star_range_min, nxt_star_max - step_size + 1)
-                
+
+            # Adaptive step: computed for the tier we are ENTERING
+            step_size = self._step_for_tier(nxt_star_max)
+            nxt_star_min = max(self.config.star_range_min, nxt_star_max - step_size + 1)
+
             self.state["current_star_max"] = nxt_star_max
             self.state["current_star_min"] = nxt_star_min
+
+            logger.debug(
+                "Star tier advance: ★%d..%d (step=%d)",
+                nxt_star_min, nxt_star_max, step_size,
+            )
 
         self.state["current_lang_index"] = nxt_lang_idx
         self._save_state()
@@ -472,6 +532,19 @@ class Scanner:
             if current_batch:
                 logger.info("Processing Mixed-Language Batch: %d Targets (%d Tokens)", len(current_batch), current_tokens)
 
+                # Load repo URLs from target_repo.json for diamond target detection
+                known_repos = set()
+                try:
+                    repo_path = Path(self._config.resolved_repo_path)
+                    if repo_path.exists():
+                        import json
+                        repo_data = json.loads(repo_path.read_text())
+                        for item in repo_data:
+                            if "repo_url" in item:
+                                known_repos.add(item["repo_url"])
+                except Exception as e:
+                    logger.warning("Could not read target_repo.json for diamond check: %s", e)
+
                 for item in current_batch:
                     url = item.issue.issue_url if isinstance(item, IssueContext) else item.repo_url + "#ecosystem"
                     updated = item.issue.updated_at if isinstance(item, IssueContext) else item.updated_at
@@ -511,11 +584,14 @@ class Scanner:
                         )
                         entry = self._create_target_entry(ctx, verdict, verification_status)
                         entry.entry_type = "issue"
+                        if entry.repo_url in known_repos:
+                            entry.diamond_target = True
                         qualified_entries.append(entry)
                         self._target_results.append(entry)
+                        diamond_icon = "💎 " if getattr(entry, "diamond_target", False) else ""
                         logger.info(
-                            "✅ [TIER-1 BOUNTY] [%s]: %s → %s (%s)",
-                            verification_status, url, verdict.bounty_amount, verdict.priority_score,
+                            "✅ %s[TIER-1 BOUNTY] [%s]: %s → %s (%s)",
+                            diamond_icon, verification_status, url, verdict.bounty_amount, verdict.priority_score,
                         )
 
                     # ── TIER 2: Paid Ecosystem / Grant ───────────────────────

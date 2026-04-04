@@ -185,9 +185,16 @@ def update_stats() -> None:
                 data = json.loads(scan_state_file.read_bytes())
                 lang_index = data.get("current_lang_index", data.get("current_lang_idx", 0))
                 lang = config.target_languages[lang_index] if lang_index < len(config.target_languages) else "Unknown"
-                star_max = data.get("current_star_max", data.get("current_star_high", config.star_range_max))
-                star_min = data.get("current_star_min", max(config.star_range_min, star_max - 50 + 1))
-                stats["current_shard"] = f"[bold cyan]{lang}[/] ★ {star_min}..{star_max}"
+                
+                sub_shards = data.get("sub_shards", [])
+                if sub_shards:
+                    shard_str = f"[bold cyan]{lang}[/] ★ {sub_shards[0][0]}..{sub_shards[0][1]} [bold red][Sub-Shard][/bold red]"
+                else:
+                    star_max = data.get("current_star_max", data.get("current_star_high", config.star_range_max))
+                    star_min = data.get("current_star_min", max(config.star_range_min, star_max - 50 + 1))
+                    shard_str = f"[bold cyan]{lang}[/] ★ {star_min}..{star_max}"
+                    
+                stats["current_shard"] = shard_str
                 last_mtime["state"] = mtime
     except Exception:
         pass
@@ -256,6 +263,11 @@ def update_layout(layout: Layout) -> None:
 
     verified_usd_str = f"[bold green]✅ Verified: ${stats['verified_usd']:,.2f}[/bold green]"
     potential_usd_str = f"[bold yellow]⚠️  Potential: ${stats['potential_usd']:,.2f}[/bold yellow]"
+    
+    avg_usd_str = ""
+    if stats['verified_count'] > 0:
+        avg = stats['verified_usd'] / stats['verified_count']
+        avg_usd_str = f"[bold cyan]💎 Avg/Issue: ${avg:,.2f}[/bold cyan]\n"
 
     table.add_row(
         "Zero-Trust Engine",
@@ -270,7 +282,7 @@ def update_layout(layout: Layout) -> None:
     table.add_row(
         "AI Strategist",
         f"MiniMax-M2.7 | SYSTEM_PROMPT_MICRO + SYSTEM_PROMPT_MACRO",
-        verified_usd_str,
+        f"{avg_usd_str}{verified_usd_str}",
     )
     table.add_row(
         "Verification Matrix",
