@@ -62,9 +62,10 @@ stats = {
     "verified_count": 0,
     "unverified_count": 0,
     "suspected_count": 0,
-    # Financial
     "verified_usd": 0.0,
     "potential_usd": 0.0,
+    "verified_issue_usd": 0.0,
+    "verified_issue_count": 0,
     # Operational
     "status": "Starting...",
     "current_shard": "Locating Shard...",
@@ -122,7 +123,9 @@ def update_stats() -> None:
             # ── USD Telemetry: PAID sinks only (issues + ecosystems) ──
             verified_usd = 0.0
             potential_usd = 0.0
+            verified_issue_usd = 0.0
             verified_count = 0
+            verified_issue_count = 0
             unverified_count = 0
             suspected_count = 0
             repo_counts: dict = {}
@@ -130,10 +133,14 @@ def update_stats() -> None:
             for item in paid_data:  # Friendly targets deliberately excluded from USD
                 usd = _parse_usd(item.get("bounty_amount", "unknown"))
                 vstatus = item.get("verification_status", "SUSPECTED")
+                is_issue = item.get("entry_type") == "issue"
 
                 if vstatus == VERIFICATION_VERIFIED:
                     verified_usd += usd
                     verified_count += 1
+                    if is_issue:
+                        verified_issue_usd += usd
+                        verified_issue_count += 1
                 else:
                     potential_usd += usd
                     if vstatus == VERIFICATION_UNVERIFIED:
@@ -153,7 +160,9 @@ def update_stats() -> None:
 
             stats["verified_usd"] = verified_usd
             stats["potential_usd"] = potential_usd
+            stats["verified_issue_usd"] = verified_issue_usd
             stats["verified_count"] = verified_count
+            stats["verified_issue_count"] = verified_issue_count
             stats["unverified_count"] = unverified_count
             stats["suspected_count"] = suspected_count
 
@@ -246,7 +255,8 @@ def update_layout(layout: Layout) -> None:
     # ── Hot Repos ──
     hot_repos_str = ""
     for r, info in stats["hot_repos"]:
-        name = r.rstrip("/").split("/")[-1]
+        name_parts = r.rstrip("/").split("/")
+        name = "/".join(name_parts[-2:]) if len(name_parts) >= 2 else name_parts[-1]
         verified_marker = " ✅" if info["verified"] > 0 else " ⚠️"
         hot_repos_str += (
             f"{verified_marker} [bold]{name}[/] "
@@ -265,8 +275,8 @@ def update_layout(layout: Layout) -> None:
     potential_usd_str = f"[bold yellow]⚠️  Potential: ${stats['potential_usd']:,.2f}[/bold yellow]"
     
     avg_usd_str = ""
-    if stats['verified_count'] > 0:
-        avg = stats['verified_usd'] / stats['verified_count']
+    if stats.get('verified_issue_count', 0) > 0:
+        avg = stats['verified_issue_usd'] / stats['verified_issue_count']
         avg_usd_str = f"[bold cyan]💎 Avg/Issue: ${avg:,.2f}[/bold cyan]\n"
 
     table.add_row(
