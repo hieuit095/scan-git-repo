@@ -1,0 +1,74 @@
+# ── Python ─────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+*.so
+
+# ── Virtual Environments ────────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+.env.bak
+
+# ── Environment Variables (SECRETS — never commit) ──────────────────────────────
+.env
+*.env
+!.env.example      # Keep the example template
+
+# ── Generated Output Files ──────────────────────────────────────────────────────
+# Triple-sink target files
+target_issue.json
+target_repo.json
+target.json
+target.json.bak
+target_emergency*.json
+
+# Scanner state & history
+scanned_history.json
+.scan_state.json
+
+# Temp write files (atomic-write pattern)
+.gitscan-tmp-*
+
+# ── Data Directory ──────────────────────────────────────────────────────────────
+data/
+
+# ── IDE & Editor ────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+
+# ── OS Artifacts ────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Build & Distribution ────────────────────────────────────────────────────────
+dist/
+build/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+MANIFEST
+
+# ── Testing & Coverage ──────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+*.coveragerc
+.tox/
+
+# ── Logs ────────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Jupyter (if ever used) ──────────────────────────────────────────────────────
+.ipynb_checkpoints/

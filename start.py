@@ -1,0 +1,333 @@
+"""
+Bounty Hunter Radar — Zero-Trust Live Dashboard
+================================================
+Rich terminal UI. Tracks both VERIFIED and UNVERIFIED USD across
+Micro-Targets (paid issues) and Macro-Targets (ecosystems).
+"""
+
+import json
+import logging
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(dotenv_path=Path(".env"), override=False)
+
+from rich.console import Console
+from rich.layout import Layout
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from models import ScanConfig, VERIFICATION_VERIFIED, VERIFICATION_UNVERIFIED
+from scanner import Scanner
+
+# ── Logging Setup ─────────────────────────────────────────────────────────
+log_queue: deque = deque(maxlen=35)
+
+
+class QueueHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = self.format(record)
+        log_queue.append(msg)
+
+
+logging.basicConfig(level=logging.INFO, handlers=[])
+queue_handler = QueueHandler()
+queue_handler.setFormatter(logging.Formatter("%(asctime)s │ %(message)s", datefmt="%H:%M:%S"))
+logging.getLogger().addHandler(queue_handler)
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+# ── Global State ──────────────────────────────────────────────────────────
+config = ScanConfig.from_env(daemon_mode=True, daemon_sleep_minutes=5)
+issue_file = Path(config.resolved_issue_path)
+repo_file = Path(config.resolved_repo_path)
+friendly_file = Path(config.resolved_friendly_path)
+history_file = Path(config.output_dir) / "scanned_history.json"
+scan_state_file = Path(config.output_dir) / ".scan_state.json"
+
+stats = {
+    # Counts
+    "bounty_count": 0,
+    "ecosystem_count": 0,
+    "friendly_count": 0,
+    "history_count": 0,
+    "verified_count": 0,
+    "unverified_count": 0,
+    "suspected_count": 0,
+    # Financial
+    "verified_usd": 0.0,
+    "potential_usd": 0.0,
+    # Operational
+    "status": "Starting...",
+    "current_shard": "Locating Shard...",
+    "hot_repos": [],
+}
+
+last_mtime = {"target": 0.0, "history": 0.0, "state": 0.0}
+
+
+def _parse_usd(amount_str: str) -> float:
+    """Parse '$1,250' → 1250.0. Returns 0.0 on failure."""
+    try:
+        clean = (
+            amount_str.lower()
+            .replace("$", "")
+            .replace(",", "")
+            .replace("usd", "")
+            .strip()
+        )
+        return max(0.0, float(clean))
+    except Exception:
+        return 0.0
+
+
+def update_stats() -> None:
+    """Poll file system for stat updates (mtime-optimized, only re-parses on change)."""
+    try:
+        issue_mtime = issue_file.stat().st_mtime if issue_file.exists() else 0.0
+        repo_mtime = repo_file.stat().st_mtime if repo_file.exists() else 0.0
+        friendly_mtime = friendly_file.stat().st_mtime if friendly_file.exists() else 0.0
+        current_mtime = max(issue_mtime, repo_mtime, friendly_mtime)
+
+        if current_mtime > last_mtime["target"]:
+            paid_data: list = []
+            if issue_file.exists():
+                try: paid_data.extend(json.loads(issue_file.read_bytes()))
+                except Exception: pass
+            if repo_file.exists():
+                try: paid_data.extend(json.loads(repo_file.read_bytes()))
+                except Exception: pass
+
+            friendly_data: list = []
+            if friendly_file.exists():
+                try: friendly_data.extend(json.loads(friendly_file.read_bytes()))
+                except Exception: pass
+
+            issues = [d for d in paid_data if d.get("entry_type") == "issue"]
+            ecosystems = [d for d in paid_data if d.get("entry_type") == "repo"]
+            friendlies = friendly_data  # Already all "friendly" type
+
+            stats["bounty_count"] = len(issues)
+            stats["ecosystem_count"] = len(ecosystems)
+            stats["friendly_count"] = len(friendlies)
+
+            # ── USD Telemetry: PAID sinks only (issues + ecosystems) ──
+            verified_usd = 0.0
+            potential_usd = 0.0
+            verified_count = 0
+            unverified_count = 0
+            suspected_count = 0
+            repo_counts: dict = {}
+
+            for item in paid_data:  # Friendly targets deliberately excluded from USD
+                usd = _parse_usd(item.get("bounty_amount", "unknown"))
+                vstatus = item.get("verification_status", "SUSPECTED")
+
+                if vstatus == VERIFICATION_VERIFIED:
+                    verified_usd += usd
+                    verified_count += 1
+                else:
+                    potential_usd += usd
+                    if vstatus == VERIFICATION_UNVERIFIED:
+                        unverified_count += 1
+                    else:
+                        suspected_count += 1
+
+                # Track hot repos (issues only — repos are ecosystem-level)
+                if item.get("entry_type") == "issue":
+                    repo_url = item.get("repo_url", "unknown")
+                    if repo_url not in repo_counts:
+                        repo_counts[repo_url] = {"count": 0, "usd": 0.0, "verified": 0}
+                    repo_counts[repo_url]["count"] += 1
+                    repo_counts[repo_url]["usd"] += usd
+                    if vstatus == VERIFICATION_VERIFIED:
+                        repo_counts[repo_url]["verified"] += 1
+
+            stats["verified_usd"] = verified_usd
+            stats["potential_usd"] = potential_usd
+            stats["verified_count"] = verified_count
+            stats["unverified_count"] = unverified_count
+            stats["suspected_count"] = suspected_count
+
+            sorted_repos = sorted(
+                repo_counts.items(),
+                key=lambda x: (x[1]["usd"], x[1]["count"]),
+                reverse=True,
+            )
+            stats["hot_repos"] = sorted_repos[:3]
+
+            last_mtime["target"] = current_mtime
+    except Exception:
+        pass
+
+    try:
+        if history_file.exists():
+            mtime = history_file.stat().st_mtime
+            if mtime > last_mtime["history"]:
+                data = json.loads(history_file.read_bytes())
+                if isinstance(data, dict):
+                    stats["history_count"] = len(data)
+                elif isinstance(data, list):
+                    stats["history_count"] = len(data)
+                last_mtime["history"] = mtime
+
+        if scan_state_file.exists():
+            mtime = scan_state_file.stat().st_mtime
+            if mtime > last_mtime["state"]:
+                data = json.loads(scan_state_file.read_bytes())
+                lang_index = data.get("current_lang_index", data.get("current_lang_idx", 0))
+                lang = config.target_languages[lang_index] if lang_index < len(config.target_languages) else "Unknown"
+                star_max = data.get("current_star_max", data.get("current_star_high", config.star_range_max))
+                star_min = data.get("current_star_min", max(config.star_range_min, star_max - 50 + 1))
+                stats["current_shard"] = f"[bold cyan]{lang}[/] ★ {star_min}..{star_max}"
+                last_mtime["state"] = mtime
+    except Exception:
+        pass
+
+
+# ── Daemon Thread ─────────────────────────────────────────────────────────
+def daemon_runner() -> None:
+    while True:
+        stats["status"] = "Scanning [bold green]●[/bold green]"
+        try:
+            scanner = Scanner(config)
+            scanner.run_scan()
+
+            stats["status"] = "Sleeping [bold yellow]●[/bold yellow]"
+            sleep_s = config.daemon_sleep_minutes * 60
+            log_queue.append(
+                f"\n[DAEMON] Cycle complete. Sleeping {config.daemon_sleep_minutes} min...\n"
+            )
+
+            for i in range(sleep_s, 0, -1):
+                stats["status"] = f"Sleeping ({i}s) [bold yellow]●[/bold yellow]"
+                time.sleep(1)
+
+        except Exception as exc:
+            log_queue.append(f"[ERROR] Scan cycle failed: {exc}")
+            stats["status"] = "Error [bold red]●[/bold red]"
+            time.sleep(60)
+
+
+# ── UI Layout ─────────────────────────────────────────────────────────────
+layout_manager = Layout()
+layout_manager.split_column(
+    Layout(name="header", size=14),
+    Layout(name="logs"),
+)
+
+
+def update_layout(layout: Layout) -> None:
+    update_stats()
+
+    table = Table(expand=True, border_style="cyan", show_lines=False)
+    table.add_column("Module", style="white", ratio=1)
+    table.add_column("Radar Insights", style="cyan", ratio=3)
+    table.add_column("Financial Intelligence", style="green", justify="right", ratio=2)
+
+    lang_str = ", ".join(config.target_languages)
+    stars_str = f"★ {config.star_range_min:,} – {config.star_range_max:,}"
+
+    # ── Hot Repos ──
+    hot_repos_str = ""
+    for r, info in stats["hot_repos"]:
+        name = r.rstrip("/").split("/")[-1]
+        verified_marker = " ✅" if info["verified"] > 0 else " ⚠️"
+        hot_repos_str += (
+            f"{verified_marker} [bold]{name}[/] "
+            f"(${info['usd']:,.0f} | {info['count']} bounties)\n"
+        )
+    if not hot_repos_str:
+        hot_repos_str = "[dim]No hot repos yet.[/dim]"
+
+    # ── Verification breakdown ──
+    v_total = stats["verified_count"]
+    u_total = stats["unverified_count"]
+    s_total = stats["suspected_count"]
+    eco_total = stats["ecosystem_count"]
+
+    verified_usd_str = f"[bold green]✅ Verified: ${stats['verified_usd']:,.2f}[/bold green]"
+    potential_usd_str = f"[bold yellow]⚠️  Potential: ${stats['potential_usd']:,.2f}[/bold yellow]"
+
+    table.add_row(
+        "Zero-Trust Engine",
+        f"Langs: {lang_str} | Stars: {stars_str}",
+        f"Status: {stats['status']}",
+    )
+    table.add_row(
+        "Sharding Matrix",
+        f"Cursor: {stats['current_shard']}",
+        "[dim]Dynamic Scale[/dim]",
+    )
+    table.add_row(
+        "AI Strategist",
+        f"MiniMax-M2.7 | SYSTEM_PROMPT_MICRO + SYSTEM_PROMPT_MACRO",
+        verified_usd_str,
+    )
+    table.add_row(
+        "Verification Matrix",
+        (
+            f"✅ VERIFIED: {v_total}  ·  "
+            f"⚠️  UNVERIFIED: {u_total}  ·  "
+            f"🔍 SUSPECTED: {s_total}\n"
+            f"🌐 Ecosystems: {eco_total}  ·  "
+            f"🤝 Training: {stats['friendly_count']} [dim](score ≥ {config.min_friendly_score:.0f})[/dim]"
+        ),
+        potential_usd_str,
+    )
+    table.add_row(
+        "Sink Targets",
+        hot_repos_str.strip(),
+        (
+            f"💰 [bold yellow]{stats['bounty_count']}[/] Bounties\n"
+            f"🏛️ [bold purple]{stats['ecosystem_count']}[/] Ecosystems\n"
+            f"🤝 [bold green]{stats['friendly_count']}[/] Training Grounds\n"
+            f"[dim]Scanned: {stats['history_count']}[/dim]"
+        ),
+    )
+    table.add_row(
+        "Data Storage",
+        f"[dim]{config.target_issue_file} / {config.target_repo_file} / {config.target_friendly_file}[/dim]",
+        f"[dim]{history_file}[/dim]",
+    )
+
+    header_panel = Panel(
+        table,
+        title="[bold blue]B O U N T Y   H U N T E R   R A D A R  ·  Z E R O - T R U S T[/bold blue]",
+        border_style="blue",
+    )
+
+    log_text = Text("\n".join(log_queue))
+    log_panel = Panel(
+        log_text,
+        title="[bold green]Strategic Intelligence Stream[/bold green]",
+        border_style="green",
+    )
+
+    layout["header"].update(header_panel)
+    layout["logs"].update(log_panel)
+
+
+# ── Main Entry ────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    thread = threading.Thread(target=daemon_runner, daemon=True)
+    thread.start()
+
+    console = Console()
+    try:
+        update_layout(layout_manager)
+        with Live(layout_manager, refresh_per_second=4, console=console, screen=True):
+            while thread.is_alive():
+                update_layout(layout_manager)
+                time.sleep(0.25)
+    except KeyboardInterrupt:
+        console.print("[bold red]Interrupt received (Ctrl+C). Shutting down...[/bold red]")
+        sys.exit(0)
