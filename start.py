@@ -1,5 +1,5 @@
 """
-Bounty Hunter Radar — Zero-Trust Live Dashboard
+Bounty Hunter Radar — V4.2 The Autonomous Predator Dashboard
 ================================================
 Rich terminal UI. Tracks both VERIFIED and UNVERIFIED USD across
 Micro-Targets (paid issues) and Macro-Targets (ecosystems).
@@ -7,9 +7,11 @@ Micro-Targets (paid issues) and Macro-Targets (ecosystems).
 
 import json
 import logging
+import os
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from pathlib import Path
 
@@ -46,7 +48,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ── Global State ──────────────────────────────────────────────────────────
-config = ScanConfig.from_env(daemon_mode=True, daemon_sleep_minutes=5)
+config = ScanConfig.from_env(daemon_mode=True, continuous_mode=True, daemon_sleep_minutes=5)
 issue_file = Path(config.resolved_issue_path)
 repo_file = Path(config.resolved_repo_path)
 friendly_file = Path(config.resolved_friendly_path)
@@ -71,13 +73,24 @@ stats = {
     "current_shard": "Locating Shard...",
     "hot_repos": [],
     "known_issue_prices": {},
+    "fleet_status": "Initializing...",
+    "active_token_suffix": "????",
+    # Timer
+    "elapsed_seconds": 0,
+    "session_scanned": 0,
 }
 
 last_mtime = {"target": 0.0, "history": 0.0, "state": 0.0}
+current_scanner = None
+initial_history_count = -1
+
+# ── Runtime Timer ──────────────────────────────────────────────────────────
+_start_time: float = time.time()
 
 
 def _parse_usd(amount_str: str) -> float:
-    """Parse '$1,250' → 1250.0. Returns 0.0 on failure."""
+    """Parse '$1,250' → 1250.0. Hard-cap at $50,000 to neutralize hallucinations."""
+    USD_HARD_CAP = 50000.0
     try:
         clean = (
             amount_str.lower()
@@ -86,13 +99,26 @@ def _parse_usd(amount_str: str) -> float:
             .replace("usd", "")
             .strip()
         )
-        return max(0.0, float(clean))
+        value = float(clean)
+        # Hard-cap: > $50,000 is a hallucination (ecosystem fund total mistaken for single bounty)
+        if value > USD_HARD_CAP:
+            return 0.0
+        return max(0.0, value)
     except Exception:
         return 0.0
 
 
 def update_stats() -> None:
     """Poll file system for stat updates (mtime-optimized, only re-parses on change)."""
+    global current_scanner
+    if current_scanner and hasattr(current_scanner, "_github"):
+        try:
+            fleet = current_scanner._github.fleet
+            stats["fleet_status"] = fleet.get_all_token_gauges()
+            stats["active_token_suffix"] = fleet.get_active_token_suffix()
+        except Exception:
+            pass
+
     try:
         issue_mtime = issue_file.stat().st_mtime if issue_file.exists() else 0.0
         repo_mtime = repo_file.stat().st_mtime if repo_file.exists() else 0.0
@@ -193,12 +219,25 @@ def update_stats() -> None:
     try:
         if history_file.exists():
             mtime = history_file.stat().st_mtime
-            if mtime > last_mtime["history"]:
+            global initial_history_count
+            
+            # If we haven't initialized our baseline yet, force a read
+            if initial_history_count == -1:
+                try:
+                    data = json.loads(history_file.read_bytes())
+                    initial_history_count = len(data) if isinstance(data, (dict, list)) else 0
+                    stats["history_count"] = initial_history_count
+                    stats["session_scanned"] = 0
+                    last_mtime["history"] = mtime
+                except Exception:
+                    initial_history_count = 0
+            
+            elif mtime > last_mtime["history"]:
                 data = json.loads(history_file.read_bytes())
-                if isinstance(data, dict):
-                    stats["history_count"] = len(data)
-                elif isinstance(data, list):
-                    stats["history_count"] = len(data)
+                current_len = len(data) if isinstance(data, (dict, list)) else 0
+                stats["history_count"] = current_len
+                # Session scanned is the delta since startup
+                stats["session_scanned"] = max(0, current_len - initial_history_count)
                 last_mtime["history"] = mtime
 
         if scan_state_file.exists():
@@ -224,11 +263,12 @@ def update_stats() -> None:
 
 # ── Daemon Thread ─────────────────────────────────────────────────────────
 def daemon_runner() -> None:
+    global current_scanner
     while True:
         stats["status"] = "Scanning [bold green]●[/bold green]"
         try:
-            scanner = Scanner(config)
-            scanner.run_scan()
+            current_scanner = Scanner(config)
+            current_scanner.run_scan()
 
             stats["status"] = "Sleeping [bold yellow]●[/bold yellow]"
             sleep_s = config.daemon_sleep_minutes * 60
@@ -241,7 +281,8 @@ def daemon_runner() -> None:
                 time.sleep(1)
 
         except Exception as exc:
-            log_queue.append(f"[ERROR] Scan cycle failed: {exc}")
+            tb = traceback.format_exc()
+            log_queue.append(f"[ERROR] Scan cycle failed: {exc}\n{tb}")
             stats["status"] = "Error [bold red]●[/bold red]"
             time.sleep(60)
 
@@ -257,9 +298,9 @@ layout_manager.split_column(
 def update_layout(layout: Layout) -> None:
     update_stats()
 
-    table = Table(expand=True, border_style="cyan", show_lines=False)
+    table = Table(expand=True, border_style="red", show_lines=False)
     table.add_column("Module", style="white", ratio=1)
-    table.add_column("Radar Insights", style="cyan", ratio=3)
+    table.add_column("Target Telemetry", style="red", ratio=3)
     table.add_column("Financial Intelligence", style="green", justify="right", ratio=2)
 
     lang_str = ", ".join(config.target_languages)
@@ -292,20 +333,31 @@ def update_layout(layout: Layout) -> None:
         avg = stats['verified_issue_usd'] / stats['verified_issue_count']
         avg_usd_str = f"[bold cyan]💎 Avg/Issue: ${avg:,.2f}[/bold cyan]\n"
 
+    # ── Runtime Timer ──
+    elapsed = int(time.time() - _start_time)
+    hours, rem = divmod(elapsed, 3600)
+    minutes, seconds = divmod(rem, 60)
+    runtime_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
     table.add_row(
         "Zero-Trust Engine",
         f"Langs: {lang_str} | Stars: {stars_str}",
-        f"Status: {stats['status']}",
+        f"Runtime: [bold cyan]{runtime_str}[/bold cyan]\nStatus: {stats['status']}",
+    )
+    table.add_row(
+        "Fleet Tactics",
+        f"[bold cyan]{stats['fleet_status']}[/bold cyan]",
+        f"[dim]Token: ···{stats['active_token_suffix']}[/dim]",
     )
     table.add_row(
         "Sharding Matrix",
         f"Cursor: {stats['current_shard']}",
-        "[dim]Dynamic Scale[/dim]",
+        f"[dim]Scanned this session: {stats['session_scanned']:,}[/dim]",
     )
     table.add_row(
         "AI Strategist",
-        f"MiniMax-M2.7 | SYSTEM_PROMPT_MICRO + SYSTEM_PROMPT_MACRO",
-        f"{avg_usd_str}{verified_usd_str}",
+        f"🎯 MiniMax-M2.7 | Max: {config.ai_max_tokens // 1000}K tokens",
+        f"Env: {os.getenv('AI_MAX_TOKENS', 'N/A')}\n{avg_usd_str}{verified_usd_str}",
     )
     table.add_row(
         "Verification Matrix",
@@ -313,8 +365,8 @@ def update_layout(layout: Layout) -> None:
             f"✅ VERIFIED: {v_total}  ·  "
             f"⚠️  UNVERIFIED: {u_total}  ·  "
             f"🔍 SUSPECTED: {s_total}\n"
-            f"🌐 Ecosystems: {eco_total}  ·  "
-            f"🤝 Training: {stats['friendly_count']} [dim](score ≥ {config.min_friendly_score:.0f})[/dim]"
+            f"🏛️ Ecosystems: {eco_total}  ·  "
+            f"🤝 Training: {stats['friendly_count']} [dim](score ≥ {int(config.min_friendly_score)})[/dim]"
         ),
         potential_usd_str,
     )
@@ -336,8 +388,8 @@ def update_layout(layout: Layout) -> None:
 
     header_panel = Panel(
         table,
-        title="[bold blue]B O U N T Y   H U N T E R   R A D A R  ·  Z E R O - T R U S T[/bold blue]",
-        border_style="blue",
+        title="[bold red]🎖️ B O U N T Y   H U N T E R   R A D A R  V4.2  ·  T H E   A U T O N O M O U S   P R E D A T O R[/bold red]",
+        border_style="red",
     )
 
     log_text = Text("\n".join(log_queue))

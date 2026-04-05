@@ -1,0 +1,92 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1775380993815,
+  "projectRoot": "c:\\Users\\USER\\Documents\\GitHub\\scan-git-repo",
+  "techStack": {
+    "languages": [
+      {
+        "name": "Python",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "requirements.txt"
+        ]
+      }
+    ],
+    "frameworks": [],
+    "packageManager": "pip",
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": null,
+    "testCommand": null,
+    "lintCommand": null,
+    "devCommand": null,
+    "scripts": {}
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [],
+    "gitBranches": {
+      "defaultBranch": "main",
+      "branchingStrategy": null
+    }
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "data": {
+      "path": "data",
+      "purpose": "Data files",
+      "fileCount": 0,
+      "lastAccessed": 1775380993740,
+      "keyFiles": []
+    },
+    "__pycache__": {
+      "path": "__pycache__",
+      "purpose": null,
+      "fileCount": 7,
+      "lastAccessed": 1775380993743,
+      "keyFiles": [
+        "github_client.cpython-314.pyc",
+        "main.cpython-314.pyc",
+        "minimax_analyzer.cpython-314.pyc",
+        "models.cpython-314.pyc",
+        "scanner.cpython-314.pyc"
+      ]
+    }
+  },
+  "hotPaths": [
+    {
+      "path": "minimax_analyzer.py",
+      "accessCount": 9,
+      "lastAccessed": 1775382175605,
+      "type": "file"
+    },
+    {
+      "path": "models.py",
+      "accessCount": 8,
+      "lastAccessed": 1775382203098,
+      "type": "file"
+    },
+    {
+      "path": "start.py",
+      "accessCount": 6,
+      "lastAccessed": 1775382119922,
+      "type": "file"
+    },
+    {
+      "path": "scanner.py",
+      "accessCount": 4,
+      "lastAccessed": 1775382175624,
+      "type": "file"
+    }
+  ],
+  "userDirectives": []
+}

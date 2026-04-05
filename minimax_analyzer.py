@@ -20,7 +20,7 @@ import logging
 import random
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import httpx
 
@@ -70,7 +70,28 @@ You MUST produce a single JSON object with EXACTLY this structure:
   ]
 }
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZERO-TRUST VALIDATION RULES ━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ MONEY IS KING — TIERED VALIDATION ━━━━━━━━━━━━━━━━━━━━━
+TIER 1 — CONFIRMED FINANCIAL COMPENSATION (ACCEPT): Money bypasses ALL filters.
+  ✅ If there is confirmed financial compensation (bounty amount, reward promise, payment evidence):
+     - Set is_paid_bounty: TRUE
+     - Ignore ALL friendliness/bureaucracy filters
+     - Money is King — difficulty is irrelevant when there is real payment
+     - Note "Strict but Paid" in roi_summary if the repo is restrictive
+
+TIER 2 — AMBIGUOUS / NEEDS AI EVALUATION (DEFERRING):
+  ⚠️ If issue body/title contains "bounty" or "reward" keywords but no dollar amount confirmed:
+     - Set is_paid_bounty: based on YOUR contextual evaluation
+     - Look for payment platform links (Polar, Gitcoin, Algora, Open Collective)
+     - Look for maintainer promises of payment in comments
+     - If still ambiguous → is_paid_bounty: false
+
+TIER 3 — NO MONEY (STRICT FRIENDLINESS GATE):
+  ❌ If there is NO confirmed financial compensation:
+     - Set is_paid_bounty: FALSE
+     - STRICTLY evaluate friendliness: must be >= 6.0 to be useful
+     - A low friendliness_score (below 6) means this repo wastes contributor time for NO reward
+     - Only repos with courteous communication and clear onboarding are worth Reputation Farming
+
 RULE 1 — COMMAND vs NARRATIVE (MOST CRITICAL):
   IMPERATIVE (ACCEPT): A maintainer issues a command. (e.g. "/bounty $500")
   NARRATIVE (REJECT): A user discusses the idea. (e.g. "Can we add a bounty here?")
@@ -79,23 +100,26 @@ RULE 1 — COMMAND vs NARRATIVE (MOST CRITICAL):
 RULE 2 — AUTHORIZATION: The /bounty command is only binding if posted by:
   a) A commenter tagged [OWNER], [MEMBER], or [COLLABORATOR].
   b) A recognized bounty bot confirming a dollar amount.
-  If PRE_FILTER_SIGNAL is NEGATIVE and no bot confirmation exists → is_paid_bounty: false.
+  If PRE_FILTER_SIGNAL is NEGATIVE and no bot confirmation exists → defer to TIER rules above.
 
 RULE 3 — SPAM/TROLL REJECTION:
   Reject if amount > $50,000, looks like spam, or command is in template text.
 
+CRITICAL — HALLUCINATION PREVENTION:
+  For `bounty_amount`, output ONLY the specific, exact reward for the single task/issue.
+  DO NOT output: ecosystem fund totals, grant program budgets, VC funding rounds,
+  or aggregate pool sizes. Example: if README mentions "we have a $2M ecosystem fund",
+  you MUST output 'unknown' for bounty_amount — that is NOT a single-issue bounty.
+  No single PR pays more than $50,000.
+
 RULE 4 — FRIENDLINESS AUDIT (MANDATORY FOR ALL TARGETS):
   Always evaluate and populate friendliness_score and ai_policy:
-  - friendliness_score (1-10): Based on maintainer tone, response speed to newcomers,
-    quality of CONTRIBUTING.md, presence of issue templates, and receptiveness to AI code.
+  - friendliness_score (1-10): Evaluate the repository for 'Reputation Farming' potential. Does the README/CONTRIBUTING indicate a non-toxic maintainer? Do they have a high probability of accepting simple PRs from newcomers? A score of 6.0+ means the maintainer is chill, easy to work with, and good for warming up a GitHub account. Score harshly if there are strict bureaucratic rules or toxic tones.
   - ai_policy: "Welcoming" (AI PRs accepted) | "Neutral" (not mentioned) | "Restrictive" (AI code banned).
 
-  CONTEXTUAL REASONING RULES:
-  A) PAID TARGET (is_paid_bounty: true): Do NOT gate on friendliness. The repo may be strict,
-     but money justifies the difficulty. Note "Strict but Paid" in roi_summary if restrictive.
-  B) UNPAID TARGET (is_paid_bounty: false): Flag any Toxic/Restrictive projects in reasoning.
-     A low friendliness_score (below 7) means this repo wastes contributor time for no reward.
-     Only repos with courteous communication and clear onboarding are worth targeting unpaid.
+  REMEMBER THE TIER PHILOSOPHY:
+  - TIER 1 (PAID): Money justifies everything. Don't gate on friendliness.
+  - TIER 3 (UNPAID): Only accept friendliness >= 6.0. No money = no tolerance for difficulty.
 
 IMPORTANT: Respond with ONLY the JSON object. No markdown fences, no prose.
 Remember the ZERO-TRUST rules: Reject narrative discussion. Only accept OWNER/MEMBER/COLLABORATOR or confirmed Bots.
@@ -129,28 +153,49 @@ You MUST produce a single JSON object with EXACTLY this structure:
   ]
 }
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ZERO-TRUST AUDIT RULES ━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ MONEY IS KING — TIERED AUDIT ━━━━━━━━━━━━━━━━━━━━━━━━
+TIER 1 — CONFIRMED FINANCIAL COMPENSATION (ACCEPT): Money bypasses ALL filters.
+  ✅ If there is confirmed financial compensation (grant awards, funding pool, payment evidence):
+     - Set is_paid_bounty: TRUE
+     - Ignore ALL friendliness/bureaucracy filters
+     - Money is King — strict ecosystems that pay grants are still worth pursuing
+
+TIER 2 — AMBIGUOUS / NEEDS EVALUATION:
+  ⚠️ If ecosystem mentions funding/grants but no concrete payment evidence:
+     - Set is_paid_bounty: based on YOUR contextual evaluation
+     - Look for payment platform links (Polar, Gitcoin, Algora, Open Collective)
+     - Look for grant announcements with dates and amounts
+     - If still ambiguous → is_paid_bounty: false
+
+TIER 3 — NO MONEY (STRICT FRIENDLINESS GATE):
+  ❌ If there is NO confirmed financial compensation:
+     - Set is_paid_bounty: FALSE
+     - STRICTLY evaluate friendliness: must be >= 6.0 to be useful
+     - A low friendliness_score (below 6) means this ecosystem wastes contributor time for NO reward
+     - Only welcoming ecosystems (score >= 6) are worth Reputation Farming investment
+
 RULE 1 — PROOF OF PAYMENT (MOST CRITICAL):
   Mark is_paid_bounty: true ONLY if the README contains concrete financial evidence:
-    ✅ ACCEPT: Announced grant awards, explicit mention of paid programs.
-    ❌ REJECT: General "we welcome contributions", vague "sponsorship".
+    ✅ ACCEPT: Announced grant awards, explicit mention of paid programs, dated payment evidence.
+    ❌ REJECT: General "we welcome contributions", vague "sponsorship", no dates mentioned.
 
 RULE 2 — RECENCY (6-MONTH WINDOW):
-  If the most recent payment evidence is OLDER THAN 6 MONTHS from today, or if no dates 
+  If the most recent payment evidence is OLDER THAN 6 MONTHS from today, or if no dates
   are mentioned, set is_paid_bounty: false.
 
 RULE 3 — FRIENDLINESS AUDIT (MANDATORY FOR ALL ECOSYSTEMS):
   Always evaluate and populate friendliness_score and ai_policy:
-  - friendliness_score (1-10): Based on maintainer tone, PR merge rate, issue response time,
-    quality of contribution guidelines, and receptiveness to AI-generated code.
+  - friendliness_score (1-10): Evaluate the repository for 'Reputation Farming' potential. Does the README/CONTRIBUTING indicate a non-toxic maintainer? Do they have a high probability of accepting simple PRs from newcomers? A score of 6.0+ means the maintainer is chill, easy to work with, and good for warming up a GitHub account. Score harshly if there are strict bureaucratic rules or toxic tones.
   - ai_policy: "Welcoming" (AI PRs accepted) | "Neutral" (not mentioned) | "Restrictive" (AI code banned).
 
-  CONTEXTUAL REASONING RULES:
-  A) FUNDED ECOSYSTEM (is_paid_bounty: true): Do NOT gate on friendliness. A strict ecosystem
-     that pays grants is still worth pursuing. Note "Strict but Paid" in roi_summary if restrictive.
-  B) UNFUNDED ECOSYSTEM (is_paid_bounty: false): Flag Toxic/Restrictive ecosystems in reasoning.
-     Only welcoming ecosystems (score >= 7) are worth reputation investment without financial reward.
-     Highlight any anti-AI policies as a critical concern for our workflow.
+  REMEMBER THE TIER PHILOSOPHY:
+  - TIER 1 (FUNDED): Money justifies everything. Don't gate on friendliness.
+  - TIER 3 (UNFUNDED): Only accept friendliness >= 6.0. No money = no tolerance for difficulty.
+
+CRITICAL — HALLUCINATION PREVENTION:
+  For `bounty_amount`, output ONLY the estimated per-contributor payout, NOT the total ecosystem fund.
+  If the ecosystem has a $2M fund but pays out $500-$2000 per grant, output '$500-$2000' or 'unknown'.
+  DO NOT output the $2M total. Ecosystem-level totals are NOT single-bounty amounts.
 
 IMPORTANT: Respond with ONLY the JSON object. No markdown fences, no prose.
 Remember the ZERO-TRUST rules: Reject vague sponsorship. Require concrete, dated payment evidence.
@@ -296,7 +341,11 @@ class MiniMaxAnalyzer:
             
         return results
 
-    def _analyze_batch_type(self, targets: List[Union[IssueContext, MacroTargetData]], target_type: str, current_depth: int = 0) -> List[MiniMaxVerdict]:
+    def _analyze_batch_type(self, targets: list, target_type: str, current_depth: int = 0) -> List[MiniMaxVerdict]:
+        """
+        Analyze a batch of targets. Accepts both IssueContext and MacroTargetData lists.
+        The target_type str determines which system prompt to use.
+        """
         if not targets:
             return []
 
@@ -370,7 +419,7 @@ class MiniMaxAnalyzer:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,   # Near-deterministic for factual extraction
-            "max_tokens": 800,
+            "max_tokens": 32768,   # Unrestricted output for batch JSON generation
         }
 
         attempt = 1
@@ -520,6 +569,7 @@ class MiniMaxAnalyzer:
                     cleaned = cleaned[brace_start: brace_end + 1]
 
             # ── JSON parse ──
+            logger.error(f"Raw AI Response length: {len(cleaned)} | Content: {cleaned[:500]}...")
             try:
                 parsed = json.loads(cleaned)
             except json.JSONDecodeError as exc:

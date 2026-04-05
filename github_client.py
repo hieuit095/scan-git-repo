@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,11 +38,14 @@ logger = logging.getLogger("gitscan.github")
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 
 # ── Humanization Constants ────────────────────────────────────────────────────
-HUMAN_DELAY_MIN_S = 2.0
-HUMAN_DELAY_MAX_S = 5.0
+# Conservative delays tuned to stay well below GitHub rate limits (5000 pts/hr)
+# GraphQL search typically costs 1-10 points per query; 2+ seconds between calls
+# keeps usage at ~1-2% of rate limit budget per token
+HUMAN_DELAY_MIN_S = 5.0
+HUMAN_DELAY_MAX_S = 10.0
 
-HUMAN_DELAY_CONTEXT_MIN_S = 1.0
-HUMAN_DELAY_CONTEXT_MAX_S = 3.0
+HUMAN_DELAY_CONTEXT_MIN_S = 3.0
+HUMAN_DELAY_CONTEXT_MAX_S = 7.0
 
 # Proactively pause when remaining budget drops below this fraction
 RATE_LIMIT_PAUSE_THRESHOLD = 0.25  # 25%
@@ -199,6 +203,205 @@ class GitHubRateLimitError(GitHubClientError):
         )
 
 
+class TokenStatus:
+    """Tracks rate limit state for a single GitHub token in the fleet."""
+    
+    def __init__(self, token: str, index: int) -> None:
+        self.token = token
+        self.index = index
+        self.remaining: Optional[int] = None
+        self.total: int = GRAPHQL_RATE_LIMIT_BUDGET
+        self.reset_at: Optional[str] = None
+    
+    @property
+    def fraction_remaining(self) -> float:
+        """Returns the fraction of rate limit remaining (0.0 to 1.0)."""
+        if self.remaining is None:
+            return 1.0  # Unknown = assume healthy
+        if self.total <= 0:
+            return 1.0
+        return self.remaining / self.total
+    
+    @property
+    def is_exhausted(self) -> bool:
+        """True if this token is below 25% threshold."""
+        return self.fraction_remaining < RATE_LIMIT_PAUSE_THRESHOLD
+    
+    @property
+    def display_name(self) -> str:
+        """Short name for logging: Token#1, Token#2, etc."""
+        return f"Token#{self.index + 1}"
+
+
+class TokenFleetManager:
+    """
+    Manages a fleet of GitHub tokens with automatic rotation when rate limits
+    drop below the 25% threshold. Ensures the scanner never stops.
+    """
+    
+    def __init__(self, tokens: List[str]) -> None:
+        if not tokens:
+            raise ValueError("At least one GitHub token is required")
+        
+        self._tokens = tokens
+        self._statuses = [TokenStatus(t, i) for i, t in enumerate(tokens)]
+        self._active_index = 0
+        self._lock = threading.Lock()
+        logger.info(f"🔄 [FLEET] Token Fleet initialized with {len(tokens)} tokens")
+    
+    @property
+    def active_token(self) -> str:
+        """Returns the currently active token."""
+        return self._tokens[self._active_index]
+    
+    @property
+    def active_status(self) -> TokenStatus:
+        """Returns the TokenStatus for the currently active token."""
+        return self._statuses[self._active_index]
+    
+    @property
+    def fleet_size(self) -> int:
+        """Total number of tokens in the fleet."""
+        return len(self._tokens)
+    
+    @property
+    def healthy_count(self) -> int:
+        """Number of tokens above the 25% threshold."""
+        return sum(1 for s in self._statuses if not s.is_exhausted)
+    
+    def get_token(self) -> str:
+        """
+        Returns the currently active token, automatically rotating if needed.
+        This method is called before EVERY request.
+        """
+        with self._lock:
+            active = self._statuses[self._active_index]
+            
+            # Check if current token needs rotation (below 25%)
+            if active.is_exhausted:
+                self._rotate_to_next_healthy()
+            
+            return self.active_token
+    
+    def _rotate_to_next_healthy(self) -> None:
+        """
+        Find the next healthy token and rotate to it.
+        If ALL tokens are exhausted, triggers a fleet-wide pause.
+        """
+        if self.healthy_count == 0:
+            # ALL tokens exhausted - find earliest reset time
+            earliest = min((s for s in self._statuses), key=lambda s: s.reset_at or "9999")
+            wait_seconds = self._seconds_until_reset(earliest.reset_at)
+            logger.warning(
+                "🔴 [FLEET] ALL TOKENS EXHAUSTED! Waiting %.0fs for earliest reset "
+                "(%s at %s)",
+                wait_seconds,
+                earliest.display_name,
+                earliest.reset_at or "unknown",
+            )
+            time.sleep(wait_seconds)
+            # Reset all tokens after waiting
+            for s in self._statuses:
+                s.remaining = None
+                s.reset_at = None
+            return
+        
+        # Find next healthy token
+        original_index = self._active_index
+        for _ in range(len(self._statuses)):
+            self._active_index = (self._active_index + 1) % len(self._statuses)
+            if not self._statuses[self._active_index].is_exhausted:
+                old_status = self._statuses[original_index]
+                new_status = self._statuses[self._active_index]
+                old_pct = old_status.fraction_remaining * 100
+                new_pct = new_status.fraction_remaining * 100
+                new_rem = new_status.remaining if new_status.remaining is not None else "?"
+                new_tot = new_status.total
+                logger.info(
+                    "🔄 [FLEET] %s exhausted (%.0f%%). Swapping to %s (%.0f%%, %s/%s)",
+                    old_status.display_name,
+                    old_pct,
+                    new_status.display_name,
+                    new_pct,
+                    new_rem,
+                    new_tot,
+                )
+                return
+        
+        # Should not reach here, but safety fallback
+        self._active_index = 0
+    
+    def _seconds_until_reset(self, reset_at: Optional[str]) -> float:
+        """Calculate seconds until a rate limit reset."""
+        if not reset_at:
+            return 60.0  # Default 60 seconds
+        
+        try:
+            reset_dt = datetime.fromisoformat(reset_at.replace("Z", "+00:00"))
+            now = datetime.now(timezone.utc)
+            delta = (reset_dt - now).total_seconds()
+            return max(0.1, delta)
+        except (ValueError, TypeError):
+            return 60.0
+    
+    def update_token_state(self, token: str, remaining: Optional[int], total: int, reset_at: Optional[str]) -> None:
+        """
+        Update the rate limit state for a specific token.
+        Called after each GraphQL response is parsed.
+        """
+        with self._lock:
+            for status in self._statuses:
+                if status.token == token:
+                    status.remaining = remaining
+                    status.total = total
+                    status.reset_at = reset_at
+                    
+                    pct = status.fraction_remaining
+                    if pct < 0.05:
+                        logger.critical(f"🔴 [FLEET] {status.display_name} CRITICAL: {remaining}/{total} ({pct*100:.0f}%)")
+                    elif pct < RATE_LIMIT_PAUSE_THRESHOLD:
+                        logger.warning(f"🟡 [FLEET] {status.display_name} WARNING: {remaining}/{total} ({pct*100:.0f}%)")
+                    break
+    
+    def get_fleet_summary(self) -> str:
+        """Returns a human-readable fleet status string."""
+        active = self._statuses[self._active_index]
+        healthy = self.healthy_count
+        total = self.fleet_size
+        remaining = active.remaining if active.remaining is not None else "?"
+        total_limit = active.total
+        return f"Fleet: [{healthy}/{total}] Active: {active.display_name} ({remaining}/{total_limit})"
+    
+    def get_active_token_suffix(self) -> str:
+        """Returns the last 4 characters of the currently active token for display."""
+        token = self.active_token
+        return token[-4:] if len(token) >= 4 else token
+    
+    def get_all_token_gauges(self) -> str:
+        """
+        Returns a compact multi-token gauge string for the TUI dashboard.
+        Format: "T1:85% T2:100% T3:62% T4:⚠️EX" for 4 tokens.
+        """
+        parts = []
+        for s in self._statuses:
+            if s.remaining is None:
+                pct_str = "?"
+            else:
+                pct = s.fraction_remaining * 100
+                pct_str = f"{pct:.0f}%"
+            
+            if s.index == self._active_index:
+                marker = "→"
+            elif s.is_exhausted:
+                marker = "⚠️"
+            else:
+                marker = " "
+            
+            parts.append(f"T{s.index + 1}:{marker}{pct_str}")
+        
+        return " ".join(parts)
+
+
 class GitHubClient:
     """
     Production-grade GitHub GraphQL API client with:
@@ -216,10 +419,10 @@ class GitHubClient:
 
     def __init__(self, config: ScanConfig) -> None:
         self._config = config
-        self._token = config.github_token
+        self._fleet = TokenFleetManager(config.github_tokens)
         self._client = httpx.Client(
             headers={
-                "Authorization": f"Bearer {self._token}",
+                "Authorization": f"Bearer {self._fleet.active_token}",
                 "Content-Type": "application/json",
                 "User-Agent": "BountyHunterRadar/1.0",
             },
@@ -231,9 +434,12 @@ class GitHubClient:
             ),
             follow_redirects=True,
         )
-        self._rate_limit_remaining: Optional[int] = None
-        self._rate_limit_total: int = GRAPHQL_RATE_LIMIT_BUDGET
-        self._rate_limit_reset_at: Optional[str] = None
+        # Note: per-token rate limit tracking is now done via fleet manager
+    
+    @property
+    def fleet(self) -> TokenFleetManager:
+        """Expose fleet manager for UI/stats access."""
+        return self._fleet
 
     def close(self) -> None:
         """Explicitly close the underlying HTTP client."""
@@ -256,7 +462,7 @@ class GitHubClient:
         date_end: str,
     ) -> List[MacroTargetData]:
         """Search for Macro-Targets (grant programs, ecosystem funds) directly."""
-        keywords = '"Grant Program" OR "Ecosystem Fund" OR "Paid Contributors" OR "Bounty" OR "Help Wanted" OR "Good First Issue" OR "Contribute"'
+        keywords = 'grant OR bounty OR funding OR "gitcoin" OR "opencollective" OR "algora" OR "retroactive public goods"'
         pages_to_fetch = max(1, self._config.max_search_pages)
         
         all_macros = []
@@ -310,7 +516,7 @@ class GitHubClient:
                     stars=node.get("stargazerCount", 0),
                     updated_at=node.get("updatedAt", ""),
                     merged_prs=node.get("pullRequests", {}).get("totalCount", 0),
-                    closed_prs=0,
+                    closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
                     repo_funding=funding,
                     has_funding_yml=has_funding_yml,
                 )
@@ -329,7 +535,96 @@ class GitHubClient:
                 break
             self._humanized_delay("search")
                 
+        logger.info(
+            "RAW COUNT: Macro search complete. Fetched %d ecosystems across %s.",
+            len(all_macros),
+            language,
+        )
         return all_macros
+
+    def search_friendly_repos(
+        self,
+        language: str,
+        star_min: int,
+        star_max: int,
+        date_start: str,
+        date_end: str,
+    ) -> List[MacroTargetData]:
+        """Search for Friendly Repos (Training grounds) directly."""
+        # Vowel bypass: Forces GitHub's text indexer to evaluate the dragnet using
+        # common English vowels. Every repository has an 'a', 'e', or 'i' in its
+        # name, description, or readme — ensuring the indexer processes the query.
+        keywords = '"a" OR "e" OR "i" in:name,description,readme is:public archived:false'
+        pages_to_fetch = max(1, self._config.max_search_pages)
+        
+        all_friendly = []
+        query_string = (
+            f'{keywords} '
+            f"language:{language} "
+            f"stars:{star_min}..{star_max}"
+        )
+        logger.info("GitHub friendly search query: %s", query_string)
+        cursor: Optional[str] = None
+        pages_fetched = 0
+
+        while pages_fetched < pages_to_fetch:
+            self._proactive_rate_limit_pause()
+            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": cursor}
+            
+            data = self._execute_graphql(SEARCH_MACRO_REPOS_QUERY, variables)
+            search_data = data.get("search")
+            if not search_data: break
+            
+            self._update_rate_limit_state(data)
+            
+            for node in search_data.get("nodes", []):
+                if not node: continue
+
+                readme_obj = node.get("readme_md") or node.get("readme_rst") or {}
+                readme_text = readme_obj.get("text", "") if isinstance(readme_obj, dict) else ""
+                
+                funding_yml_obj = node.get("funding_yml") or {}
+                funding_yml_text = funding_yml_obj.get("text", "") if isinstance(funding_yml_obj, dict) else ""
+                has_funding_yml = bool(funding_yml_text and funding_yml_text.strip())
+
+                lang_obj = node.get("primaryLanguage") or {}
+                
+                funding = RepositoryFundingData(
+                    has_sponsorships=node.get("hasSponsorshipsEnabled", False),
+                    funding_links=[FundingLink(platform=l.get("platform", ""), url=l.get("url", "")) 
+                                    for l in node.get("fundingLinks", []) if isinstance(l, dict)]
+                )
+                
+                md = MacroTargetData(
+                    repo_url=node.get("url", ""),
+                    repo_name_with_owner=node.get("nameWithOwner", ""),
+                    description=node.get("description") or "",
+                    readme=readme_text,
+                    language=lang_obj.get("name", "unknown") if lang_obj else "unknown",
+                    stars=node.get("stargazerCount", 0),
+                    updated_at=node.get("updatedAt", ""),
+                    merged_prs=node.get("pullRequests", {}).get("totalCount", 0),
+                    closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
+                    repo_funding=funding,
+                    has_funding_yml=has_funding_yml,
+                )
+                all_friendly.append(md)
+            
+            page_info = search_data.get("pageInfo", {})
+            pages_fetched += 1
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
+            self._humanized_delay("search")
+                
+        logger.info(
+            "RAW COUNT: Friendly search complete. Fetched %d ecosystems across %s.",
+            len(all_friendly),
+            language,
+        )
+        return all_friendly
 
     def search_issues(
         self,
@@ -356,7 +651,7 @@ class GitHubClient:
         pages_per_lang = max(1, self._config.max_search_pages)
         
         query_string = (
-            f'"/bounty $" '
+            f'bounty OR "paid issue" OR "algora.io" OR "polar.sh" OR "issuehunt" OR "bountysource" OR "gitcoin.co" '
             f"is:issue is:open no:assignee "
             f"language:{language} "
             f"stars:{star_min}..{star_max} "
@@ -395,6 +690,7 @@ class GitHubClient:
             
             # Keep track of the total issues available on GitHub matching this query
             total_count = search_data.get("issueCount", total_count)
+            logger.info("RAW COUNT: %d matching issues available on GitHub for this shard.", total_count)
 
             nodes = search_data.get("nodes", [])
             if not nodes:
@@ -429,7 +725,7 @@ class GitHubClient:
             self._humanized_delay("pagination")
 
         logger.info(
-            "Issue search complete. Fetched %d issues across %s.",
+            "RAW COUNT: Issue search complete. Fetched %d issues across %s.",
             len(lang_issues),
             language,
         )
@@ -605,36 +901,15 @@ class GitHubClient:
     def _proactive_rate_limit_pause(self) -> None:
         """
         Check last-known rate limit state BEFORE issuing a request.
-        If remaining quota is below 25% of the total budget, proactively
-        sleep until the reset window.
+        With the fleet, this is now delegated to the fleet manager which
+        handles rotation automatically. This method is kept for API compatibility.
         """
-        if self._rate_limit_remaining is None:
-            return  # No data yet — first request
-
-        threshold = int(self._rate_limit_total * RATE_LIMIT_PAUSE_THRESHOLD)
-        if self._rate_limit_remaining > threshold:
-            return  # Comfortable margin
-
-        wait_seconds = self._seconds_until_reset(self._rate_limit_reset_at)
-
-        logger.warning(
-            "⚠ PROACTIVE RATE LIMIT PAUSE: Only %d/%d points remaining "
-            "(threshold: %d). Pausing for %.1f seconds until reset at %s.",
-            self._rate_limit_remaining,
-            self._rate_limit_total,
-            threshold,
-            wait_seconds,
-            self._rate_limit_reset_at or "unknown",
-        )
-
-        time.sleep(wait_seconds)
-
-        self._rate_limit_remaining = None
-        self._rate_limit_reset_at = None
-        logger.info("Rate limit pause complete. Resuming operations.")
+        # Fleet manager handles rotation in get_token()
+        # This method is now a no-op as rotation happens at token fetch time
+        pass
 
     def _update_rate_limit_state(self, data: Dict[str, Any]) -> None:
-        """Extract and store rateLimit fields from a GraphQL response."""
+        """Extract and store rateLimit fields from a GraphQL response into fleet manager."""
         rate_limit = data.get("rateLimit")
         if not rate_limit or not isinstance(rate_limit, dict):
             return
@@ -644,37 +919,21 @@ class GitHubClient:
         limit = rate_limit.get("limit")
         cost = rate_limit.get("cost", "?")
 
-        if isinstance(remaining, int):
-            self._rate_limit_remaining = remaining
-        if isinstance(reset_at, str):
-            self._rate_limit_reset_at = reset_at
-        if isinstance(limit, int) and limit > 0:
-            self._rate_limit_total = limit
+        # Get the token that was used for this request
+        token_used = self._fleet.active_token
+
+        if isinstance(remaining, int) and isinstance(limit, int) and limit > 0:
+            self._fleet.update_token_state(token_used, remaining, limit, reset_at)
+        elif isinstance(remaining, int):
+            self._fleet.update_token_state(token_used, remaining, GRAPHQL_RATE_LIMIT_BUDGET, reset_at)
 
         logger.debug(
-            "Rate limit updated: remaining=%s/%s, cost=%s, resets_at=%s",
-            self._rate_limit_remaining,
-            self._rate_limit_total,
+            "[FLEET] Token %s rate limit: remaining=%s, cost=%s, resets_at=%s",
+            self._fleet.active_status.display_name,
+            remaining,
             cost,
-            self._rate_limit_reset_at,
+            reset_at,
         )
-
-        if isinstance(remaining, int):
-            pct = remaining / self._rate_limit_total if self._rate_limit_total > 0 else 0
-            if pct < 0.05:
-                logger.critical(
-                    "🔴 CRITICAL: GitHub rate limit at %.1f%% (%d remaining). "
-                    "Imminent throttle risk.",
-                    pct * 100,
-                    remaining,
-                )
-            elif pct < RATE_LIMIT_PAUSE_THRESHOLD:
-                logger.warning(
-                    "🟡 WARNING: GitHub rate limit at %.1f%% (%d remaining). "
-                    "Proactive pause will engage before next request.",
-                    pct * 100,
-                    remaining,
-                )
 
     # ── GraphQL Execution with Retry ───────────────────────────────────────
 
@@ -692,30 +951,34 @@ class GitHubClient:
 
         while attempt <= self.MAX_RETRIES:
             try:
+                # HOT-SWAP: Get fresh token from fleet (handles rotation if needed)
+                current_token = self._fleet.get_token()
+                
+                # Dynamically update the Authorization header without closing session
+                self._client.headers["Authorization"] = f"Bearer {current_token}"
+                
                 response = self._client.post(
                     GITHUB_GRAPHQL_URL, content=payload
                 )
 
-                # HTTP 429: Primary rate limit
+                # HTTP 429: Primary rate limit - rotate token and retry immediately
                 if response.status_code == 429:
-                    retry_after = self._parse_retry_after(response)
                     logger.warning(
-                        "[RATE LIMIT HIT] Sleeping for %.1f seconds before retrying...",
-                        retry_after,
+                        "[FLEET] HTTP 429 received on %s. Rotating token and retrying...",
+                        self._fleet.active_status.display_name,
                     )
-                    time.sleep(retry_after)
+                    # Mark current token as exhausted to trigger rotation
+                    self._fleet.update_token_state(current_token, 0, 5000, None)
                     continue
 
-                # HTTP 403: Secondary rate limit / abuse detection
+                # HTTP 403: Secondary rate limit / abuse detection - rotate token
                 if response.status_code == 403:
-                    retry_after = self._parse_retry_after_for_403(response)
                     logger.warning(
-                        "[RATE LIMIT HIT] Sleeping for %.1f seconds before retrying... "
-                        "(HTTP 403, Response: %s)",
-                        retry_after,
-                        response.text[:300],
+                        "[FLEET] HTTP 403 received on %s. Rotating token and retrying...",
+                        self._fleet.active_status.display_name,
                     )
-                    time.sleep(retry_after)
+                    # Mark current token as exhausted to trigger rotation
+                    self._fleet.update_token_state(current_token, 0, 5000, None)
                     continue
 
                 # Transient server errors

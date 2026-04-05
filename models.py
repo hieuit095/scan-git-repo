@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, timezone
-from typing import List, Optional, Dict, Any
+from typing import ClassVar, List, Optional, Dict, Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 # ── Known Bounty Bots ──────────────────────────────────────────────────────────
 # Any comment author whose login matches these is treated as platform confirmation.
@@ -48,7 +48,7 @@ BOUNTY_COMMAND_REGEX = re.compile(
 
 
 class ScanConfig(BaseModel):
-    github_token: str = Field(..., min_length=1)
+    github_tokens: List[str] = Field(..., min_length=1)
     minimax_api_key: str = Field(..., min_length=1)
     stars_min: int = Field(default=50, ge=0)
     stars_max: int = Field(default=5000, ge=1)
@@ -58,6 +58,7 @@ class ScanConfig(BaseModel):
     min_qualified_repos: int = Field(default=10, ge=1)
     max_repos: int = Field(default=20, ge=1)
     ai_batch_size: int = Field(default=10, ge=1)
+    ai_max_tokens: int = Field(default=20000, ge=5000, le=100000)
     max_search_pages: int = Field(default=5, ge=1)
     output_dir: str = Field(default=".")
     target_issue_file: str = Field(default="target_issue.json")
@@ -129,8 +130,16 @@ class ScanConfig(BaseModel):
     @classmethod
     def from_env(cls, **cli_overrides: object) -> ScanConfig:
         raw_languages = os.getenv("TARGET_LANGUAGES", "")
+        
+        # Parse comma-separated GitHub tokens from GITHUB_TOKENS env var
+        raw_tokens = os.getenv("GITHUB_TOKENS", os.getenv("GITHUB_TOKEN", ""))
+        if isinstance(raw_tokens, str):
+            tokens_list = [t.strip() for t in raw_tokens.split(",") if t.strip()]
+        else:
+            tokens_list = []
+        
         env_map: dict[str, Any] = {
-            "github_token": os.getenv("GITHUB_TOKEN", ""),
+            "github_tokens": tokens_list,
             "minimax_api_key": os.getenv("MINIMAX_API_KEY", ""),
             "stars_min": int(os.getenv("STARS_MIN", "50")),
             "stars_max": int(os.getenv("STARS_MAX", "5000")),
@@ -139,6 +148,7 @@ class ScanConfig(BaseModel):
             "target_languages": raw_languages,
             "min_qualified_repos": int(os.getenv("MIN_QUALIFIED_REPOS", "10")),
             "ai_batch_size": int(os.getenv("AI_BATCH_SIZE", "10")),
+            "ai_max_tokens": int(os.getenv("AI_MAX_TOKENS", "20000")),
             "output_dir": os.getenv("SCAN_OUTPUT_DIR", "."),
             "target_issue_file": os.getenv("TARGET_ISSUE_FILE", "target_issue.json"),
             "target_repo_file": os.getenv("TARGET_REPO_FILE", "target_repo.json"),
@@ -146,6 +156,7 @@ class ScanConfig(BaseModel):
             "min_friendly_score": float(os.getenv("MIN_FRIENDLY_SCORE", "6.0")),
             "daemon_mode": os.getenv("DAEMON_MODE", "false").lower() == "true",
             "daemon_sleep_minutes": int(os.getenv("DAEMON_SLEEP_MINUTES", "15")),
+            "continuous_mode": os.getenv("CONTINUOUS_MODE", "false").lower() == "true",
             "max_split_depth": int(os.getenv("MAX_SPLIT_DEPTH", "3")),
         }
         merged = {k: v for k, v in env_map.items()}
@@ -229,6 +240,8 @@ class IssueData(BaseModel):
         default=False,
         description="True if a known bounty bot confirmed the reward in a comment.",
     )
+    # Private attribute for scanner-internal use (not serialized to JSON)
+    _force_paid_eval: bool = PrivateAttr(default=False)
 
     def passes_hard_filters(self) -> tuple[bool, str]:
         """
@@ -373,8 +386,10 @@ class MacroTargetData(BaseModel):
     def passes_hard_filters(self) -> tuple[bool, str]:
         if self.repo_value_score < 2:
             return False, f"Repo value score too low ({self.repo_value_score}/10)"
-        if self.merge_rate < 0.15:
-            return False, f"Merge rate too low ({self.merge_rate:.2f})"
+        # NOTE: Financial targets (found via macro search with grant/bounty/funding keywords)
+        # bypass merge_rate check. Money is King — if they have funding keywords,
+        # we don't care about their merge speed. The AI will evaluate the money.
+        # Only strict Dragnet/Friendly targets (if any) would have merge_rate enforced.
         return True, "passed"
 
     def estimate_tokens(self) -> int:
@@ -407,6 +422,30 @@ class MiniMaxVerdict(BaseModel):
     friendliness_score: int = 0
     ai_policy: str = "Unknown"
 
+    @field_validator("bounty_amount", mode="before")
+    @classmethod
+    def validate_bounty_amount(cls, v: object) -> str:
+        """Cast all types to string safely; reject hallucinations > $50k."""
+        if v is None:
+            return "unknown"
+        raw = str(v).strip()
+        if not raw or raw.lower() in ("unknown", "none", "", "null"):
+            return "unknown"
+        cleaned = (
+            raw.lower()
+            .replace("$", "")
+            .replace(",", "")
+            .replace("usd", "")
+            .strip()
+        )
+        try:
+            value = float(cleaned)
+        except (ValueError, TypeError):
+            return "unknown"
+        if value > 50_000.0 or value < 0:
+            return "unknown"
+        return raw  # preserve original formatting if valid
+
 
 # ── Verification Status Constants ─────────────────────────────────────────────
 VERIFICATION_VERIFIED = "VERIFIED"        # Maintainer command + bot confirmation
@@ -418,6 +457,8 @@ class TargetEntry(BaseModel):
     entry_type: str = Field(default="issue", description="issue, repo, or friendly")
     issue_url: str
     repo_url: str
+    # V4.2: Legacy alias for repo_url (execution scripts expect .target)
+    target: str = Field(default="", description="Alias for repo_url for backward compatibility with git_pr_loop.ps1")
     language: str = "unknown"
     stars: int = 0
     bounty_amount: str = "unknown"
@@ -435,6 +476,72 @@ class TargetEntry(BaseModel):
         description="VERIFIED | UNVERIFIED | SUSPECTED",
     )
     scanned_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    # ── Bounty Amount Hard-Cap Validator ───────────────────────────────────────
+    # Prevents AI hallucination crashes: ecosystem funds ($2M) mistakenly
+    # returned as single-issue bounties. No single PR pays > $50,000.
+    BOUNTY_HARD_CAP: ClassVar[float] = 50000.0
+
+    @field_validator("bounty_amount", mode="before")
+    @classmethod
+    def validate_bounty_amount(cls, v: object) -> str:
+        """Safely parse bounty_amount, cap hallucinations at $50k, reject garbage."""
+        if v is None:
+            return "unknown"
+
+        raw = str(v).strip()
+        if not raw or raw.lower() in ("unknown", "none", "", "null"):
+            return "unknown"
+
+        # Strip currency symbols and commas
+        cleaned = (
+            raw.lower()
+            .replace("$", "")
+            .replace(",", "")
+            .replace("usd", "")
+            .replace("usd", "")
+            .strip()
+        )
+
+        try:
+            value = float(cleaned)
+        except (ValueError, TypeError):
+            return "unknown"
+
+        # Hard-cap: > $50,000 is a hallucination (no single PR pays this)
+        if value > cls.BOUNTY_HARD_CAP:
+            return "unknown"
+
+        if value < 0:
+            return "unknown"
+
+        # Return original formatting if small enough, otherwise the cleaned numeric
+        return raw
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def validate_language(cls, v: object) -> str:
+        """V4.2: Force language to lowercase for validator compatibility."""
+        if v is None:
+            return "unknown"
+        return str(v).lower()
+
+    def model_post_dump(self) -> None:
+        """Ensure target is always synced with repo_url after any modifications."""
+        if self.repo_url and not self.target:
+            self.target = self.repo_url
+        elif self.target and not self.repo_url:
+            self.repo_url = self.target
+
+    def model_dump(self, **kwargs) -> Dict[str, Any]:
+        """Override dump to ensure target is always present when repo_url is."""
+        data = super().model_dump(**kwargs)
+        # Ensure target mirrors repo_url for backward compatibility
+        if data.get("repo_url") and not data.get("target"):
+            data["target"] = data["repo_url"]
+        elif data.get("target") and not data.get("repo_url"):
+            data["repo_url"] = data["target"]
+        return data
 
 
 class ScanResult(BaseModel):

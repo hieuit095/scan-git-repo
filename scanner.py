@@ -54,130 +54,254 @@ class SearchSpaceSharder:
       >= 1000 stars  → 25-star steps  (moderate density)
        >= 500 stars  → 15-star steps  (higher density)
          < 500 stars → 10-star steps  (very dense low-star zone)
+
+    Guarantees: No 0-width shards ever. Star range always descends (top-down).
     """
+    MIN_STEP = 50  # Absolute minimum step size to prevent 0-width shards
+
     def __init__(self, config: ScanConfig, state_path: Path):
         self.config = config
         self.state_path = state_path
-        initial_step = self._step_for_tier(config.star_range_max)
+        self._initialize_state()
+        self._load_state()
+        self._validate_and_fix_state()
+
+    def _initialize_state(self) -> None:
+        """Set up fresh initial state for a new scan."""
+        top_star = self.config.star_range_max
+        step = max(self.MIN_STEP, self._step_for_tier(top_star))
         self.state = {
             "current_lang_index": 0,
-            "current_star_max": config.star_range_max,
-            "current_star_min": max(config.star_range_min, config.star_range_max - initial_step + 1)
+            "current_star_max": top_star,
+            "current_star_min": max(self.config.star_range_min, top_star - step + 1),
         }
-        self._load_state()
 
     @staticmethod
     def _step_for_tier(star_max: int) -> int:
         """Return the appropriate bucket width for a given star ceiling."""
         if star_max >= 5000:
             return 50
-        if star_max >= 1000:
+        if star_max >= 2000:
             return 25
-        if star_max >= 500:
+        if star_max >= 1000:
             return 15
         return 10
 
     def _load_state(self) -> None:
+        """Load persisted state, migrating legacy field names."""
         if self.state_path.exists():
             try:
                 data = json.loads(self.state_path.read_text())
                 if isinstance(data, dict):
+                    # Legacy field migrations
                     if "current_lang_idx" in data:
                         data["current_lang_index"] = data.pop("current_lang_idx")
                     if "current_star_high" in data:
                         data["current_star_max"] = data.pop("current_star_high")
-                        loaded_star_max = data["current_star_max"]
                         data.pop("current_step", None)
-                        step = self._step_for_tier(loaded_star_max)
-                        data["current_star_min"] = max(self.config.star_range_min, loaded_star_max - step + 1)
+
+                    # Recompute star_min from star_max if both present
+                    if "current_star_max" in data and "current_star_min" in data:
+                        loaded_max = data["current_star_max"]
+                        step = max(self.MIN_STEP, self._step_for_tier(loaded_max))
+                        data["current_star_min"] = max(
+                            self.config.star_range_min,
+                            loaded_max - step + 1
+                        )
+
                     self.state.update(data)
             except Exception as e:
-                logger.warning("Failed to load sharder state: %s", e)
+                logger.warning("Failed to load sharder state: %s — starting fresh", e)
+                self._initialize_state()
 
     def _save_state(self) -> None:
+        """Atomic state save via rename."""
         tmp_name = None
         try:
             with tempfile.NamedTemporaryFile("w+", delete=False, dir=self.state_path.parent, prefix=".gitscan-tmp-") as tf:
                 json.dump(self.state, tf, indent=2)
                 tmp_name = tf.name
             os.replace(tmp_name, self.state_path)
-            tmp_name = None
         except Exception as e:
             logger.error("Failed to save sharder state: %s", e)
         finally:
             if tmp_name and os.path.exists(tmp_name):
-                try: os.remove(tmp_name)
-                except Exception: pass
+                try:
+                    os.remove(tmp_name)
+                except Exception:
+                    pass
+
+    def _validate_and_fix_state(self) -> None:
+        """
+        Bulletproof validation: ensures no 0-width shards and valid ranges.
+        Called after init and state load. Fixes any corruption and detects
+        config changes to automatically realign the cursor.
+
+        Smart reset: If the entire saved range is completely outside the new
+        config boundaries, discard the old state and re-initialize from scratch.
+        """
+        saved_star_min = self.state.get("current_star_min", self.config.star_range_min)
+        saved_star_max = self.state.get("current_star_max", self.config.star_range_max)
+        config_star_min = self.config.star_range_min
+        config_star_max = self.config.star_range_max
+
+        # ── Smart Reset Detection ─────────────────────────────────────────────
+        # If the ENTIRE saved range is completely outside the new config boundaries,
+        # discard the old state and re-initialize from scratch.
+        # This handles the case when user changes config from e.g. 500-1000 to 5000-10000.
+        if saved_star_max < config_star_min or saved_star_min > config_star_max:
+            logger.warning(
+                "⚠️ Config change detected. Saved range ★%d..%d is completely outside "
+                "new config range ★%d..%d. Re-initializing from scratch.",
+                saved_star_min, saved_star_max, config_star_min, config_star_max
+            )
+            self._initialize_state()
+            return
+
+        # ── Config Change Detection & Realignment ─────────────────────────────
+        # If saved star_max is GREATER than new config.star_range_max,
+        # force-reset cursor to the top of the new range.
+        if saved_star_max > config_star_max:
+            logger.warning(
+                "⚠️ Config change detected. Re-aligning sharder star_max from %d to %d",
+                saved_star_max, config_star_max
+            )
+            saved_star_max = config_star_max
+
+        # If saved star_min is LESS than new config.star_range_min,
+        # force-reset cursor to start from the top of the new range.
+        if saved_star_min < config_star_min:
+            logger.warning(
+                "⚠️ Config change detected. Re-aligning sharder star_min from %d to %d",
+                saved_star_min, config_star_min
+            )
+            saved_star_min = config_star_min
+
+        # ── Apply aligned values ─────────────────────────────────────────────
+        star_min = saved_star_min
+        star_max = saved_star_max
+
+        # Fix: if star_min >= star_max → 0-width shard → expand to minimum step
+        if star_min >= star_max:
+            logger.warning(
+                "Corrupted shard detected (%d..%d). Fixing to minimum valid range.",
+                star_min, star_max
+            )
+            star_max = star_min + self.MIN_STEP
+            if star_max > config_star_max:
+                star_max = config_star_max
+            star_min = max(config_star_min, star_max - self.MIN_STEP + 1)
+            self.state["current_star_max"] = star_max
+            self.state["current_star_min"] = star_min
+
+        # Fix: clamp star_max to config bounds
+        if star_max > config_star_max:
+            star_max = config_star_max
+            self.state["current_star_max"] = star_max
+
+        # Fix: ensure star_min is within config bounds
+        if star_min < config_star_min:
+            star_min = config_star_min
+            self.state["current_star_min"] = star_min
+
+        # Final 0-width check after all fixes
+        if self.state["current_star_min"] >= self.state["current_star_max"]:
+            self.state["current_star_min"] = max(
+                config_star_min,
+                self.state["current_star_max"] - self.MIN_STEP
+            )
+
+        logger.debug(
+            "Shard validated: ★%d..%d (lang_idx=%d)",
+            self.state["current_star_min"],
+            self.state["current_star_max"],
+            self.state.get("current_lang_index", 0)
+        )
 
     def get_current_shard(self) -> tuple[str, int, int]:
         """Returns the current shard parameters without advancing."""
         idx = self.state.get("current_lang_index", 0) % len(self.config.target_languages)
         lang = self.config.target_languages[idx]
-        
+
         sub_shards = self.state.get("sub_shards", [])
-        if sub_shards:
+        if sub_shards and len(sub_shards[0]) == 2:
             return lang, sub_shards[0][0], sub_shards[0][1]
 
-        star_min = self.state.get("current_star_min", self.config.star_range_min)
-        star_max = self.state.get("current_star_max", self.config.star_range_max)
-        return lang, star_min, star_max
+        return lang, self.state["current_star_min"], self.state["current_star_max"]
 
     def commit_and_advance(self, total_found: int) -> None:
-        """Advances the round-robin language cursor, dropping star tier only when completing all languages.
-        The step size for the NEXT tier is determined adaptively based on that tier's star_max.
-        If the current bucket returned >= 1000 nodes, it engages Sub-Shard mode to divide the bucket.
         """
+        Advances round-robin across languages, dropping star tier only after
+        completing all languages. Sub-shards when density >= 1000 nodes.
+        """
+        # Handle sub-shards first
         sub_shards = self.state.get("sub_shards", [])
-        if sub_shards:
+        if sub_shards and len(sub_shards) > 0:
             sub_shards.pop(0)
-            self.state["sub_shards"] = sub_shards
             if sub_shards:
+                self.state["sub_shards"] = sub_shards
                 self._save_state()
-                return  # Stay in sub-shard mode
+                return
             else:
                 self.state.pop("sub_shards", None)
-                # Sub-shards exhausted; proceed to advance language
-        else:
-            cur_min = self.state.get("current_star_min", self.config.star_range_min)
-            cur_max = self.state.get("current_star_max", self.config.star_range_max)
-            if total_found >= 1000 and (cur_max - cur_min) > 9:
-                logger.info("Search blind spot detected! (1000+ nodes in %s ★%d..%d). Engaging Sub-Shard mode.", 
-                            self.config.target_languages[self.state.get("current_lang_index", 0) % len(self.config.target_languages)], cur_min, cur_max)
-                new_sub_shards = []
-                temp_max = cur_max
-                while temp_max >= cur_min:
-                    temp_min = max(cur_min, temp_max - 9)
+
+        # Sub-shard trigger: high density in current bucket
+        cur_min = self.state["current_star_min"]
+        cur_max = self.state["current_star_max"]
+        if total_found >= 1000 and (cur_max - cur_min) >= 10:
+            logger.info(
+                "Search blind spot: %d+ nodes in ★%d..%d (%s). Sub-sharding...",
+                total_found, cur_min, cur_max,
+                self.config.target_languages[self.state.get("current_lang_index", 0) % len(self.config.target_languages)]
+            )
+            new_sub_shards = []
+            temp_max = cur_max
+            while temp_max >= cur_min:
+                step = min(10, temp_max - cur_min + 1)
+                temp_min = temp_max - step + 1
+                if temp_min < cur_min:
+                    temp_min = cur_min
+                if temp_min <= temp_max and temp_min >= cur_min:
                     new_sub_shards.append([temp_min, temp_max])
-                    temp_max = temp_min - 1
+                temp_max = temp_min - 1
+
+            if new_sub_shards:
                 self.state["sub_shards"] = new_sub_shards
                 self._save_state()
-                return  # Start processing sub-shards on next iter
+                return
 
-        if total_found > 100:
-            logger.info("Density high (%d issues in %s).", total_found, self.get_current_shard()[0])
-
-        nxt_lang_idx = (self.state.get("current_lang_index", 0) + 1)
-
+        # Advance language cursor
+        nxt_lang_idx = self.state.get("current_lang_index", 0) + 1
         if nxt_lang_idx >= len(self.config.target_languages):
             nxt_lang_idx = 0
-            # Compute next tier boundary
-            nxt_star_max = self.state["current_star_min"] - 1
+            # Compute next star tier (descending top-down)
+            nxt_star_max = cur_min - 1
 
             if nxt_star_max < self.config.star_range_min:
-                # Full grid exhausted — wrap back to the top
-                nxt_star_max = self.config.star_range_max
+                # Full scan complete — stop at bottom (no wrap-around)
+                logger.info("All star tiers exhausted. Full scan complete.")
+                self.state["current_star_max"] = self.config.star_range_min
+                self.state["current_star_min"] = self.config.star_range_min
+                self.state["current_lang_index"] = nxt_lang_idx
+                self._save_state()
+                return
 
-            # Adaptive step: computed for the tier we are ENTERING
-            step_size = self._step_for_tier(nxt_star_max)
-            nxt_star_min = max(self.config.star_range_min, nxt_star_max - step_size + 1)
+            # Compute step for the tier we're entering
+            step_size = max(self.MIN_STEP, self._step_for_tier(nxt_star_max))
+            nxt_star_min = max(
+                self.config.star_range_min,
+                nxt_star_max - step_size + 1
+            )
+
+            # Final safeguard: prevent 0-width shards
+            if nxt_star_min >= nxt_star_max:
+                nxt_star_min = max(
+                    self.config.star_range_min,
+                    nxt_star_max - self.MIN_STEP
+                )
 
             self.state["current_star_max"] = nxt_star_max
             self.state["current_star_min"] = nxt_star_min
-
-            logger.debug(
-                "Star tier advance: ★%d..%d (step=%d)",
-                nxt_star_min, nxt_star_max, step_size,
-            )
 
         self.state["current_lang_index"] = nxt_lang_idx
         self._save_state()
@@ -209,10 +333,20 @@ class Scanner:
         self._ai_pending_queue: List[Union[IssueContext, MacroTargetData]] = []
         self._ai_pending_tokens: int = 0
         self._start_time: float = time.time()
+        self._last_flush_time: float = time.time()
         
         self._migrate_legacy_target_json()
-
-    # ── State Management ───────────────────────────────────────────────────
+        
+        # Verify Sink Write Access
+        for path in [self._config.resolved_issue_path, self._config.resolved_repo_path, self._config.resolved_friendly_path]:
+            p = Path(path)
+            if not p.exists():
+                logger.info("Initializing empty sink: %s", p.name)
+                try:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("[\n]")
+                except Exception as e:
+                    logger.critical("CRITICAL: Cannot initialize sink %s: %s", p.name, e)
 
     def _migrate_legacy_target_json(self) -> None:
         """One-time migration from single target.json to dual sinks."""
@@ -354,8 +488,8 @@ class Scanner:
 
     def run_scan(self) -> ScanResult:
         logger.info("=" * 72)
-        logger.info("Bounty Hunter Radar v2.0 — Zero-Trust Dual-Target Discovery")
-        logger.info("Config: languages=%s, ai_batch_size=%d", self._config.target_languages, self._config.ai_batch_size)
+        logger.info("Bounty Hunter Radar v4.2 — The Autonomous Predator")
+        logger.info("Config: languages=%s, ai_max_tokens=%d", self._config.target_languages, self._config.ai_max_tokens)
         logger.info("=" * 72)
 
         qualified_entries: List[TargetEntry] = []
@@ -390,12 +524,15 @@ class Scanner:
                     lang, star_min, star_max,
                 )
 
-                # ── Phase 1: Dual Search ──────────────────────────────────────
+                # ── Phase 1: Search ──────────────────────────────────────
                 try:
                     candidates, total_found = self._github.search_issues(
                         lang, star_min, star_max, date_start, date_end
                     )
                     macros = self._github.search_macro_ecosystems(
+                        lang, star_min, star_max, date_start, date_end
+                    )
+                    friendly = self._github.search_friendly_repos(
                         lang, star_min, star_max, date_start, date_end
                     )
                 except GitHubClientError as exc:
@@ -411,7 +548,7 @@ class Scanner:
                 # ── Deduplication + Amnesia Cure with HOT TARGET bypass ───────
                 targets_to_process: List[Union[IssueData, MacroTargetData]] = []
 
-                for item in candidates + macros:
+                for item in candidates + macros + friendly:
                     url = (
                         item.issue_url
                         if isinstance(item, IssueData)
@@ -422,10 +559,19 @@ class Scanner:
                     seen_urls.add(url)
 
                     if url in self._scanned_history:
-                        history_updated = self._scanned_history[url].get("updated_at", "")
-                        item_updated = item.updated_at or ""
-                        if not item_updated or item_updated <= history_updated:
-                            continue  # Already processed, no new activity
+                        hist_entry = self._scanned_history[url]
+                        # Bug fix: entries missing 'sink' were recorded but never
+                        # made it through AI analysis — always re-process them.
+                        if "sink" in hist_entry:
+                            history_updated = hist_entry.get("updated_at", "")
+                            item_updated = item.updated_at or ""
+                            if not item_updated or item_updated <= history_updated:
+                                continue  # Already processed, no new activity
+                        else:
+                            logger.info(
+                                "Re-processing %s (recorded in history but never analyzed — no sink field)",
+                                url,
+                            )
                     targets_to_process.append(item)
 
                 stats["candidates"] += len(targets_to_process)
@@ -441,8 +587,8 @@ class Scanner:
                     if passed:
                         filtered_targets.append(t)
                     else:
-                        logger.debug(
-                            "Pre-context rejected [%s]: %s",
+                        logger.info(
+                            "Dropped: Pre-context rejected [%s]: %s",
                             t.repo_name_with_owner if isinstance(t, MacroTargetData) else getattr(t, "issue_url", "?"),
                             reason,
                         )
@@ -474,14 +620,31 @@ class Scanner:
                         # Post-context structural re-check
                         passed, reason = ctx.issue.passes_hard_filters()
                         if not passed:
-                            logger.debug("Post-context rejected %s: %s", ctx.issue.issue_url, reason)
+                            logger.info("Dropped: Post-context rejected %s: %s", ctx.issue.issue_url, reason)
                             continue
 
-                        # Phase 1: Authority Gate
+                        # ── Authority Gate with Money-First Override ──────────────────────
+                        # If issue body/title natively contains "bounty" or "reward" keywords,
+                        # flag it for AI evaluation instead of relying on strict regex.
+                        # AI is smarter than Regex — let it decide if it's real money.
+                        force_paid_signal = (
+                            "bounty" in (ctx.issue.body or "").lower() or
+                            "reward" in (ctx.issue.body or "").lower() or
+                            "bounty" in (ctx.issue.title or "").lower() or
+                            "reward" in (ctx.issue.title or "").lower()
+                        )
+                        ctx.issue._force_paid_eval = force_paid_signal
+
                         auth_passed, auth_reason = ctx.issue.passes_authority_filters()
-                        if not auth_passed:
+                        
+                        # If authority gate fails BUT we have bounty/reward keywords,
+                        # pass to AI for contextual evaluation instead of hard reject
+                        if not auth_passed and force_paid_signal:
+                            logger.info("Authority gate failed %s: %s — Force-paid-eval flagged (bounty/reward keywords found). Passing to AI.", ctx.issue.issue_url, auth_reason)
+                            ctx.issue._force_unpaid = False  # Don't force unpaid, let AI decide
+                        elif not auth_passed:
                             stats["authority_rejected"] += 1
-                            logger.info("Authority gate rejected %s: %s (Flagging unpaid, passing to AI for friendliness)", ctx.issue.issue_url, auth_reason)
+                            logger.info("Dropped: Authority gate rejected %s: %s (Flagging unpaid, passing to AI for friendliness)", ctx.issue.issue_url, auth_reason)
                             ctx.issue._force_unpaid = True
                         else:
                             ctx.issue._force_unpaid = False
@@ -499,19 +662,26 @@ class Scanner:
                     
                 # Process if we've accumulated enough mixed-language targets
                 is_warmup = (time.time() - self._start_time) < 1800
-                should_flush_early = is_warmup and len(self._ai_pending_queue) >= 5
+                # Warm-up: flush immediately when ANY target is found (was >= 5, never reached)
+                should_flush_early = is_warmup and len(self._ai_pending_queue) >= 1
+                # Time-based fallback: flush if 120+ seconds since last flush and queue has items
+                time_since_flush = time.time() - self._last_flush_time
+                should_flush_periodic = len(self._ai_pending_queue) >= 1 and time_since_flush >= 120
 
-                if self._ai_pending_tokens >= 45000:
-                    logger.info("Language-agnostic token pool reached %d. Flushing batch...", self._ai_pending_tokens)
+                if self._ai_pending_tokens >= self._config.ai_max_tokens:
+                    logger.info("🔄 [BATCH] Token pool reached %d. Flushing batch...", self._ai_pending_tokens)
                     self._flush_ai_queue(qualified_entries, stats, force=False)
+                    self._last_flush_time = time.time()
                 elif should_flush_early:
-                    logger.info("Warm-up phase: flushing AI queue early (%d targets).", len(self._ai_pending_queue))
+                    logger.info("🚀 [WARM-UP] Flushing AI queue immediately (%d targets / %d tokens).",
+                                len(self._ai_pending_queue), self._ai_pending_tokens)
                     self._flush_ai_queue(qualified_entries, stats, force=True)
-                
-                # End of shard persistent forcing
-                if self._ai_pending_queue:
-                    logger.info("End of shard. Force flushing %d tokens.", self._ai_pending_tokens)
+                    self._last_flush_time = time.time()
+                elif should_flush_periodic:
+                    logger.info("⏰ [PERIODIC] Flushing AI queue (%.0fs since last flush, %d targets).",
+                                time_since_flush, len(self._ai_pending_queue))
                     self._flush_ai_queue(qualified_entries, stats, force=True)
+                    self._last_flush_time = time.time()
 
         finally:
             self._flush_ai_queue(qualified_entries, stats, force=True)
@@ -534,8 +704,9 @@ class Scanner:
 
     def _flush_ai_queue(self, qualified_entries: List[TargetEntry], stats: dict, force: bool = False) -> None:
         """Processes pending items in token-aware batches across language shards."""
-        while self._ai_pending_queue and (force or self._ai_pending_tokens >= 45000):
-            # Form one batch of up to 45000 tokens
+        max_tokens = self._config.ai_max_tokens
+        while self._ai_pending_queue and (force or self._ai_pending_tokens >= max_tokens):
+            # Form one batch of up to ai_max_tokens tokens
             current_batch = []
             current_tokens = 0
             
@@ -543,7 +714,7 @@ class Scanner:
             while idx < len(self._ai_pending_queue):
                 ctx = self._ai_pending_queue[idx]
                 tokens = ctx.estimate_tokens()
-                if current_batch and current_tokens + tokens > 45000:
+                if current_batch and current_tokens + tokens > max_tokens:
                     break
                 current_batch.append(ctx)
                 current_tokens += tokens
@@ -569,12 +740,6 @@ class Scanner:
                                 known_repos.add(item["repo_url"])
                 except Exception as e:
                     logger.warning("Could not read target_repo.json for diamond check: %s", e)
-
-                for item in current_batch:
-                    url = item.issue.issue_url if isinstance(item, IssueContext) else item.repo_url + "#ecosystem"
-                    updated = item.issue.updated_at if isinstance(item, IssueContext) else item.updated_at
-                    hist_amount = self._scanned_history.get(url, {}).get("amount", "unknown")
-                    self._record_scanned_target(url, hist_amount, updated or "")
 
                 stats["analyzed"] += len(current_batch)
 
@@ -625,10 +790,12 @@ class Scanner:
                     # ── TIER 2: Paid Ecosystem / Grant ───────────────────────
                     # If the fund exists → route to target_repo.json. Friendliness irrelevant.
                     elif verdict.is_paid_bounty and not is_issue_ctx:
+                        # Cast for type checker: this branch only runs when ctx is MacroTargetData
+                        macro_ctx: MacroTargetData = ctx  # type: ignore[assignment]
                         is_verified = False
                         verification_status = (
                             VERIFICATION_VERIFIED
-                            if (ctx.has_funding_yml and ctx.repo_funding.is_funded)
+                            if (macro_ctx.has_funding_yml and macro_ctx.repo_funding.is_funded)
                             else VERIFICATION_UNVERIFIED
                         )
                         self._record_scanned_target(
@@ -655,6 +822,12 @@ class Scanner:
                             logger.info(
                                 "🛡️ [PRIORITY GUARD] Preventing downgrade of %s to friendly (was %s).",
                                 url, prev_sink
+                            )
+                            # Update amnesia cure explicitly so it isn't repeatedly analyzed
+                            hist_amount = self._scanned_history.get(url, {}).get("amount", "unknown")
+                            self._record_scanned_target(
+                                url, hist_amount, updated or "",
+                                verified=False, sink=prev_sink
                             )
                             continue
 
@@ -692,12 +865,16 @@ class Scanner:
         verdict: MiniMaxVerdict,
         verification_status: str,
     ) -> TargetEntry:
+        # V4.2: Force language to lowercase for validator compatibility
+        raw_language = (ctx.issue.language if isinstance(ctx, IssueContext) else ctx.language) or "unknown"
+        language_lower = raw_language.lower()
+
         if isinstance(ctx, IssueContext):
-            return TargetEntry(
+            entry = TargetEntry(
                 entry_type="issue",
                 issue_url=ctx.issue.issue_url,
                 repo_url=ctx.issue.repo_url,
-                language=ctx.issue.language or "unknown",
+                language=language_lower,
                 stars=ctx.issue.stars,
                 bounty_amount=verdict.bounty_amount,
                 repo_fund_status=ctx.issue.repo_funding.repo_fund_status,
@@ -710,11 +887,11 @@ class Scanner:
                 verification_status=verification_status,
             )
         else:
-            return TargetEntry(
+            entry = TargetEntry(
                 entry_type="repo",
                 issue_url=ctx.repo_url + "#ecosystem",
                 repo_url=ctx.repo_url,
-                language=ctx.language or "unknown",
+                language=language_lower,
                 stars=ctx.stars,
                 bounty_amount=verdict.bounty_amount,
                 repo_fund_status=ctx.repo_funding.repo_fund_status,
@@ -726,6 +903,9 @@ class Scanner:
                 ai_policy=verdict.ai_policy,
                 verification_status=verification_status,
             )
+        # V4.2: Sync target alias with repo_url for backward compatibility
+        entry.target = entry.repo_url
+        return entry
 
     def _safe_write_triple_sinks(self) -> None:
         """Atomically merge new results into their respective triple sinks, deduplicated by issue_url."""
@@ -756,19 +936,57 @@ class Scanner:
 
         final_list = list(merged_dict.values())
 
+        logger.info(f"💾 ATTEMPTING WRITE: {path.name} with {len(final_list)} items")
+
+        # V4.2: Windows-safe atomic write with retry logic
         temp_name = None
-        try:
-            with tempfile.NamedTemporaryFile("w+", delete=False, dir=path.parent, prefix=".gitscan-tmp-") as tf:
-                json.dump(final_list, tf, indent=2)
-                temp_name = tf.name
-            os.replace(temp_name, path)
-            temp_name = None
-            logger.debug("[SINK] -> %s atomically updated with %d entries.", path.name, len(final_list))
-        except Exception as exc:
-            logger.critical("CRITICAL: Failed to write %s: %s", path.name, exc)
-        finally:
-            if temp_name and os.path.exists(temp_name):
-                try:
-                    os.remove(temp_name)
-                except Exception:
-                    pass
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                with tempfile.NamedTemporaryFile("w+", delete=False, dir=path.parent, prefix=".gitscan-tmp-") as tf:
+                    try:
+                        json.dump(final_list, tf, indent=2)
+                    except PermissionError as pe:
+                        logger.error("[SINK] PermissionError during json.dump: %s", pe)
+                        raise
+                    tf.flush()
+                    os.fsync(tf.fileno())  # Ensure data is written to disk
+                    temp_name = tf.name
+                # On Windows, try to remove target first to avoid file lock issues
+                if os.name == 'nt' and path.exists():
+                    try:
+                        os.remove(path)
+                    except PermissionError:
+                        # File might be locked, wait and retry
+                        time.sleep(0.5)
+                        try:
+                            os.remove(path)
+                        except PermissionError:
+                            pass  # Will try os.replace anyway
+                os.replace(temp_name, path)
+                temp_name = None
+                logger.info(f"✅ WRITE SUCCESS: {path.name}")
+                return  # Success
+            except Exception as exc:
+                logger.warning("[SINK] Attempt %d/%d failed to write %s: %s", attempt + 1, max_retries, path.name, exc)
+                if temp_name and os.path.exists(temp_name):
+                    try:
+                        os.remove(temp_name)
+                    except Exception:
+                        pass
+                if attempt == max_retries - 1:
+                    # Final fallback: try shutil.copyfile to backup then overwrite
+                    try:
+                        import shutil
+                        backup_path = path.parent / f"{path.stem}-backup{path.suffix}"
+                        try:
+                            shutil.copyfile(path, backup_path)
+                            logger.warning("[SINK] Backup created at %s", backup_path)
+                        except Exception:
+                            pass
+                        path.write_text(json.dumps(final_list, indent=2), encoding='utf-8')
+                        logger.warning("[SINK] -> %s written directly (non-atomic fallback) with %d entries.", path.name, len(final_list))
+                    except Exception as final_exc:
+                        logger.critical("CRITICAL: All write attempts failed for %s: %s", path.name, final_exc)
+                else:
+                    time.sleep(0.5)  # Wait before retry

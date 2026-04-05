@@ -81,7 +81,7 @@ Every scan cycle searches for two types of financial targets simultaneously, wit
 
 ### 🔀 Language-Agnostic High-Density Batch Engine
 
-Targets from every shard iteration and every language accumulate into a shared **45,000-token pending queue**. Batches are dispatched to MiniMax only when the queue reaches maximum density:
+Targets from every shard iteration and every language accumulate into a shared **AI_MAX_TOKENS pending queue** (default: 45,000). Batches are dispatched to MiniMax only when the queue reaches maximum density:
 
 ```
 [Python ★5000..4950] → +17 contexts → queue: 9 800 tokens
@@ -90,7 +90,11 @@ Targets from every shard iteration and every language accumulate into a shared *
 ...
 [Solidity ★5000..4950] → +14 contexts → queue: 45 700 tokens ← FLUSH!
 → MiniMax receives 1 batch: 61 mixed targets, 45 700 tokens
+
+Tokens accumulate natively across language shards and star bounds without forcing premature flushes.
 ```
+
+Set `AI_MAX_TOKENS` (env) or `--ai-max-tokens` (CLI) to tune flush frequency. Lower values trigger more frequent API calls but finer-grained batching.
 
 At scan end, any remaining queued targets are force-flushed as a final batch.
 
@@ -386,8 +390,10 @@ python main.py \
 | `STAR_RANGE_MAX` | ➖ | `5000` | Upper bound of the star bucket grid |
 | `MIN_QUALIFIED_REPOS` | ➖ | `10` | Stop after N qualified targets (paid + training combined) |
 | `AI_BATCH_SIZE` | ➖ | `10` | Parallel AI batch size |
+| `AI_MAX_TOKENS` | ➖ | `45000` | Max tokens per MiniMax request (range: 5000-100000) |
 | `DAEMON_MODE` | ➖ | `false` | `"true"` to run as daemon |
 | `DAEMON_SLEEP_MINUTES` | ➖ | `15` | Minutes between daemon cycles |
+| `CONTINUOUS_MODE` | ➖ | `false` | `"true"` to run iterations forever without stopping |
 
 ---
 
@@ -403,6 +409,7 @@ Options:
   --min-qualified INT           Target number of qualified targets to find
   --max-issues INT              Max issues to process per iteration
   --ai-batch-size INT           Issues per AI verification batch
+  --ai-max-tokens INT           Max tokens per AI batch (default: 45000)
   --max-search-pages INT        GitHub search pages per language per iteration
   --output-dir TEXT             Output directory for generated files
   --target-issue-file TEXT      Filename for paid issue sink (default: target_issue.json)
@@ -456,7 +463,7 @@ scan-git-repo/
 │                    ├── SearchSpaceSharder (round-robin lang+stars)  │
 │                    ├── Phase 2: Hard Filters                        │
 │                    ├── Phase 3: Authority Gate                      │
-│                    ├── AIPendingQueue (45K-token cross-lang buffer) │
+│                    ├── AIPendingQueue (AI_MAX_TOKENS cross-lang buffer) │
 │                    ├── Phase 4: AI Verification ──→ [minimax_analyzer.py]│
 │                    │           ├── SYSTEM_PROMPT_MICRO (paid + friendliness)│
 │                    │           └── SYSTEM_PROMPT_MACRO (proof-of-payment + friendliness)│

@@ -61,7 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Environment Variables:
-  GITHUB_TOKEN          GitHub personal access token (required)
+  GITHUB_TOKENS         Comma-separated GitHub tokens (required, e.g. "ghp_A,ghp_B,ghp_C")
   MINIMAX_API_KEY       MiniMax API key for AI bounty verification (required)
   TARGET_LANGUAGES      Comma-separated target languages (required, e.g. "Python,JavaScript,Rust")
   SCAN_OUTPUT_DIR       Directory for output files (default: current directory)
@@ -73,6 +73,7 @@ Environment Variables:
   STAR_RANGE_MAX        Maximum repo star count for search (default: 5000)
   MIN_QUALIFIED_REPOS   Target number of bounties to find (default: 10)
   AI_BATCH_SIZE         Issues per AI verification batch (default: 10)
+  AI_MAX_TOKENS         Max tokens per AI batch compression (default: 45000, range: 5000-100000)
   DAEMON_MODE           Run continuously if "true" (default: false)
   DAEMON_SLEEP_MINUTES  Minutes between daemon cycles (default: 15)
 
@@ -84,6 +85,15 @@ Examples:
 """,
     )
 
+    parser.add_argument(
+        "--tokens",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated list of GitHub tokens (overrides GITHUB_TOKENS env var). "
+            'Example: --tokens "ghp_A,ghp_B,ghp_C"'
+        ),
+    )
     parser.add_argument(
         "--languages",
         type=str,
@@ -122,6 +132,12 @@ Examples:
         type=int,
         default=None,
         help="Number of issues to batch per AI verification call (default: 10, or AI_BATCH_SIZE env var).",
+    )
+    parser.add_argument(
+        "--ai-max-tokens",
+        type=int,
+        default=None,
+        help="Max tokens per AI batch compression (default: 45000, range: 5000-100000, or AI_MAX_TOKENS env var).",
     )
     parser.add_argument(
         "--max-search-pages",
@@ -210,6 +226,8 @@ def main() -> int:
 
     # Build config from env + CLI overrides
     cli_overrides: dict[str, object] = {}
+    if args.tokens is not None:
+        cli_overrides["github_tokens"] = [t.strip() for t in args.tokens.split(",") if t.strip()]
     if args.languages is not None:
         cli_overrides["target_languages"] = args.languages
     if args.stars_min is not None:
@@ -222,6 +240,8 @@ def main() -> int:
         cli_overrides["max_repos"] = args.max_issues
     if args.ai_batch_size is not None:
         cli_overrides["ai_batch_size"] = args.ai_batch_size
+    if args.ai_max_tokens is not None:
+        cli_overrides["ai_max_tokens"] = args.ai_max_tokens
     if args.max_search_pages is not None:
         cli_overrides["max_search_pages"] = args.max_search_pages
     if args.output_dir is not None:
@@ -248,7 +268,7 @@ def main() -> int:
     except ValidationError as exc:
         logger.error("Configuration error:\n%s", exc)
         print(
-            "\n✗ Configuration is invalid. Make sure GITHUB_TOKEN and "
+            "\n✗ Configuration is invalid. Make sure GITHUB_TOKENS and "
             "MINIMAX_API_KEY are set in your environment or .env file.\n",
             file=sys.stderr,
         )
