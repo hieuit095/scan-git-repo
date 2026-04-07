@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "agent_id": "a9e66dabec3e06d9d",
+      "agent_type": "Explore",
+      "started_at": "2026-04-06T13:55:15.910Z",
+      "parent_mode": "none",
+      "status": "completed",
+      "completed_at": "2026-04-06T13:56:05.925Z",
+      "duration_ms": 50015
+    },
+    {
+      "agent_id": "aa1b65a614e94ffa1",
+      "agent_type": "Explore",
+      "started_at": "2026-04-06T13:55:15.967Z",
+      "parent_mode": "none",
+      "status": "completed",
+      "completed_at": "2026-04-06T13:56:30.358Z",
+      "duration_ms": 74391
+    }
+  ],
+  "total_spawned": 1,
+  "total_completed": 2,
+  "total_failed": 0,
+  "last_updated": "2026-04-06T13:56:30.471Z"
+}

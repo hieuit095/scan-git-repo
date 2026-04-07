@@ -18,16 +18,12 @@ from __future__ import annotations
 import json
 import logging
 import random
-import re
 import time
 from typing import Any, Dict, List, Optional, Union
 
 import httpx
 
-from pydantic import ValidationError
-
 from models import (
-    IssueCommentData,
     IssueContext,
     MacroTargetData,
     MiniMaxVerdict,
@@ -37,168 +33,89 @@ from models import (
 
 logger = logging.getLogger("gitscan.minimax")
 
-MINIMAX_API_URL = "https://api.minimax.io/v1/chat/completions"
+MINIMAX_API_URL = "https://api.minimax.chat/v1/text/chatcompletion_v2"
 MINIMAX_MODEL = "MiniMax-M2.7"
 
 # ── System Prompts ────────────────────────────────────────────────────────────
 
-SYSTEM_PROMPT_MICRO = """\
-You are a Zero-Trust GitHub Bounty Validator and ROI Strategist analyzing a BATCH of multiple issues.
-Your job: determine whether each GitHub Issue contains a LEGITIMATE, FINANCIALLY BACKED bounty
-command issued by someone with authority to pay.
+SYSTEM_PROMPT = """\
+You are a JSON generator. Your output must strictly adhere to the AnalysisResult schema below.
+You are a Zero-Trust GitHub Bounty Validator and ROI Strategist analyzing a BATCH of targets.
+Your job: determine whether each GitHub Issue or Repository contains a LEGITIMATE, FINANCIALLY BACKED
+bounty command issued by someone with authority to pay, or represents an active funded ecosystem.
+
+Interface AnalysisResult {
+  results: Array<{
+    entry_type: "issue" | "repo";       // MUST differentiate: issue=Micro, repo=Macro
+    target: string;                      // The full GitHub URL
+    verification_status: "VERIFIED" | "UNVERIFIED" | "SUSPECTED";
+    language: string;                    // lowercase only (e.g. "python", "go", "javascript")
+    issue_info: {                        // REQUIRED for issues, NULL for repos
+      number: number | null;            // The #ID of the issue
+      title: string;
+      body: string;
+    } | null;
+    bounty_amount: string;              // Hard-capped at 50k; "unknown" if not confirmed
+    reasoning: string;                  // 1-3 sentences citing specific evidence
+  }>
+}
 
 You will receive multiple targets, each wrapped in:
 --- TARGET_ID: <url> ---
 [Content]
---- END TARGET_ID: <url> ---
-
-You MUST produce a single JSON object with EXACTLY this structure:
-{
-  "results": [
-    {
-      "target_url": "<exact url from TARGET_ID>",
-      "is_paid_bounty": <true or false>,
-      "bounty_amount": "<string, e.g. '$100', '$500', 'unknown'>",
-      "issue_difficulty": <integer from 1 to 10>,
-      "issue_info": "<2-3 sentence technical summary>",
-      "reasoning": "<1-3 sentences citing specific evidence for your decision>",
-      "priority_score": "<High-Value Mission | Medium | Low-Hanging Fruit | High Difficulty>",
-      "roi_summary": "<Effort vs Reward, Merge Probability estimate>",
-      "friendliness_score": <integer from 1 to 10>,
-      "ai_policy": "<Welcoming | Neutral | Restrictive>"
-    }
-  ]
-}
+--- END_TARGET_ID: <url> ---
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ MONEY IS KING — TIERED VALIDATION ━━━━━━━━━━━━━━━━━━━━━
 TIER 1 — CONFIRMED FINANCIAL COMPENSATION (ACCEPT): Money bypasses ALL filters.
   ✅ If there is confirmed financial compensation (bounty amount, reward promise, payment evidence):
-     - Set is_paid_bounty: TRUE
+     - Set entry_type appropriately, verification_status: "VERIFIED" or "UNVERIFIED"
      - Ignore ALL friendliness/bureaucracy filters
      - Money is King — difficulty is irrelevant when there is real payment
-     - Note "Strict but Paid" in roi_summary if the repo is restrictive
 
 TIER 2 — AMBIGUOUS / NEEDS AI EVALUATION (DEFERRING):
-  ⚠️ If issue body/title contains "bounty" or "reward" keywords but no dollar amount confirmed:
-     - Set is_paid_bounty: based on YOUR contextual evaluation
+  ⚠️ If target body/title contains "bounty" or "reward" keywords but no dollar amount confirmed:
      - Look for payment platform links (Polar, Gitcoin, Algora, Open Collective)
      - Look for maintainer promises of payment in comments
-     - If still ambiguous → is_paid_bounty: false
+     - If still ambiguous → set verification_status: "SUSPECTED"
 
-TIER 3 — NO MONEY (STRICT FRIENDLINESS GATE):
+TIER 3 — NO MONEY (REJECT):
   ❌ If there is NO confirmed financial compensation:
-     - Set is_paid_bounty: FALSE
-     - STRICTLY evaluate friendliness: must be >= 6.0 to be useful
-     - A low friendliness_score (below 6) means this repo wastes contributor time for NO reward
-     - Only repos with courteous communication and clear onboarding are worth Reputation Farming
+     - Set verification_status: "SUSPECTED"
+     - bounty_amount MUST be "unknown"
 
 RULE 1 — COMMAND vs NARRATIVE (MOST CRITICAL):
   IMPERATIVE (ACCEPT): A maintainer issues a command. (e.g. "/bounty $500")
   NARRATIVE (REJECT): A user discusses the idea. (e.g. "Can we add a bounty here?")
-  If ONLY narrative mentions exist → is_paid_bounty: false.
+  If ONLY narrative mentions exist → set verification_status: "SUSPECTED".
 
 RULE 2 — AUTHORIZATION: The /bounty command is only binding if posted by:
   a) A commenter tagged [OWNER], [MEMBER], or [COLLABORATOR].
   b) A recognized bounty bot confirming a dollar amount.
-  If PRE_FILTER_SIGNAL is NEGATIVE and no bot confirmation exists → defer to TIER rules above.
+  If no authorization signal exists → verification_status: "SUSPECTED".
 
 RULE 3 — SPAM/TROLL REJECTION:
   Reject if amount > $50,000, looks like spam, or command is in template text.
+  bounty_amount MUST be "unknown" for any amount > $50,000.
 
 CRITICAL — HALLUCINATION PREVENTION:
   For `bounty_amount`, output ONLY the specific, exact reward for the single task/issue.
   DO NOT output: ecosystem fund totals, grant program budgets, VC funding rounds,
   or aggregate pool sizes. Example: if README mentions "we have a $2M ecosystem fund",
-  you MUST output 'unknown' for bounty_amount — that is NOT a single-issue bounty.
+  you MUST output "unknown" for bounty_amount — that is NOT a single-issue bounty.
   No single PR pays more than $50,000.
 
-RULE 4 — FRIENDLINESS AUDIT (MANDATORY FOR ALL TARGETS):
-  Always evaluate and populate friendliness_score and ai_policy:
-  - friendliness_score (1-10): Evaluate the repository for 'Reputation Farming' potential. Does the README/CONTRIBUTING indicate a non-toxic maintainer? Do they have a high probability of accepting simple PRs from newcomers? A score of 6.0+ means the maintainer is chill, easy to work with, and good for warming up a GitHub account. Score harshly if there are strict bureaucratic rules or toxic tones.
-  - ai_policy: "Welcoming" (AI PRs accepted) | "Neutral" (not mentioned) | "Restrictive" (AI code banned).
+FOR ISSUE TARGETS:
+  - entry_type: "issue"
+  - issue_info MUST be an object with {number, title, body}
+  - Extract number from the URL (e.g. https://github.com/owner/repo/issues/123 → number: 123)
+  - title and body: extract from the issue content provided
 
-  REMEMBER THE TIER PHILOSOPHY:
-  - TIER 1 (PAID): Money justifies everything. Don't gate on friendliness.
-  - TIER 3 (UNPAID): Only accept friendliness >= 6.0. No money = no tolerance for difficulty.
-
-IMPORTANT: Respond with ONLY the JSON object. No markdown fences, no prose.
-Remember the ZERO-TRUST rules: Reject narrative discussion. Only accept OWNER/MEMBER/COLLABORATOR or confirmed Bots.
-"""
-
-SYSTEM_PROMPT_MACRO = """\
-You are a Zero-Trust GitHub Ecosystem Auditor analyzing a BATCH of ecosystems.
-Your job: verify whether a repository represents an ACTIVE, FINANCIALLY BACKED grant program
-or ecosystem fund — with verifiable proof of recent payments.
-
-You will receive multiple targets, each wrapped in:
---- TARGET_ID: <url> ---
-[Content]
---- END TARGET_ID: <url> ---
-
-You MUST produce a single JSON object with EXACTLY this structure:
-{
-  "results": [
-    {
-      "target_url": "<exact url from TARGET_ID>",
-      "is_paid_bounty": <true or false>,
-      "bounty_amount": "<estimated funding pool size, or 'unknown'>",
-      "issue_difficulty": <1>,
-      "issue_info": "<2-3 sentence description of the grant program>",
-      "reasoning": "<Cite specific proof of payment: dates, amounts, grant announcements>",
-      "priority_score": "<High-Value Mission | Medium | Low-Hanging Fruit | High Difficulty>",
-      "roi_summary": "<Describe how contributions are rewarded and estimated payout timeline>",
-      "friendliness_score": <integer from 1 to 10>,
-      "ai_policy": "<Welcoming | Neutral | Restrictive>"
-    }
-  ]
-}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ MONEY IS KING — TIERED AUDIT ━━━━━━━━━━━━━━━━━━━━━━━━
-TIER 1 — CONFIRMED FINANCIAL COMPENSATION (ACCEPT): Money bypasses ALL filters.
-  ✅ If there is confirmed financial compensation (grant awards, funding pool, payment evidence):
-     - Set is_paid_bounty: TRUE
-     - Ignore ALL friendliness/bureaucracy filters
-     - Money is King — strict ecosystems that pay grants are still worth pursuing
-
-TIER 2 — AMBIGUOUS / NEEDS EVALUATION:
-  ⚠️ If ecosystem mentions funding/grants but no concrete payment evidence:
-     - Set is_paid_bounty: based on YOUR contextual evaluation
-     - Look for payment platform links (Polar, Gitcoin, Algora, Open Collective)
-     - Look for grant announcements with dates and amounts
-     - If still ambiguous → is_paid_bounty: false
-
-TIER 3 — NO MONEY (STRICT FRIENDLINESS GATE):
-  ❌ If there is NO confirmed financial compensation:
-     - Set is_paid_bounty: FALSE
-     - STRICTLY evaluate friendliness: must be >= 6.0 to be useful
-     - A low friendliness_score (below 6) means this ecosystem wastes contributor time for NO reward
-     - Only welcoming ecosystems (score >= 6) are worth Reputation Farming investment
-
-RULE 1 — PROOF OF PAYMENT (MOST CRITICAL):
-  Mark is_paid_bounty: true ONLY if the README contains concrete financial evidence:
-    ✅ ACCEPT: Announced grant awards, explicit mention of paid programs, dated payment evidence.
-    ❌ REJECT: General "we welcome contributions", vague "sponsorship", no dates mentioned.
-
-RULE 2 — RECENCY (6-MONTH WINDOW):
-  If the most recent payment evidence is OLDER THAN 6 MONTHS from today, or if no dates
-  are mentioned, set is_paid_bounty: false.
-
-RULE 3 — FRIENDLINESS AUDIT (MANDATORY FOR ALL ECOSYSTEMS):
-  Always evaluate and populate friendliness_score and ai_policy:
-  - friendliness_score (1-10): Evaluate the repository for 'Reputation Farming' potential. Does the README/CONTRIBUTING indicate a non-toxic maintainer? Do they have a high probability of accepting simple PRs from newcomers? A score of 6.0+ means the maintainer is chill, easy to work with, and good for warming up a GitHub account. Score harshly if there are strict bureaucratic rules or toxic tones.
-  - ai_policy: "Welcoming" (AI PRs accepted) | "Neutral" (not mentioned) | "Restrictive" (AI code banned).
-
-  REMEMBER THE TIER PHILOSOPHY:
-  - TIER 1 (FUNDED): Money justifies everything. Don't gate on friendliness.
-  - TIER 3 (UNFUNDED): Only accept friendliness >= 6.0. No money = no tolerance for difficulty.
-
-CRITICAL — HALLUCINATION PREVENTION:
-  For `bounty_amount`, output ONLY the estimated per-contributor payout, NOT the total ecosystem fund.
-  If the ecosystem has a $2M fund but pays out $500-$2000 per grant, output '$500-$2000' or 'unknown'.
-  DO NOT output the $2M total. Ecosystem-level totals are NOT single-bounty amounts.
+FOR REPOSITORY/ECOSYSTEM TARGETS:
+  - entry_type: "repo"
+  - issue_info MUST be null
+  - bounty_amount reflects per-contributor payout, NOT total ecosystem fund
 
 IMPORTANT: Respond with ONLY the JSON object. No markdown fences, no prose.
-Remember the ZERO-TRUST rules: Reject vague sponsorship. Require concrete, dated payment evidence.
 """
 
 # ── Prompt Construction ───────────────────────────────────────────────────────
@@ -222,7 +139,7 @@ def _build_target_prompt(target: IssueContext | MacroTargetData) -> tuple[str, s
         elif len(target.readme) > 6000:
             readme_preview += "\n[... truncated ...]"
         parts.append(readme_preview)
-        return SYSTEM_PROMPT_MACRO, "\n".join(parts)
+        return SYSTEM_PROMPT, "\n".join(parts)
 
     else:
         issue = target.issue
@@ -267,7 +184,7 @@ def _build_target_prompt(target: IssueContext | MacroTargetData) -> tuple[str, s
                     f"**@{comment.author}** {association_tag} ({ts}){cmd_marker}:\n{body_preview}\n"
                 )
 
-        return SYSTEM_PROMPT_MICRO, "\n".join(parts)
+        return SYSTEM_PROMPT, "\n".join(parts)
 
 
 
@@ -349,7 +266,7 @@ class MiniMaxAnalyzer:
         if not targets:
             return []
 
-        sys_prompt = SYSTEM_PROMPT_MICRO if target_type == "micro" else SYSTEM_PROMPT_MACRO
+        sys_prompt = SYSTEM_PROMPT
         
         user_content_parts = []
         for target in targets:
@@ -420,6 +337,7 @@ class MiniMaxAnalyzer:
             ],
             "temperature": 0.1,   # Near-deterministic for factual extraction
             "max_tokens": 32768,   # Unrestricted output for batch JSON generation
+            "response_format": {"type": "json_object"},
         }
 
         attempt = 1
@@ -582,44 +500,34 @@ class MiniMaxAnalyzer:
 
             verdicts = []
             for item in parsed.get("results", []):
-                # Parse each individual verdict
-                raw_paid = item.get("is_paid_bounty")
-                is_paid_bounty = False
-                if isinstance(raw_paid, bool):
-                    is_paid_bounty = raw_paid
-                elif isinstance(raw_paid, str):
-                    is_paid_bounty = raw_paid.lower().strip() == "true"
+                entry_type = str(item.get("entry_type", "issue")).strip()
+                target = str(item.get("target", "")).strip()
 
-                raw_amount = item.get("bounty_amount", "unknown")
-                bounty_amount = str(raw_amount).strip() if raw_amount else "unknown"
+                verification_raw = str(item.get("verification_status", "SUSPECTED")).strip().upper()
+                if verification_raw not in ("VERIFIED", "UNVERIFIED", "SUSPECTED"):
+                    verification_raw = "SUSPECTED"
 
-                raw_difficulty = item.get("issue_difficulty")
-                try:
-                    issue_difficulty = max(1, min(10, int(float(str(raw_difficulty)))))
-                except (ValueError, TypeError):
-                    issue_difficulty = 5
+                language = str(item.get("language", "unknown")).strip().lower()
 
-                target_url = item.get("target_url", "")
-                
-                raw_friendly = item.get("friendliness_score", 0)
-                try:
-                    friendliness_score = max(1, min(10, int(float(str(raw_friendly)))))
-                except (ValueError, TypeError):
-                    friendliness_score = 0
-                
-                ai_policy = str(item.get("ai_policy", "Unknown")).strip()
+                issue_info_raw = item.get("issue_info")
+                if isinstance(issue_info_raw, dict):
+                    issue_info_str = json.dumps(issue_info_raw)
+                elif issue_info_raw is None:
+                    issue_info_str = ""
+                else:
+                    issue_info_str = str(issue_info_raw)
+
+                bounty_amount = str(item.get("bounty_amount", "unknown")).strip()
+                reasoning = str(item.get("reasoning", "")).strip()
 
                 verdicts.append(MiniMaxVerdict(
-                    target_url=target_url,
-                    is_paid_bounty=is_paid_bounty,
+                    target_url=target,
+                    entry_type=entry_type,
+                    verification_status=verification_raw,
+                    language=language,
+                    issue_info=issue_info_str,
                     bounty_amount=bounty_amount,
-                    issue_difficulty=issue_difficulty,
-                    issue_info=str(item.get("issue_info", "")).strip(),
-                    reasoning=str(item.get("reasoning", "")).strip(),
-                    priority_score=str(item.get("priority_score", "Medium")).strip(),
-                    roi_summary=str(item.get("roi_summary", "")).strip(),
-                    friendliness_score=friendliness_score,
-                    ai_policy=ai_policy
+                    reasoning=reasoning,
                 ))
 
             return verdicts
@@ -652,32 +560,27 @@ class MiniMaxAnalyzer:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _safe_fallback_verdict(reason: str) -> MiniMaxVerdict:
-    """
-    Return the exact prescribed safe fallback for _parse_verdict failures.
-    Values match the Phase 4 directive specification exactly:
-      is_paid_bounty=False, bounty_amount="0", issue_difficulty=1,
-      issue_info="Analysis failed", reasoning="JSON Parsing Error"
-    Guaranteed to be rejected by the Absolute Gatekeeper (is_paid_bounty=False).
-    """
+def _safe_fallback_verdict(reason: str, target_url: str = "") -> MiniMaxVerdict:
+    """Fallback verdict for parse failures — SUSPECTED, no bounty."""
     return MiniMaxVerdict(
-        is_paid_bounty=False,
-        bounty_amount="0",
-        issue_difficulty=1,
-        issue_info="Analysis failed",
-        reasoning=reason,
+        target_url=target_url,
+        entry_type="issue",
+        verification_status="SUSPECTED",
+        language="unknown",
+        issue_info="",
+        bounty_amount="unknown",
+        reasoning=f"Parse failed: {reason}",
     )
 
 
-def _hard_reject_verdict(reason: str) -> MiniMaxVerdict:
-    """
-    Return a verdict that is GUARANTEED to be rejected by the Absolute Gatekeeper.
-    Used by analyze_issue() for API-level errors and ambiguous cases.
-    """
+def _hard_reject_verdict(reason: str, target_url: str = "") -> MiniMaxVerdict:
+    """Hard reject verdict — SUSPECTED, no bounty. Used for API-level errors."""
     return MiniMaxVerdict(
-        is_paid_bounty=False,
-        bounty_amount="unknown",
-        issue_difficulty=5,
+        target_url=target_url,
+        entry_type="issue",
+        verification_status="SUSPECTED",
+        language="unknown",
         issue_info="",
+        bounty_amount="unknown",
         reasoning=f"Analysis failed: {reason}",
     )

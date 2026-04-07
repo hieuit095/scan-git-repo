@@ -147,38 +147,33 @@ Entry Points
    │  finally: _flush_ai_queue(force=True) ← drains remaining on exit    │
    │                                                                        │
    │  MiniMaxAnalyzer.analyze_batch(batch):                               │
-   │  ├── Issues  → SYSTEM_PROMPT_MICRO (Command vs Narrative, ROI,      │
-   │  │             + Reputation Farming friendliness_score + ai_policy)  │
-   │  └── Macros  → SYSTEM_PROMPT_MACRO (Proof of Payment, 6-month,      │
-   │                + Reputation Farming friendliness_score + ai_policy)  │
-   │  → List[MiniMaxVerdict]  (always includes friendliness fields)       │
+   │  └── All targets → SYSTEM_PROMPT (unified, OpenAI-compatible JSON)    │
+   │  → List[MiniMaxVerdict]  (entry_type, verification_status, language, │
+   │                           issue_info, bounty_amount, reasoning)       │
    │                                                                        │
    │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 5: TIERED GATEKEEPER + TRIPLE-SINK DISPATCH ────────────────  │
+   │  PHASE 5: ENTRY-TYPE-BASED SINK DISPATCH ───────────────────────────  │
    │                                                                        │
-   │  TIER 1 — PAID ISSUES (target_issue.json)                            │
-   │    Condition: verdict.is_paid_bounty == True AND isinstance(IssueCtx)│
+   │  ENTRY_TYPE == "issue" → target_issue.json                           │
+   │    Determined by: verdict.entry_type == "issue" OR ctx is IssueCtx │
    │    Gate: NONE — money justifies difficulty; friendliness ignored      │
-   │    Diamond detection: repo_url in known_repos → entry.diamond=True   │
-   │    verification_status: determine_verification_status()              │
+   │    Diamond detection: repo_url in known_repos → diamond_target=True  │
+   │    verification_status: from verdict.verification_status              │
    │    → _record_scanned_target(sink="issue")                            │
-   │    → entry.entry_type = "issue"                                       │
    │                                                                        │
-   │  TIER 2 — PAID ECOSYSTEMS (target_repo.json)                         │
-   │    Condition: verdict.is_paid_bounty == True AND isinstance(Macro)   │
-   │    Gate: NONE — grant existence is sufficient; friendliness ignored   │
-   │    verification_status: VERIFIED if has_funding_yml AND is_funded    │
+   │  ENTRY_TYPE == "repo" → target_repo.json                            │
+   │    Determined by: verdict.entry_type == "repo" OR ctx is MacroTargetData│
+   │    Gate: NONE — grant existence is sufficient; friendliness ignored  │
+   │    verification_status: from verdict OR has_funding_yml + is_funded  │
    │    → _record_scanned_target(sink="repo")                             │
-   │    → entry.entry_type = "repo"                                        │
    │                                                                        │
-   │  TIER 3 — REPUTATION FARMING / TRAINING (target_friendly.json)      │
-   │    Condition: verdict.is_paid_bounty == False                         │
-   │    Gate: STRICT — verdict.friendliness_score >= min_friendly_score   │
-   │      (default: 6.0 — "maintainer is chill, easy PRs accepted")       │
-   │    If score < threshold → stats["gatekept"] += 1 → continue          │
-   │    verification_status: "FRIENDLY"                                    │
+   │  ENTRY_TYPE == "friendly" / SUSPECTED → target_friendly.json         │
+   │    Determined by: verdict.entry_type == "friendly" OR verification_ │
+   │      status == "SUSPECTED" with no confirmed bounty                 │
+   │    Gate: friendliness_score >= min_friendly_score (default: 6.0)     │
+   │    Below threshold → stats["gatekept"] += 1 → continue             │
+   │    verification_status: "FRIENDLY"                                   │
    │    → _record_scanned_target(sink="friendly")                         │
-   │    → entry.entry_type = "friendly"                                    │
    │                                                                        │
    │  ALL tiers: _safe_write_triple_sinks()                                │
    │    → _atomic_merge_sink(resolved_issue_path, issues)                  │
@@ -205,7 +200,7 @@ Second scan (issue updated):
 
 Priority Guard (downgrade prevention):
   URL was recorded as sink="issue" (priority 3)
-  Later scan yields verdict.is_paid_bounty = false, friendliness_score = 9
+  Later scan yields verification_status = "SUSPECTED", friendliness_score = 9
   → _record_scanned_target(url, sink="friendly")
   → SINK_PRIORITY["friendly"]=1 < SINK_PRIORITY["issue"]=3
   → logger.DEBUG "Amnesia guard: skipping sink downgrade for url (issue → friendly)"
@@ -225,10 +220,11 @@ Bounty cancellation:
 │                              EXTERNAL APIs                                    │
 │  ┌─────────────────────────────────┐   ┌──────────────────────────────────┐  │
 │  │  GitHub GraphQL API             │   │  MiniMax Chat Completions API    │  │
-│  │  api.github.com/graphql         │   │  api.minimax.io/v1/chat/         │  │
-│  │  Auth: Bearer GITHUB_TOKEN[s]   │   │  Auth: Bearer MINIMAX_API_KEY    │  │
-│  │  Fleet: up to N tokens rotating │   │  Model: MiniMax-M2.7             │  │
-│  │  3 GraphQL query types          │   │  Reputation Farming scoring      │  │
+│  │  api.github.com/graphql         │   │  api.minimax.chat/v1/text/       │  │
+│  │  Auth: Bearer GITHUB_TOKEN[s]   │   │  chatcompletion_v2              │  │
+│  │  Fleet: up to N tokens rotating │   │  Auth: Bearer MINIMAX_API_KEY    │  │
+│  │  3 GraphQL query types          │   │  Model: MiniMax-M2.7             │  │
+│  │                                │   │  JSON mode enforced              │  │
 │  └─────────────────────────────────┘   └──────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────────┘
            │                                          │
@@ -298,31 +294,29 @@ Bounty cancellation:
 - **`resolved_repo_path`** (property): `output_dir / target_repo_file`
 - **`resolved_friendly_path`** (property): `output_dir / target_friendly_file`
 
-#### `IssueData` — Friendliness Fields
+#### `IssueData`
 - `friendliness_score: int = 0` — populated from AI verdict
 - `ai_policy: str = "Unknown"` — `Welcoming | Neutral | Restrictive`
 - `contributor_readiness: str = "Unknown"` — contextual note
 
-#### `MacroTargetData` — Friendliness Fields
+#### `MacroTargetData`
 - `friendliness_score: int = 0`
 - `ai_policy: str = "Unknown"`
 - `contributor_readiness: str = "Unknown"`
 - `passes_hard_filters()`: `repo_value_score >= 2 AND merge_rate >= 0.15`
-  - *(Note: threshold was lowered from 4 to 2 to allow more repos through to AI)*
 
-#### `MiniMaxVerdict` — Extended
+#### `MiniMaxVerdict` — v5 Schema (OpenAI-Compatible API)
 | Field | Type | Notes |
 |-------|------|-------|
 | `target_url` | `str` | Exact URL from TARGET_ID |
-| `is_paid_bounty` | `bool` | Core paid/unpaid gate |
-| `bounty_amount` | `str` | Amount or pool estimate |
-| `issue_difficulty` | `int` | 1–10 |
-| `issue_info` | `str` | 2–3 sentence summary |
-| `reasoning` | `str` | Evidence citation |
-| `priority_score` | `str` | ROI category |
-| `roi_summary` | `str` | Full ROI analysis + "Strict but Paid" note if applicable |
-| `friendliness_score` | `int` | **Always populated**, 1–10 |
-| `ai_policy` | `str` | **Always populated**: Welcoming / Neutral / Restrictive |
+| `entry_type` | `str` | `"issue"` or `"repo"` — drives sink routing |
+| `verification_status` | `str` | `VERIFIED` \| `UNVERIFIED` \| `SUSPECTED` |
+| `language` | `str` | Lowercase language name (e.g. `"python"`) |
+| `issue_info` | `str` | JSON string encoding `{number, title, body}` or `""` |
+| `bounty_amount` | `str` | Amount hard-capped at $50k; `"unknown"` if unconfirmed |
+| `reasoning` | `str` | 1–3 sentences citing specific evidence |
+
+Legacy fields removed: `is_paid_bounty`, `issue_difficulty`, `friendliness_score`, `ai_policy`, `priority_score`, `roi_summary`
 
 #### `TargetEntry` — Final output schema (all three sinks)
 | Field | Type | Notes |
@@ -330,19 +324,16 @@ Bounty cancellation:
 | `entry_type` | `str` | `"issue"` \| `"repo"` \| `"friendly"` |
 | `issue_url` | `str` | Issue URL; macro: `{repo_url}#ecosystem` |
 | `repo_url` | `str` | Parent repository URL |
-| `language` | `str` | Primary language |
-| `stars` | `int` | Star count at scan time |
-| `bounty_amount` | `str` | Amount, pool estimate, or `"unknown"` for training |
+| `target` | `str` | Alias for `repo_url` (backward compat for git_pr_loop.ps1) |
+| `language` | `str` | Lowercase language name |
+| `bounty_amount` | `str` | Amount hard-capped at $50k; `"unknown"` for training |
 | `repo_fund_status` | `str` | Platform funding status string |
-| `priority_score` | `str` | AI-assigned ROI category |
-| `roi_summary` | `str` | Full ROI analysis text |
-| `issue_difficulty` | `int` | Complexity 1–10 |
-| `issue_info` | `str` | Technical description |
-| `friendliness_score` | `int` | AI-assigned 1–10 (always present) |
-| `ai_policy` | `str` | Welcoming / Neutral / Restrictive (always present) |
+| `issue_info` | `dict\|None` | Structured `{number, title, body}` for issues; `null` for repos |
 | `diamond_target` | `bool` | True if repo already in target_repo.json (cross-sink signal) |
 | `verification_status` | `str` | `VERIFIED` \| `UNVERIFIED` \| `SUSPECTED` \| `FRIENDLY` |
 | `scanned_at` | `str` | UTC ISO-8601 timestamp |
+
+Fields removed: `stars`, `priority_score`, `roi_summary`, `issue_difficulty`, `friendliness_score`, `ai_policy`
 
 ---
 
@@ -404,7 +395,7 @@ Returns: List[MacroTargetData]
 
 #### Dual-Purpose Prompts: Mercenary + Reputation Farming
 
-Both `SYSTEM_PROMPT_MICRO` and `SYSTEM_PROMPT_MACRO` enforce a **mandatory Reputation Farming Friendliness Audit**:
+The unified `SYSTEM_PROMPT` enforces a **mandatory Reputation Farming Friendliness Audit**:
 
 ```
 RULE 4 / RULE 3 — REPUTATION FARMING FRIENDLINESS AUDIT (MANDATORY FOR ALL TARGETS):
@@ -416,25 +407,34 @@ RULE 4 / RULE 3 — REPUTATION FARMING FRIENDLINESS AUDIT (MANDATORY FOR ALL TAR
      Score harshly if there are strict bureaucratic rules or toxic tones."
   ai_policy: "Welcoming" | "Neutral" | "Restrictive"
 
-  CONTEXTUAL REASONING RULES:
-  A) PAID TARGET (is_paid_bounty: true):
-     Do NOT gate on friendliness. Note "Strict but Paid" in roi_summary if restrictive.
-  B) UNPAID TARGET (is_paid_bounty: false):
-     Flag Toxic/Restrictive projects in reasoning.
-     Score < 6 = waste of time without pay (Reputation Farming threshold).
-     Only welcoming repos worth targeting unpaid.
+  RULES:
+  1. ENTRY_TYPE — AI must set entry_type to "issue" or "repo" based on the target
+  2. AUTHORIZATION — /bounty $N must be from OWNER/MEMBER/COLLABORATOR or bounty bot
+  3. SPAM/TROLL — Amount > $50,000 → bounty_amount must be "unknown"
+  4. HALLUCINATION PREVENTION — Only single-issue payouts; no ecosystem fund totals
 ```
 
-#### `SYSTEM_PROMPT_MICRO` — Bounty Validator (4 rules)
-1. **COMMAND vs NARRATIVE** — Most critical; imperative `/bounty $N` vs narrative discussion
-2. **AUTHORIZATION** — OWNER/MEMBER/COLLABORATOR or recognized bounty bot
-3. **SPAM/TROLL REJECTION** — > $50,000, template text
-4. **REPUTATION FARMING FRIENDLINESS AUDIT** — Mandatory, dual-mode contextual reasoning
+The unified `SYSTEM_PROMPT` uses an OpenAI-compatible `AnalysisResult` JSON schema:
 
-#### `SYSTEM_PROMPT_MACRO` — Ecosystem Auditor (3 rules)
-1. **PROOF OF PAYMENT** — Concrete evidence required (announced grants, explicit programs)
-2. **RECENCY (6-month window)** — Undated or stale evidence → reject
-3. **REPUTATION FARMING FRIENDLINESS AUDIT** — Mandatory, dual-mode contextual reasoning
+```typescript
+interface AnalysisResult {
+  results: Array<{
+    entry_type: "issue" | "repo";
+    target: string;                    // Full GitHub URL
+    verification_status: "VERIFIED" | "UNVERIFIED" | "SUSPECTED";
+    language: string;                  // lowercase only
+    issue_info: { number: number|null; title: string; body: string; } | null;
+    bounty_amount: string;            // hard-capped at 50k
+    reasoning: string;
+  }>
+}
+```
+
+Rules:
+1. **ENTRY_TYPE** — AI must set `entry_type` to `"issue"` or `"repo"` based on the target
+2. **AUTHORIZATION** — `/bounty $N` must be from OWNER/MEMBER/COLLABORATOR or recognized bounty bot
+3. **SPAM/TROLL REJECTION** — Amount > $50,000 → `bounty_amount` must be `"unknown"`
+4. **HALLUCINATION PREVENTION** — Only single-issue payouts; no ecosystem fund totals
 
 #### `analyze_batch()` — Language-Agnostic Batch Dispatch
 - Separates `micro_targets` (IssueContext) from `macro_targets` (MacroTargetData)
@@ -452,10 +452,9 @@ RULE 4 / RULE 3 — REPUTATION FARMING FRIENDLINESS AUDIT (MANDATORY FOR ALL TAR
 - Rate limit guard: enforces ≥1s between API calls (class-level `_last_api_call_time`)
 - HTTP 429/403 → parse `Retry-After` → sleep; default 3600s if unparseable
 
-#### `_parse_batch_verdicts()` — Extended
-- Extracts `friendliness_score`: `max(1, min(10, int(float(str(raw_friendly)))))`, fallback `0`
-- Extracts `ai_policy` string (stripped)
-- Both fields populated into every `MiniMaxVerdict`
+#### `_parse_batch_verdicts()` — v5 Schema
+- Extracts `entry_type`, `target`, `verification_status`, `language`, `issue_info`, `bounty_amount`, `reasoning`
+- `issue_info` parsed as JSON string; if invalid, defaults to `""`
 - Strips markdown fences if AI wraps JSON in triple-backticks despite instructions
 
 ---
@@ -514,24 +513,22 @@ elif len(_ai_pending_queue) >= 1 and time_since_flush >= 120:
     _flush_ai_queue(force=True)   # "⏰ [PERIODIC]"
 ```
 
-#### `_flush_ai_queue()` — Tiered Gatekeeper (Phase 5)
+#### `_flush_ai_queue()` — Entry-Type-Based Sink Routing (Phase 5)
 ```python
-# TIER 1: Paid Issue → target_issue.json
-if verdict.is_paid_bounty and is_issue_ctx:
+# ENTRY_TYPE == "issue" → target_issue.json
+if entry_type == "issue":
     if entry.repo_url in known_repos:
         entry.diamond_target = True   # Diamond detection
-    entry.entry_type = "issue"
     _record_scanned_target(..., sink="issue")
 
-# TIER 2: Paid Ecosystem → target_repo.json
-elif verdict.is_paid_bounty and not is_issue_ctx:
-    entry.entry_type = "repo"
+# ENTRY_TYPE == "repo" → target_repo.json
+elif entry_type == "repo":
     _record_scanned_target(..., sink="repo")
 
-# TIER 3: Reputation Farming → target_friendly.json
-elif not verdict.is_paid_bounty:
+# ENTRY_TYPE == "friendly" / SUSPECTED → target_friendly.json
+else:
     min_score = config.min_friendly_score   # default 6.0
-    if verdict.friendliness_score >= min_score:
+    if friendliness_score >= min_score:
         entry.entry_type = "friendly"
         _record_scanned_target(..., sink="friendly")
     else:
@@ -691,9 +688,8 @@ main() / start.py daemon_runner()
                         └─→ finally: _flush_ai_queue(force=True)
                                     │
                                     └─→ minimax.analyze_batch(batch)
-                                          ├─→ SYSTEM_PROMPT_MICRO (+ Rep Farming)
-                                          ├─→ SYSTEM_PROMPT_MACRO (+ Rep Farming)
-                                          └─→ List[MiniMaxVerdict]
+                                          └─→ SYSTEM_PROMPT (unified JSON schema)
+                                                └─→ List[MiniMaxVerdict]
                                                     │
                                           ┌─────────┴──────────┐
                                           │  Tiered Gatekeeper  │
@@ -797,29 +793,22 @@ MacroTargetData
 
 MiniMaxVerdict
 ├── target_url: str
-├── is_paid_bounty: bool
+├── entry_type: str ("issue" | "repo")
+├── verification_status: str (VERIFIED|UNVERIFIED|SUSPECTED)
+├── language: str
+├── issue_info: str (JSON string encoding {number,title,body} or "")
 ├── bounty_amount: str
-├── issue_difficulty: int (1-10)
-├── issue_info: str
-├── reasoning: str
-├── priority_score: str
-├── roi_summary: str
-├── friendliness_score: int (1-10, always populated)
-└── ai_policy: str (Welcoming|Neutral|Restrictive, always populated)
+└── reasoning: str
 
 TargetEntry  [written to one of three sinks by entry_type]
 ├── entry_type: str ("issue" → Tier 1 | "repo" → Tier 2 | "friendly" → Tier 3)
 ├── issue_url: str
 ├── repo_url: str
-├── language: str, stars: int
+├── target: str (alias for repo_url, backward compat with git_pr_loop.ps1)
+├── language: str
 ├── bounty_amount: str ("unknown" for friendly)
 ├── repo_fund_status: str
-├── priority_score: str
-├── roi_summary: str (may contain "Strict but Paid" note)
-├── issue_difficulty: int
-├── issue_info: str
-├── friendliness_score: int (always present)
-├── ai_policy: str (always present)
+├── issue_info: dict|None ({number,title,body} for issues; null for repos)
 ├── diamond_target: bool (True if repo also in target_repo.json)
 ├── verification_status: str  (VERIFIED|UNVERIFIED|SUSPECTED|FRIENDLY)
 └── scanned_at: str  (UTC ISO-8601)

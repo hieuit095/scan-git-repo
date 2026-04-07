@@ -30,8 +30,8 @@ Every finding passes a **Zero-Trust verification pipeline** before it reaches th
 
 | Mode | Target | Gate | Sink |
 |------|--------|------|------|
-| **Mercenary** | Paid Issues (`is_paid_bounty = true`) | None — money justifies difficulty | `target_issue.json` |
-| **Mercenary** | Funded Ecosystems (`is_paid_bounty = true`) | None — fund existence is sufficient | `target_repo.json` |
+| **Mercenary** | Paid Issues (`entry_type = "issue"`) | None — money justifies difficulty | `target_issue.json` |
+| **Mercenary** | Funded Ecosystems (`entry_type = "repo"`) | None — fund existence is sufficient | `target_repo.json` |
 | **Training** | Unpaid repos | `friendliness_score >= MIN_FRIENDLY_SCORE` | `target.json` |
 
 > Friendly targets are **never mixed with paid targets**. USD telemetry is computed only from paid sinks.
@@ -124,18 +124,19 @@ After fetching full issue body, 15 comments, and timeline items:
    - **Rejects** if the command came only from a `CONTRIBUTOR` or `NONE` with no platform bot
    - **Accepts** if command is from `OWNER`, `MEMBER`, or `COLLABORATOR` — or if a known bounty bot confirmed
 
-**Layer 4 — AI Semantic Verification + Friendliness Audit** (MiniMax-M2.7):
-- Issues: `SYSTEM_PROMPT_MICRO` — COMMAND vs NARRATIVE distinction, authorization, spam rejection, difficulty, ROI, **friendliness scoring**
-- Ecosystems: `SYSTEM_PROMPT_MACRO` — proof of payment within 6 months, FUNDING.yml signal, **friendliness scoring**
-- Both prompts always return `friendliness_score` (1–10) and `ai_policy` (Welcoming/Neutral/Restrictive)
+**Layer 4 — AI Semantic Verification** (MiniMax-M2.7):
+- Unified `SYSTEM_PROMPT` with OpenAI-compatible `AnalysisResult` JSON schema
+- Issues: COMMAND vs NARRATIVE distinction, authorization, spam rejection, hard-cap at $50k
+- Ecosystems: proof of payment within 6 months, FUNDING.yml signal
+- AI returns: `entry_type`, `verification_status`, `language`, `issue_info` (structured), `bounty_amount`, `reasoning`
 
-**Layer 5 — Tiered Absolute Gatekeeper** (routes to one of three sinks):
+**Layer 5 — Entry-Type-Based Sink Dispatch** (routes to one of three sinks):
 
 | Tier | Condition | Friendliness Gate | Destination |
 |------|-----------|------------------|-------------|
-| **Tier 1** | `is_paid_bounty AND is_issue` | ❌ Ignored — money justifies difficulty | `target_issue.json` |
-| **Tier 2** | `is_paid_bounty AND is_ecosystem` | ❌ Ignored — fund existence is sufficient | `target_repo.json` |
-| **Tier 3** | `NOT is_paid_bounty` | ✅ `score >= MIN_FRIENDLY_SCORE` required | `target.json` |
+| **Tier 1** | `entry_type == "issue"` | ❌ Ignored — money justifies difficulty | `target_issue.json` |
+| **Tier 2** | `entry_type == "repo"` | ❌ Ignored — fund existence is sufficient | `target_repo.json` |
+| **Tier 3** | `entry_type == "friendly"` or `SUSPECTED` with no bounty | ✅ `score >= MIN_FRIENDLY_SCORE` required | `target.json` |
 
 ---
 
@@ -143,13 +144,9 @@ After fetching full issue body, 15 comments, and timeline items:
 
 The AI always evaluates **both** financial viability and maintainer culture in a single pass:
 
-**`friendliness_score` (1–10):** Based on maintainer tone, response speed to newcomers, quality of `CONTRIBUTING.md`, presence of issue templates, and receptiveness to AI-generated code.
+**Mercenary Mode:** Paid targets bypass all friendliness gates — money is the only currency.
 
-**`ai_policy`:** `"Welcoming"` | `"Neutral"` | `"Restrictive"` — explicit anti-AI-code policies are flagged and penalize the score.
-
-**Mercenary Mode reasoning:** For paid targets, the AI notes `"Strict but Paid"` in `roi_summary` if restrictive — the money is still worth it.
-
-**Training Mode reasoning:** For unpaid targets, the AI flags `"Toxic/Restrictive"` projects for immediate rejection. Only welcoming ecosystems are worth reputation investment without financial reward.
+**Training Mode:** Unpaid targets require `friendliness_score >= MIN_FRIENDLY_SCORE`. The AI evaluates maintainer tone, response speed, and receptiveness to newcomers.
 
 ---
 
@@ -210,16 +207,11 @@ Qualified targets are written to **three separate files**:
     "entry_type": "issue",
     "issue_url": "https://github.com/org/repo/issues/123",
     "repo_url": "https://github.com/org/repo",
-    "language": "Python",
-    "stars": 4200,
+    "target": "https://github.com/org/repo",
+    "language": "python",
     "bounty_amount": "$500",
     "repo_fund_status": "Funded (POLAR, OPEN_COLLECTIVE)",
-    "priority_score": "Low-Hanging Fruit",
-    "roi_summary": "...",
-    "issue_difficulty": 3,
-    "issue_info": "...",
-    "friendliness_score": 6,
-    "ai_policy": "Restrictive",
+    "issue_info": { "number": 123, "title": "Fix bug in auth", "body": "..." },
     "verification_status": "VERIFIED",
     "scanned_at": "2026-04-04T06:00:00+00:00"
   }
@@ -232,10 +224,14 @@ Qualified targets are written to **three separate files**:
   {
     "entry_type": "repo",
     "issue_url": "https://github.com/org/ecosystem#ecosystem",
-    "friendliness_score": 8,
-    "ai_policy": "Welcoming",
-    "verification_status": "UNVERIFIED",
-    ...
+    "repo_url": "https://github.com/org/ecosystem",
+    "target": "https://github.com/org/ecosystem",
+    "language": "rust",
+    "bounty_amount": "$500-$2000",
+    "repo_fund_status": "Funded (GitHub Sponsors)",
+    "issue_info": null,
+    "verification_status": "VERIFIED",
+    "scanned_at": "2026-04-04T06:00:00+00:00"
   }
 ]
 ```
@@ -246,11 +242,12 @@ Qualified targets are written to **three separate files**:
   {
     "entry_type": "friendly",
     "repo_url": "https://github.com/org/welcoming-repo",
-    "friendliness_score": 9,
-    "ai_policy": "Welcoming",
-    "verification_status": "FRIENDLY",
+    "target": "https://github.com/org/welcoming-repo",
+    "language": "go",
     "bounty_amount": "unknown",
-    ...
+    "issue_info": null,
+    "verification_status": "FRIENDLY",
+    "scanned_at": "2026-04-04T06:00:00+00:00"
   }
 ]
 ```
@@ -465,8 +462,7 @@ scan-git-repo/
 │                    ├── Phase 3: Authority Gate                      │
 │                    ├── AIPendingQueue (AI_MAX_TOKENS cross-lang buffer) │
 │                    ├── Phase 4: AI Verification ──→ [minimax_analyzer.py]│
-│                    │           ├── SYSTEM_PROMPT_MICRO (paid + friendliness)│
-│                    │           └── SYSTEM_PROMPT_MACRO (proof-of-payment + friendliness)│
+│                    │           └── SYSTEM_PROMPT (unified, OpenAI-compatible JSON)│
 │                    └── Phase 5: Tiered Gatekeeper                   │
 │                         ├── TIER 1 (paid issue)  → target_issue.json│
 │                         ├── TIER 2 (paid eco)    → target_repo.json │

@@ -412,15 +412,12 @@ class IssueContext(BaseModel):
 
 class MiniMaxVerdict(BaseModel):
     target_url: str = Field(default="", description="The URL of the target this verdict applies to")
-    is_paid_bounty: bool = False
+    entry_type: str = "issue"   # "issue" or "repo"
+    verification_status: str = "SUSPECTED"   # "VERIFIED" | "UNVERIFIED" | "SUSPECTED"
+    language: str = "unknown"
+    issue_info: str = ""   # JSON string encoding IssueInfo object, or ""
     bounty_amount: str = "unknown"
-    issue_difficulty: int = 5
-    issue_info: str = ""
     reasoning: str = ""
-    priority_score: str = "Medium"
-    roi_summary: str = ""
-    friendliness_score: int = 0
-    ai_policy: str = "Unknown"
 
     @field_validator("bounty_amount", mode="before")
     @classmethod
@@ -460,17 +457,10 @@ class TargetEntry(BaseModel):
     # V4.2: Legacy alias for repo_url (execution scripts expect .target)
     target: str = Field(default="", description="Alias for repo_url for backward compatibility with git_pr_loop.ps1")
     language: str = "unknown"
-    stars: int = 0
     bounty_amount: str = "unknown"
     repo_fund_status: str = "unknown"
-    priority_score: str = "Medium"
-    roi_summary: str = ""
-    issue_difficulty: int = 5
-    issue_info: str = ""
-    friendliness_score: int = 0
-    ai_policy: str = "Unknown"
+    issue_info: Dict[str, Any] | None = None   # Structured object for issues, null for repos
     diamond_target: bool = False
-    # Phase 4: Zero-Trust verification matrix
     verification_status: str = Field(
         default=VERIFICATION_SUSPECTED,
         description="VERIFIED | UNVERIFIED | SUSPECTED",

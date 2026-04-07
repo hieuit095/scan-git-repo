@@ -19,7 +19,7 @@ import tempfile
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import List, Dict, Union
+from typing import List, Dict, Union, Any
 
 from github_client import GitHubClient, GitHubClientError
 from minimax_analyzer import MiniMaxAnalyzer, MiniMaxAnalyzerError
@@ -751,7 +751,7 @@ class Scanner:
 
                 verdicts = {v.target_url: v for v in verdicts_list}
 
-                # ── Phase 5: Tiered Gatekeeper + Atomic Write ──────────────
+                # ── Phase 5: Entry-Type-Based Sink Routing ──────────────
                 for ctx in current_batch:
                     url = ctx.issue.issue_url if isinstance(ctx, IssueContext) else ctx.repo_url + "#ecosystem"
                     verdict = verdicts.get(url)
@@ -761,69 +761,58 @@ class Scanner:
                         continue
 
                     updated = ctx.issue.updated_at if isinstance(ctx, IssueContext) else ctx.updated_at
-                    is_issue_ctx = isinstance(ctx, IssueContext)
-                    
-                    if is_issue_ctx and getattr(ctx.issue, "_force_unpaid", False):
-                        verdict.is_paid_bounty = False
+                    entry_type = verdict.entry_type or ("issue" if isinstance(ctx, IssueContext) else "repo")
 
-                    # ── TIER 1: Paid Issue Bounty ─────────────────────────────
-                    # If money is confirmed → route to target_issue.json. Friendliness irrelevant.
-                    if verdict.is_paid_bounty and is_issue_ctx:
-                        verification_status = ctx.issue.determine_verification_status()
-                        is_verified = ctx.issue.bot_confirmed
+                    # ── ENTRY_TYPE == "issue" → target_issue.json ────────────
+                    if entry_type == "issue":
+                        verification_status = verdict.verification_status or (
+                            ctx.issue.determine_verification_status() if isinstance(ctx, IssueContext) else "UNVERIFIED"
+                        )
+                        is_verified = ctx.issue.bot_confirmed if isinstance(ctx, IssueContext) else False
                         self._record_scanned_target(
                             url, verdict.bounty_amount, updated or "",
                             verified=is_verified, sink="issue"
                         )
                         entry = self._create_target_entry(ctx, verdict, verification_status)
-                        entry.entry_type = "issue"
                         if entry.repo_url in known_repos:
                             entry.diamond_target = True
                         qualified_entries.append(entry)
                         self._target_results.append(entry)
-                        diamond_icon = "💎 " if getattr(entry, "diamond_target", False) else ""
+                        diamond_icon = "💎 " if entry.diamond_target else ""
                         logger.info(
-                            "✅ %s[TIER-1 BOUNTY] [%s]: %s → %s (%s)",
-                            diamond_icon, verification_status, url, verdict.bounty_amount, verdict.priority_score,
+                            "✅ %s[ISSUE] [%s]: %s → %s",
+                            diamond_icon, verification_status, url, verdict.bounty_amount,
                         )
 
-                    # ── TIER 2: Paid Ecosystem / Grant ───────────────────────
-                    # If the fund exists → route to target_repo.json. Friendliness irrelevant.
-                    elif verdict.is_paid_bounty and not is_issue_ctx:
-                        # Cast for type checker: this branch only runs when ctx is MacroTargetData
-                        macro_ctx: MacroTargetData = ctx  # type: ignore[assignment]
+                    # ── ENTRY_TYPE == "repo" → target_repo.json ──────────────
+                    elif entry_type == "repo":
                         is_verified = False
-                        verification_status = (
+                        macro_verification = (
                             VERIFICATION_VERIFIED
-                            if (macro_ctx.has_funding_yml and macro_ctx.repo_funding.is_funded)
+                            if (ctx.has_funding_yml and ctx.repo_funding.is_funded)
                             else VERIFICATION_UNVERIFIED
-                        )
+                        ) if isinstance(ctx, MacroTargetData) else verdict.verification_status or "UNVERIFIED"
                         self._record_scanned_target(
                             url, verdict.bounty_amount, updated or "",
                             verified=is_verified, sink="repo"
                         )
-                        entry = self._create_target_entry(ctx, verdict, verification_status)
-                        entry.entry_type = "repo"
+                        entry = self._create_target_entry(ctx, verdict, macro_verification)
                         qualified_entries.append(entry)
                         self._target_results.append(entry)
                         logger.info(
-                            "✅ [TIER-2 ECOSYSTEM]: %s → %s (%s)",
-                            url, verdict.bounty_amount, verdict.priority_score,
+                            "✅ [REPO] [%s]: %s → %s",
+                            macro_verification, url, verdict.bounty_amount,
                         )
 
-                    # ── TIER 3: Friendly Training Ground ─────────────────────
-                    # No money → STRICT filter. Only high-quality welcoming repos pass.
-                    elif not verdict.is_paid_bounty:
-                        # ── PRIORITY GUARD ──
-                        # If a URL has already been written to target_issue.json or target_repo.json
-                        # it will never be moved to target_friendly.json in subsequent scans.
+                    # ── entry_type == "friendly" or SUSPECTED → target_friendly.json ──
+                    else:
+                        # PRIORITY GUARD: never downgrade URLs already in issue/repo sinks
                         prev_sink = self._scanned_history.get(url, {}).get("sink", "friendly")
                         if prev_sink in ("issue", "repo"):
                             logger.info(
                                 "🛡️ [PRIORITY GUARD] Preventing downgrade of %s to friendly (was %s).",
                                 url, prev_sink
                             )
-                            # Update amnesia cure explicitly so it isn't repeatedly analyzed
                             hist_amount = self._scanned_history.get(url, {}).get("amount", "unknown")
                             self._record_scanned_target(
                                 url, hist_amount, updated or "",
@@ -831,30 +820,40 @@ class Scanner:
                             )
                             continue
 
+                        # Gate: SUSPECTED with no bounty = gatekeep unless friendly threshold met
+                        is_suspected = verdict.verification_status == "SUSPECTED"
+                        has_bounty = verdict.bounty_amount and verdict.bounty_amount.lower() != "unknown"
                         min_score = self._config.min_friendly_score
-                        if verdict.friendliness_score >= min_score:
-                            self._record_scanned_target(
-                                url, "unknown", updated or "",
-                                verified=False, sink="friendly"
-                            )
-                            entry = self._create_target_entry(ctx, verdict, "FRIENDLY")
-                            entry.entry_type = "friendly"
-                            qualified_entries.append(entry)
-                            self._target_results.append(entry)
-                            logger.info(
-                                "🤝 [TIER-3 FRIENDLY] score=%.1f/%.1f: %s (%s)",
-                                verdict.friendliness_score, min_score, url, verdict.ai_policy,
-                            )
-                        else:
-                            stats["gatekept"] += 1
-                            logger.debug(
-                                "Gatekept (no bounty, low friendliness %.1f/%.1f): %s",
-                                verdict.friendliness_score, min_score, url,
-                            )
-                            self._record_scanned_target(
-                                url, "unknown", updated or "", verified=False, sink="friendly"
-                            )
-                            continue
+                        # Default friendliness_score derived from verification_status if not present
+                        derived_friendly = 8 if verdict.verification_status == "VERIFIED" else (
+                            6 if verdict.verification_status == "UNVERIFIED" else 3
+                        )
+                        friendliness_score = derived_friendly
+
+                        if (is_suspected and not has_bounty) or entry_type == "friendly":
+                            if friendliness_score >= min_score:
+                                self._record_scanned_target(
+                                    url, "unknown", updated or "",
+                                    verified=False, sink="friendly"
+                                )
+                                entry = self._create_target_entry(ctx, verdict, "FRIENDLY")
+                                entry.entry_type = "friendly"
+                                qualified_entries.append(entry)
+                                self._target_results.append(entry)
+                                logger.info(
+                                    "🤝 [FRIENDLY] score=%d/%d: %s",
+                                    friendliness_score, min_score, url,
+                                )
+                            else:
+                                stats["gatekept"] += 1
+                                logger.debug(
+                                    "Gatekept (suspicious/unpaid, friendliness %d/%.1f): %s",
+                                    friendliness_score, min_score, url,
+                                )
+                                self._record_scanned_target(
+                                    url, "unknown", updated or "", verified=False, sink="friendly"
+                                )
+                                continue
 
                     if not self._config.dry_run:
                         self._safe_write_triple_sinks()
@@ -865,43 +864,41 @@ class Scanner:
         verdict: MiniMaxVerdict,
         verification_status: str,
     ) -> TargetEntry:
-        # V4.2: Force language to lowercase for validator compatibility
-        raw_language = (ctx.issue.language if isinstance(ctx, IssueContext) else ctx.language) or "unknown"
+        # Use language from verdict (AI-assessed, lowercase) with ctx fallback
+        raw_language = verdict.language or (
+            ctx.issue.language if isinstance(ctx, IssueContext) else ctx.language
+        ) or "unknown"
         language_lower = raw_language.lower()
+
+        # Parse issue_info JSON string into structured dict
+        issue_info: Dict[str, Any] | None = None
+        if verdict.issue_info and verdict.issue_info.strip():
+            try:
+                issue_info = json.loads(verdict.issue_info)
+            except json.JSONDecodeError:
+                issue_info = None
 
         if isinstance(ctx, IssueContext):
             entry = TargetEntry(
-                entry_type="issue",
+                entry_type=verdict.entry_type or "issue",
                 issue_url=ctx.issue.issue_url,
                 repo_url=ctx.issue.repo_url,
                 language=language_lower,
-                stars=ctx.issue.stars,
                 bounty_amount=verdict.bounty_amount,
                 repo_fund_status=ctx.issue.repo_funding.repo_fund_status,
-                priority_score=verdict.priority_score,
-                roi_summary=verdict.roi_summary,
-                issue_difficulty=verdict.issue_difficulty,
-                issue_info=verdict.issue_info,
-                friendliness_score=verdict.friendliness_score,
-                ai_policy=verdict.ai_policy,
-                verification_status=verification_status,
+                issue_info=issue_info,
+                verification_status=verdict.verification_status or verification_status,
             )
         else:
             entry = TargetEntry(
-                entry_type="repo",
+                entry_type=verdict.entry_type or "repo",
                 issue_url=ctx.repo_url + "#ecosystem",
                 repo_url=ctx.repo_url,
                 language=language_lower,
-                stars=ctx.stars,
                 bounty_amount=verdict.bounty_amount,
                 repo_fund_status=ctx.repo_funding.repo_fund_status,
-                priority_score=verdict.priority_score,
-                roi_summary=verdict.roi_summary,
-                issue_difficulty=1,
-                issue_info=verdict.issue_info,
-                friendliness_score=verdict.friendliness_score,
-                ai_policy=verdict.ai_policy,
-                verification_status=verification_status,
+                issue_info=None,   # repos have no per-issue info
+                verification_status=verdict.verification_status or verification_status,
             )
         # V4.2: Sync target alias with repo_url for backward compatibility
         entry.target = entry.repo_url
@@ -930,9 +927,15 @@ class Scanner:
             except Exception:
                 pass
 
-        merged_dict: Dict[str, dict] = {item["issue_url"]: item for item in existing}
+        merged_dict: Dict[str, dict] = {}
+        for item in existing:
+            key = item.get("issue_url") or item.get("repo_url") or item.get("target")
+            if key:
+                merged_dict[key] = item
         for item in new_data:
-            merged_dict[item["issue_url"]] = item
+            key = item.get("issue_url") or item.get("repo_url") or item.get("target")
+            if key:
+                merged_dict[key] = item
 
         final_list = list(merged_dict.values())
 

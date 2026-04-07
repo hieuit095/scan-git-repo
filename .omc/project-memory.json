@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
-  "lastScanned": 1775380993815,
+  "lastScanned": 1775483637703,
   "projectRoot": "c:\\Users\\USER\\Documents\\GitHub\\scan-git-repo",
   "techStack": {
     "languages": [
@@ -45,14 +45,14 @@
       "path": "data",
       "purpose": "Data files",
       "fileCount": 0,
-      "lastAccessed": 1775380993740,
+      "lastAccessed": 1775483637643,
       "keyFiles": []
     },
     "__pycache__": {
       "path": "__pycache__",
       "purpose": null,
       "fileCount": 7,
-      "lastAccessed": 1775380993743,
+      "lastAccessed": 1775483637644,
       "keyFiles": [
         "github_client.cpython-314.pyc",
         "main.cpython-314.pyc",
@@ -65,27 +65,39 @@
   "hotPaths": [
     {
       "path": "minimax_analyzer.py",
-      "accessCount": 9,
-      "lastAccessed": 1775382175605,
+      "accessCount": 29,
+      "lastAccessed": 1775485420416,
+      "type": "file"
+    },
+    {
+      "path": "project_map.md",
+      "accessCount": 28,
+      "lastAccessed": 1775525401986,
+      "type": "file"
+    },
+    {
+      "path": "scanner.py",
+      "accessCount": 12,
+      "lastAccessed": 1775485364150,
       "type": "file"
     },
     {
       "path": "models.py",
       "accessCount": 8,
-      "lastAccessed": 1775382203098,
+      "lastAccessed": 1775484251953,
       "type": "file"
     },
     {
-      "path": "start.py",
-      "accessCount": 6,
-      "lastAccessed": 1775382119922,
-      "type": "file"
+      "path": "README.md",
+      "accessCount": 8,
+      "lastAccessed": 1775525401925,
+      "type": "directory"
     },
     {
-      "path": "scanner.py",
+      "path": "",
       "accessCount": 4,
-      "lastAccessed": 1775382175624,
-      "type": "file"
+      "lastAccessed": 1775483745314,
+      "type": "directory"
     }
   ],
   "userDirectives": []

@@ -1,0 +1,79 @@
+{
+  "updatedAt": "2026-04-06T13:56:30.358Z",
+  "missions": [
+    {
+      "id": "session:fdaf256b-d563-44b2-847e-1cc8d5ce6201:none",
+      "source": "session",
+      "name": "none",
+      "objective": "Session mission",
+      "createdAt": "2026-04-06T13:55:15.910Z",
+      "updatedAt": "2026-04-06T13:56:30.358Z",
+      "status": "done",
+      "workerCount": 2,
+      "taskCounts": {
+        "total": 2,
+        "pending": 0,
+        "blocked": 0,
+        "inProgress": 0,
+        "completed": 2,
+        "failed": 0
+      },
+      "agents": [
+        {
+          "name": "Explore:a9e66da",
+          "role": "Explore",
+          "ownership": "a9e66dabec3e06d9d",
+          "status": "done",
+          "currentStep": null,
+          "latestUpdate": "completed",
+          "completedSummary": null,
+          "updatedAt": "2026-04-06T13:56:05.925Z"
+        },
+        {
+          "name": "Explore:aa1b65a",
+          "role": "Explore",
+          "ownership": "aa1b65a614e94ffa1",
+          "status": "done",
+          "currentStep": null,
+          "latestUpdate": "completed",
+          "completedSummary": null,
+          "updatedAt": "2026-04-06T13:56:30.358Z"
+        }
+      ],
+      "timeline": [
+        {
+          "id": "session-start:a9e66dabec3e06d9d:2026-04-06T13:55:15.910Z",
+          "at": "2026-04-06T13:55:15.910Z",
+          "kind": "update",
+          "agent": "Explore:a9e66da",
+          "detail": "started Explore:a9e66da",
+          "sourceKey": "session-start:a9e66dabec3e06d9d"
+        },
+        {
+          "id": "session-start:aa1b65a614e94ffa1:2026-04-06T13:55:15.967Z",
+          "at": "2026-04-06T13:55:15.967Z",
+          "kind": "update",
+          "agent": "Explore:aa1b65a",
+          "detail": "started Explore:aa1b65a",
+          "sourceKey": "session-start:aa1b65a614e94ffa1"
+        },
+        {
+          "id": "session-stop:a9e66dabec3e06d9d:2026-04-06T13:56:05.925Z",
+          "at": "2026-04-06T13:56:05.925Z",
+          "kind": "completion",
+          "agent": "Explore:a9e66da",
+          "detail": "completed",
+          "sourceKey": "session-stop:a9e66dabec3e06d9d"
+        },
+        {
+          "id": "session-stop:aa1b65a614e94ffa1:2026-04-06T13:56:30.358Z",
+          "at": "2026-04-06T13:56:30.358Z",
+          "kind": "completion",
+          "agent": "Explore:aa1b65a",
+          "detail": "completed",
+          "sourceKey": "session-stop:aa1b65a614e94ffa1"
+        }
+      ]
+    }
+  ]
+}
