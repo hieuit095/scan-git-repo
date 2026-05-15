@@ -64,27 +64,51 @@
   },
   "hotPaths": [
     {
-      "path": "minimax_analyzer.py",
-      "accessCount": 29,
-      "lastAccessed": 1775485420416,
-      "type": "file"
-    },
-    {
       "path": "project_map.md",
-      "accessCount": 28,
-      "lastAccessed": 1775525401986,
+      "accessCount": 92,
+      "lastAccessed": 1775542484850,
       "type": "file"
     },
     {
-      "path": "scanner.py",
-      "accessCount": 12,
-      "lastAccessed": 1775485364150,
+      "path": "minimax_analyzer.py",
+      "accessCount": 64,
+      "lastAccessed": 1775537804197,
       "type": "file"
     },
     {
       "path": "models.py",
-      "accessCount": 8,
-      "lastAccessed": 1775484251953,
+      "accessCount": 54,
+      "lastAccessed": 1775542844944,
+      "type": "file"
+    },
+    {
+      "path": "scanner.py",
+      "accessCount": 50,
+      "lastAccessed": 1775542714244,
+      "type": "file"
+    },
+    {
+      "path": "github_client.py",
+      "accessCount": 44,
+      "lastAccessed": 1775547373726,
+      "type": "file"
+    },
+    {
+      "path": "",
+      "accessCount": 29,
+      "lastAccessed": 1775542791132,
+      "type": "directory"
+    },
+    {
+      "path": "start.py",
+      "accessCount": 25,
+      "lastAccessed": 1775543832165,
+      "type": "file"
+    },
+    {
+      "path": "main.py",
+      "accessCount": 16,
+      "lastAccessed": 1775543603939,
       "type": "file"
     },
     {
@@ -94,10 +118,16 @@
       "type": "directory"
     },
     {
-      "path": "",
+      "path": ".env",
       "accessCount": 4,
-      "lastAccessed": 1775483745314,
-      "type": "directory"
+      "lastAccessed": 1775531269278,
+      "type": "file"
+    },
+    {
+      "path": "cleanup_gold_mine.py",
+      "accessCount": 1,
+      "lastAccessed": 1775536083085,
+      "type": "file"
     }
   ],
   "userDirectives": []

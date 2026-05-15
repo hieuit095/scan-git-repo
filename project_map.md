@@ -1,8 +1,8 @@
-# Bounty Hunter Radar — Project Map
+﻿# Ecosystem Due Diligence Radar — Project Map
 
-> **Version:** 4.2 (Triple-Sink · Reputation Farming Pipeline · Dragnet Search · Token Fleet · Adaptive Sharding)
+> **Version:** 5.3 (Community Vitality PR Filter + OpenRouter Free Fleet)
 > **Last Updated:** April 2026
-> **Architecture:** 5-module Python pipeline · Round-robin multi-language adaptive sharding · Language-agnostic 20K-token batch engine · Triple-sink output · 5-phase Zero-Trust verification · Dual-mode AI (Mercenary + Reputation Farming) · Multi-token fleet rotation
+> **Architecture:** 5-module Python pipeline · Round-robin multi-language adaptive sharding · Language-agnostic 20K-token batch engine · Single-sink output · 3-phase pipeline · MiniMax & OpenRouter Due Diligence AI Fleet · Multi-token fleet rotation
 
 ---
 
@@ -24,12 +24,12 @@
 
 | File | Role | Key Responsibilities |
 |------|------|----------------------|
-| `models.py` | **Schema + Business Rules** | All Pydantic models, Zero-Trust constants (bots, regex, associations), hard filters, authority gate, verification status, friendliness fields |
-| `github_client.py` | **API Layer** | Multi-token fleet manager; GitHub GraphQL client: issue search, macro ecosystem search, **dragnet friendly repo search** (new), context fetch with bot detection; RAW COUNT diagnostic logging |
-| `minimax_analyzer.py` | **AI Layer** | MiniMax-M2.7 dual-persona verifier: MICRO bounty validation + MACRO ecosystem audit, ROI scoring, imperative/narrative distinction, **Reputation Farming** friendliness audit (score ≥ 6.0) |
-| `scanner.py` | **Orchestration Layer** | 5-phase Zero-Trust pipeline, **tri-search** (issue + macro + friendly), tiered gatekeeper (3 tiers), adaptive sharding (50/500-star steps), sink initialization on startup, amnesia cure priority guard, atomic triple-sink I/O |
+| `models.py` | **Schema + Business Rules** | All Pydantic models, hard filters, merge_rate guard, verification status, new ecosystem schemas |
+| `github_client.py` | **API Layer** | Multi-token fleet manager; GitHub GraphQL client: macro ecosystem search only (no issue search, no friendly dragnet) |
+| `minimax_analyzer.py` | **AI Layer** | MiniMax & OpenRouter Due Diligence AI Fleet: legitimacy check, activity correlation, ROI scoring |
+| `scanner.py` | **Orchestration Layer** | 3-phase pipeline (search → hard filters → AI), adaptive sharding, single-sink atomic I/O |
 | `main.py` | **CLI Entrypoint** | Argument parsing, config building, daemon/single-run dispatch |
-| `start.py` | **TUI Dashboard** | Rich terminal dashboard: multi-token fleet gauges, paid-only USD telemetry, triple-sink live counts, session-delta scanned counter, dynamic score threshold display |
+| `start.py` | **TUI Dashboard** | Rich terminal dashboard: ecosystem-only metrics, single-sink live counts, session-delta scanned counter |
 
 ---
 
@@ -41,11 +41,13 @@ The `SearchSpaceSharder` iterates through **all languages before advancing star 
 
 ```
 _step_for_tier(star_max):
-  star_max >= 2000  →  500-star steps   (sparse high-star zone, prevents Search Desert)
-  star_max <  2000  →   50-star steps   (dense medium/low-star zone)
+  star_max >= 5000  →  50-star steps   (sparse high-star zone)
+  star_max >= 2000  →  25-star steps   (moderate density)
+  star_max >= 1000  →  15-star steps   (higher density)
+  star_max <  1000  →  10-star steps   (very dense low-star zone)
 
 Language Rotation Axis:
-  Tier: ★4500..★5000  (500-star step at star_max >= 2000)
+  Tier: ★4500..★5000  (50-star step at star_max >= 5000)
     → [Python]      → commit_and_advance()
     → [Rust]        → commit_and_advance()
     → [Go]          → commit_and_advance()
@@ -61,7 +63,7 @@ State persisted to .scan_state.json:
 
 **Migration:** Old `.scan_state.json` keys (`current_lang_idx`, `current_star_high`, `current_step`) are automatically translated to the new schema on first load.
 
-### 2.2 Triple-Sink Zero-Trust Pipeline (Tri-Search)
+### 2.2 Ecosystem Due Diligence Pipeline (Macro-Only, Single Sink)
 
 ```
 Entry Points
@@ -71,8 +73,7 @@ Entry Points
          ▼
    Scanner.__init__()
    ├── _load_scanned_history()
-   ├── _migrate_legacy_target_json()
-   └── Sink Initialization: verify all 3 sinks can be written; create empty "[\n]" if missing
+   └── Sink Initialization: verify single sink can be written; create empty "[\n]" if missing
          │
    Scanner.run_scan()
          │
@@ -83,132 +84,66 @@ Entry Points
    │  Fixed 2-year date window (date_start → date_end)                   │
    │                                                                        │
    │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 1: TRI-SEARCH ──────────────────────────────────────────────  │
-   │  ├── GitHubClient.search_issues(lang, star_min, star_max, ...)       │
-   │  │     Query: "/bounty $" is:issue is:open no:assignee               │
-   │  │            language:X stars:N..M updated:DATE..DATE               │
-   │  │     → List[IssueData], total_found (RAW COUNT logged)             │
-   │  ├── GitHubClient.search_macro_ecosystems(lang, star_min, star_max)  │
-   │  │     Query: grant OR bounty OR funding OR "ecosystem fund"         │
-   │  │            in:readme,description language:X stars:N..M            │
-   │  │     Fetches: README.md, README.rst, .github/FUNDING.yml inline    │
-   │  │     → List[MacroTargetData] (RAW COUNT logged)                    │
-   │  └── GitHubClient.search_friendly_repos(lang, star_min, star_max)   │
-   │        Query: is:public archived:false language:X stars:N..M         │
-   │        (Dragnet — ALL active repos in shard passed to AI filter)     │
-   │        → List[MacroTargetData] (RAW COUNT logged)                    │
+   │  PHASE 1: MACRO ECOSYSTEM SEARCH ONLY ───────────────────────────  │
+   │  └── GitHubClient.search_macro_ecosystems(lang, star_min, star_max)   │
+   │        3 keyword chunks (≤5 OR operators each — GitHub API limit):
+   │          Chunk 1: grant/funding/foundation/ecosystem fund keywords
+   │          Chunk 2: stipend/reward/incentivized/retroPGF/gitcoin/algora
+   │          Chunk 3: opencollective/bounty/sponsor/retroPGF keywords
+   │        Each chunk paginated (max_search_pages); results deduped by repo_url
+   │        Fetches: README.md, README.rst, .github/FUNDING.yml,
+   │                 CONTRIBUTING.md, GOVERNANCE.md, docs/GRANTS.md inline
+   │        → List[MacroTargetData] (deduplicated, RAW COUNT logged)       │
    │                                                                        │
    │  sharder.commit_and_advance(total_found)                             │
    │    → advance lang_index; wrap → drop star tier (adaptive step)      │
    │                                                                        │
-   │  DEDUPLICATION + AMNESIA CURE (with SINK PRIORITY GUARD) ─────────   │
+   │  DEDUPLICATION ─────────────────────────────────────────────────────  │
    │  ├── Skip URLs already in seen_urls (session-level set)              │
    │  └── Skip URLs in scanned_history unless updated_at advanced         │
-   │        (HOT TARGET BYPASS: re-process if updated_at is newer)        │
-   │        (PRIORITY GUARD: issue > repo > friendly — no downgrades)     │
    │                                                                        │
    │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 2: STRUCTURAL HARD FILTERS (no API calls) ─────────────────   │
-   │  ├── IssueData.passes_hard_filters()                                  │
-   │  │     state == "OPEN" AND assignees_count == 0                      │
-   │  │     AND linked_pr_count == 0                                      │
+   │  PHASE 2: STRUCTURAL HARD FILTERS (no API calls) ─────────────────  │
    │  └── MacroTargetData.passes_hard_filters()                           │
-   │        repo_value_score >= 2 AND merge_rate >= 0.15                  │
-   │    All rejections logged at INFO: "Dropped: <reason>"                │
+   │        repo_value_score >= 2 AND merge_rate >= 0.15 AND merged_prs > 100                 │
+   │        SAFETY CATCH #1: Zero-division guard in merge_rate (total=0 → 0.0)│
+   │    All rejections logged at INFO: "Dropped: Hard filter rejected [<repo>]: <reason>" │
    │                                                                        │
    │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 3: CONTEXT FETCH + AUTHORITY GATE ──────────────────────────  │
-   │  ThreadPoolExecutor (min(20, len(filtered_targets)) workers)         │
-   │  │                                                                    │
-   │  ├── MacroTargetData → passes directly (README already fetched)      │
-   │  │                                                                    │
-   │  └── IssueData → GitHubClient.fetch_issue_context(issue)            │
-   │        ┌──── AUTHORITY GATE (Zero-Trust Phase 1) ────────────────┐   │
-   │        │ IssueData.passes_authority_filters()                      │   │
-   │        │  · Scans body + all comments for BOUNTY_COMMAND_REGEX    │   │
-   │        │  · Requires at least one command from AUTHORITY or BOT   │   │
-   │        │  · NARRATIVE-only issues → REJECT                        │   │
-   │        │  · CONTRIBUTOR/NONE command with no bot confirm → REJECT  │   │
-   │        │  · Rejected: _force_unpaid=True → still AI-analyzed for  │   │
-   │        │    friendliness_score (may land in target_friendly.json)  │   │
-   │        └────────────────────────────────────────────────────────── ┘  │
-   │                                                                        │
-   │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 4: LANGUAGE-AGNOSTIC TOKEN BATCHING + AI (DUAL-PURPOSE) ───  │
+   │  PHASE 3: TOKEN-AWARE BATCHING + AI DUE DILIGENCE ───────────────  │
    │  Survivors appended to _ai_pending_queue (instance-level)            │
-   │  _ai_pending_tokens accumulates across iterations and languages       │
+   │  _ai_pending_tokens accumulates across iterations and languages     │
    │                                                                        │
    │  Flush conditions (checked each iteration):                           │
-   │    1. _ai_pending_tokens >= ai_max_tokens  → flush (force=False)    │
+   │    1. _ai_pending_tokens >= ai_max_tokens  → flush (force=False)  │
    │    2. Warm-up period (<30 min since start) AND queue has ≥1 item    │
-   │       → flush immediately (force=True)                               │
-   │    3. ≥120s since last flush AND queue has ≥1 item                  │
-   │       → periodic flush (force=True)                                  │
+   │       → flush immediately (force=True)                             │
+   │    3. ≥120s since last flush AND queue has ≥1 item  (SAFETY CATCH #3)│
+   │       → periodic flush (force=True)                                 │
    │  finally: _flush_ai_queue(force=True) ← drains remaining on exit    │
    │                                                                        │
-   │  MiniMaxAnalyzer.analyze_batch(batch):                               │
-   │  └── All targets → SYSTEM_PROMPT (unified, OpenAI-compatible JSON)    │
-   │  → List[MiniMaxVerdict]  (entry_type, verification_status, language, │
-   │                           issue_info, bounty_amount, reasoning)       │
+   │  Analyzer (MiniMax or OpenRouter).analyze_batch(batch):                               │
+   │  └── All targets → Due Diligence SYSTEM_PROMPT (JSON schema)        │
+   │  → List[MiniMaxVerdict]  (verification_status, funding_scale,       │
+   │                             legitimacy_score, roi_summary, reasoning)  │
    │                                                                        │
    │  ═══════════════════════════════════════════════════════════════════  │
-   │  PHASE 5: ENTRY-TYPE-BASED SINK DISPATCH ───────────────────────────  │
+   │  PHASE 4: AI VERDICT FILTER — Gold Mine Gate + Friendliness Overrule ──
+   │  _flush_ai_queue() applies dual-path gate before sink write:        │
+   │    Path 1 — Gold Mine: VERIFIED AND legitimacy_score >= 6           │
+   │    Path 2 — Friendly Seed: friendliness_score >= 9 (overrides low    │
+   │             legitimacy; for emerging ecosystems with strong community)│
+   │    Otherwise → logged as JUNK DISCARDED, never written to sink      │
+   │  Result: target_repo.json stores high-confidence "gold" repos AND    │
+   │          highly welcoming "friendly seed" ecosystems                 │
    │                                                                        │
-   │  ENTRY_TYPE == "issue" → target_issue.json                           │
-   │    Determined by: verdict.entry_type == "issue" OR ctx is IssueCtx │
-   │    Gate: NONE — money justifies difficulty; friendliness ignored      │
-   │    Diamond detection: repo_url in known_repos → diamond_target=True  │
-   │    verification_status: from verdict.verification_status              │
-   │    → _record_scanned_target(sink="issue")                            │
-   │                                                                        │
-   │  ENTRY_TYPE == "repo" → target_repo.json                            │
-   │    Determined by: verdict.entry_type == "repo" OR ctx is MacroTargetData│
-   │    Gate: NONE — grant existence is sufficient; friendliness ignored  │
-   │    verification_status: from verdict OR has_funding_yml + is_funded  │
-   │    → _record_scanned_target(sink="repo")                             │
-   │                                                                        │
-   │  ENTRY_TYPE == "friendly" / SUSPECTED → target_friendly.json         │
-   │    Determined by: verdict.entry_type == "friendly" OR verification_ │
-   │      status == "SUSPECTED" with no confirmed bounty                 │
-   │    Gate: friendliness_score >= min_friendly_score (default: 6.0)     │
-   │    Below threshold → stats["gatekept"] += 1 → continue             │
-   │    verification_status: "FRIENDLY"                                   │
-   │    → _record_scanned_target(sink="friendly")                         │
-   │                                                                        │
-   │  ALL tiers: _safe_write_triple_sinks()                                │
-   │    → _atomic_merge_sink(resolved_issue_path, issues)                  │
-   │    → _atomic_merge_sink(resolved_repo_path, repos)                    │
-   │    → _atomic_merge_sink(resolved_friendly_path, friendlies)           │
-   └─────────────────────────────────────────────────────────────────────── ┘
+   │  SINGLE-SINK WRITE: target_repo.json ──────────────────────  │
+   │  All qualified targets → _create_target_entry() → TargetEntry       │
+   │  → _safe_write_sink() → _atomic_write_sink()                        │
+   └───────────────────────────────────────────────────────────────────────
          │
          ▼
    ScanResult returned → qualified[], stats{}
-```
-
-### 2.3 HOT TARGET Lifecycle
-
-```
-First scan:
-  scanned_history[url] = { amount: "$100", updated_at: "2025-03-01", verified: false, sink: "issue" }
-
-Second scan (issue updated):
-  item.updated_at = "2025-04-01" > history["updated_at"] = "2025-03-01"
-  → Amnesia cure bypassed → re-analyzed with old_amount = "$100"
-  → AI detects new amount = "$500"
-  → logger.WARNING "🚨 HOT TARGET ALERT: ... changed from $100 to $500!"
-  → history[url]["amount"] updated to "$500"
-
-Priority Guard (downgrade prevention):
-  URL was recorded as sink="issue" (priority 3)
-  Later scan yields verification_status = "SUSPECTED", friendliness_score = 9
-  → _record_scanned_target(url, sink="friendly")
-  → SINK_PRIORITY["friendly"]=1 < SINK_PRIORITY["issue"]=3
-  → logger.DEBUG "Amnesia guard: skipping sink downgrade for url (issue → friendly)"
-  → Record DISCARDED — paid entry preserved in target_issue.json
-
-Bounty cancellation:
-  prev_amount = "$500", new amount = "unknown"
-  → logger.WARNING "⚠️ BOUNTY CANCELLATION SUSPECTED: url dropped $500 → unknown"
 ```
 
 ---
@@ -220,49 +155,33 @@ Bounty cancellation:
 │                              EXTERNAL APIs                                    │
 │  ┌─────────────────────────────────┐   ┌──────────────────────────────────┐  │
 │  │  GitHub GraphQL API             │   │  MiniMax Chat Completions API    │  │
-│  │  api.github.com/graphql         │   │  api.minimax.chat/v1/text/       │  │
-│  │  Auth: Bearer GITHUB_TOKEN[s]   │   │  chatcompletion_v2              │  │
-│  │  Fleet: up to N tokens rotating │   │  Auth: Bearer MINIMAX_API_KEY    │  │
-│  │  3 GraphQL query types          │   │  Model: MiniMax-M2.7             │  │
-│  │                                │   │  JSON mode enforced              │  │
-│  └─────────────────────────────────┘   └──────────────────────────────────┘  │
+│  │  api.github.com/graphql         │   │  api.minimax.io/v1/chat/        │  │
+│  │  Auth: Bearer GITHUB_TOKEN[s]   │   │  completions                    │  │
+│  │  Fleet: up to N tokens rotating  │   │  Auth: Bearer MINIMAX_API_KEY    │  │
+│  │  1 GraphQL query type          │   │  Model: MiniMax-M2.7             │  │
+│  └─────────────────────────────────┘   │  JSON output via system prompt   │  │
+│                                         └──────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────────┘
            │                                          │
   ┌────────┴────────┐                      ┌──────────┴──────────┐
   │  github_client  │                      │  minimax_analyzer   │
   │                 │                      │                     │
-  │ search_issues() │ → IssueData[]        │ analyze_batch()     │
-  │ search_macro()  │ → MacroTargetData[]  │ _parse_batch_verdicts│
-  │ search_friendly()│→ MacroTargetData[]  │ _call_api(retry)    │
-  │ fetch_context() │ → IssueContext       │ (MICRO+MACRO+RepFarm│
-  │ TokenFleetMgr   │                      │  friendliness ≥ 6.0)│
+  │ search_macro() │ → MacroTargetData[] │ analyze_batch()     │
+  │ TokenFleetMgr  │                      │ _parse_batch_verdicts│
   └────────┬────────┘                      └──────────┬──────────┘
            │                                          │
            └──────────────────┬───────────────────────┘
                               │
                      ┌────────┴────────┐
                      │   scanner.py    │
-                     │  5-phase loop   │
-                     │  authority gate │
-                     │  tiered gkeeper │
-                     │  priority guard │
+                     │  3-phase loop   │
+                     │  hard filters   │
+                     │  single sink    │
                      └────────┬────────┘
                               │
-              ┌───────────────┼────────────────────┐
-              │               │                    │
-       ┌──────┴──┐    ┌───────┴──┐    ┌────────────┴──┐
-       │target   │    │target    │    │target         │
-       │_issue   │    │_repo     │    │_friendly      │
-       │.json    │    │.json     │    │.json          │
-       │(💰 Paid)│    │(🏛️ Eco) │    │(🤝 Rep Farm)  │
-       └─────────┘    └──────────┘    └───────────────┘
-                              │
                      ┌────────┴────────┐
-                     │scanned_history  │
-                     │.json            │
-                     │(sink priority + │
-                     │ HOT TARGET +    │
-                     │ cancellation)   │
+                     │target_repo │
+                     │    .json        │
                      └─────────────────┘
 ```
 
@@ -270,77 +189,63 @@ Bounty cancellation:
 
 ## 4. Module-by-Module Processing Logic
 
-### 4.1 `models.py` — Schema, Business Rules, Zero-Trust Constants
+### 4.1 `models.py` — Schema, Business Rules, Verification Constants
 
 #### Module-Level Constants
 
 | Constant | Type | Value / Purpose |
 |----------|------|-----------------|
-| `KNOWN_BOUNTY_BOTS` | `frozenset[str]` | 14 recognized bots: `algora-io[bot]`, `polar-sh[bot]`, `opencollective-bot[bot]`, `bountysource[bot]`, `gitcoin-bot[bot]`, `drip-bot[bot]`, `drife-bot`, `gitcoin-passport`, `scaffold-eth-bot` and `[bot]` aliases |
-| `AUTHORITY_ASSOCIATIONS` | `frozenset[str]` | `{"OWNER", "MEMBER", "COLLABORATOR"}` — who can post binding commands |
-| `BOUNTY_COMMAND_REGEX` | `re.Pattern` | Matches `/bounty $N`, `/polar pledge`, `/algora bounty $N` (IGNORECASE, MULTILINE) |
-| `VERIFICATION_VERIFIED` | `str` | `"VERIFIED"` |
-| `VERIFICATION_UNVERIFIED` | `str` | `"UNVERIFIED"` |
-| `VERIFICATION_SUSPECTED` | `str` | `"SUSPECTED"` |
+| `VERIFICATION_VERIFIED` | `str` | `"VERIFIED"` — legitimate funding confirmed |
+| `VERIFICATION_UNVERIFIED` | `str` | `"UNVERIFIED"` — funding claimed but unconfirmed |
+| `VERIFICATION_SUSPECTED` | `str` | `"SUSPECTED"` — sketchy or unclear |
 
-> **`ScanConfig`** — Triple-Sink Configuration
+> **`ScanConfig`** — Ecosystem-Only Configuration
 - Built via `ScanConfig.from_env(**cli_overrides)` — merges `.env` + CLI overrides
-- **`target_issue_file`**: Tier 1 paid issue sink (default: `target_issue.json`, `TARGET_ISSUE_FILE` env)
-- **`target_repo_file`**: Tier 2 paid ecosystem sink (default: `target_repo.json`, `TARGET_REPO_FILE` env)
-- **`target_friendly_file`**: Tier 3 reputation farming sink (default: `target_friendly.json`, `TARGET_FRIENDLY_FILE` env)
-- **`min_friendly_score`**: float 1.0–10.0, threshold for Tier 3 gate (**default: `6.0`**, `MIN_FRIENDLY_SCORE` env)
+- **`target_repo_file`**: Single output sink (default: `target_repo.json`, `TARGET_REPO_FILE` env)
 - **`ai_max_tokens`**: default `20000` (range 5000–100000), `AI_MAX_TOKENS` env
-- **`resolved_issue_path`** (property): `output_dir / target_issue_file`
-- **`resolved_repo_path`** (property): `output_dir / target_repo_file`
-- **`resolved_friendly_path`** (property): `output_dir / target_friendly_file`
-
-#### `IssueData`
-- `friendliness_score: int = 0` — populated from AI verdict
-- `ai_policy: str = "Unknown"` — `Welcoming | Neutral | Restrictive`
-- `contributor_readiness: str = "Unknown"` — contextual note
+- **`resolved_target_repo_path`** (property): `output_dir / target_repo_file`
 
 #### `MacroTargetData`
-- `friendliness_score: int = 0`
-- `ai_policy: str = "Unknown"`
-- `contributor_readiness: str = "Unknown"`
-- `passes_hard_filters()`: `repo_value_score >= 2 AND merge_rate >= 0.15`
+- **`merge_rate`** (property): `merged_prs / (merged_prs + closed_prs)` — **SAFETY CATCH #1**: if total == 0, returns `0.0` (no ZeroDivisionError)
+- **`repo_value_score`** (property): 1-10 score based on funding signals, merge rate, and README keywords
+- **`passes_hard_filters()`**: `repo_value_score >= 2 AND merge_rate >= 0.15 AND merged_prs > 100` — dead projects filtered out
 
-#### `MiniMaxVerdict` — v5 Schema (OpenAI-Compatible API)
+#### `MiniMaxVerdict` — v5.2 Ecosystem Schema
 | Field | Type | Notes |
 |-------|------|-------|
-| `target_url` | `str` | Exact URL from TARGET_ID |
-| `entry_type` | `str` | `"issue"` or `"repo"` — drives sink routing |
-| `verification_status` | `str` | `VERIFIED` \| `UNVERIFIED` \| `SUSPECTED` |
-| `language` | `str` | Lowercase language name (e.g. `"python"`) |
-| `issue_info` | `str` | JSON string encoding `{number, title, body}` or `""` |
-| `bounty_amount` | `str` | Amount hard-capped at $50k; `"unknown"` if unconfirmed |
-| `reasoning` | `str` | 1–3 sentences citing specific evidence |
+| `target_url` | `str` | Exact repository URL |
+| `entry_type` | `str` | Always `"repo"` for ecosystem targets |
+| `verification_status` | `str` | `VERIFIED` \| `SUSPECTED` |
+| `language` | `str` | Lowercase language name |
+| `funding_scale` | `str` | E.g., `"$50k Grant Pool"`, `"Monthly Stipends"`, `"unknown"` |
+| `legitimacy_score` | `int` | 1-10: Based on evidence of past payouts and PR merge rates |
+| `friendliness_score` | `int` | 1-10: Community welcome and openness. Overrule: score >= 9 bypasses legitimacy threshold |
+| `roi_summary` | `str` | Brief analysis of effort vs. reward |
+| `reasoning` | `str` | 1–3 sentences citing specific proof of payment history or active grants |
 
-Legacy fields removed: `is_paid_bounty`, `issue_difficulty`, `friendliness_score`, `ai_policy`, `priority_score`, `roi_summary`
-
-#### `TargetEntry` — Final output schema (all three sinks)
+#### `TargetEntry` — Final output schema (single sink)
 | Field | Type | Notes |
 |-------|------|-------|
-| `entry_type` | `str` | `"issue"` \| `"repo"` \| `"friendly"` |
-| `issue_url` | `str` | Issue URL; macro: `{repo_url}#ecosystem` |
-| `repo_url` | `str` | Parent repository URL |
+| `entry_type` | `str` | Always `"repo"` |
+| `repo_url` | `str` | Primary key — repository URL |
 | `target` | `str` | Alias for `repo_url` (backward compat for git_pr_loop.ps1) |
 | `language` | `str` | Lowercase language name |
-| `bounty_amount` | `str` | Amount hard-capped at $50k; `"unknown"` for training |
+| `verification_status` | `str` | `VERIFIED` \| `SUSPECTED` |
+| `funding_scale` | `str` | E.g., `"$50k Grant Pool"` |
+| `legitimacy_score` | `int` | 1-10 |
+| `friendliness_score` | `int` | 1-10: Friendly seed threshold = 9 |
+| `roi_summary` | `str` | Effort vs. reward analysis |
+| `reasoning` | `str` | Deep analysis citing proof |
 | `repo_fund_status` | `str` | Platform funding status string |
-| `issue_info` | `dict\|None` | Structured `{number, title, body}` for issues; `null` for repos |
-| `diamond_target` | `bool` | True if repo already in target_repo.json (cross-sink signal) |
-| `verification_status` | `str` | `VERIFIED` \| `UNVERIFIED` \| `SUSPECTED` \| `FRIENDLY` |
 | `scanned_at` | `str` | UTC ISO-8601 timestamp |
 
-Fields removed: `stars`, `priority_score`, `roi_summary`, `issue_difficulty`, `friendliness_score`, `ai_policy`
+Removed: `issue_url`, `issue_info`, `bounty_amount`, `diamond_target`, `ai_policy`, `contributor_readiness`
 
 ---
 
 ### 4.2 `github_client.py` — Multi-Token Fleet API Client
 
 #### `TokenFleetManager` — Multi-Token Rotation
-New class managing a fleet of N GitHub tokens:
 - `get_token()` — Returns active token; auto-rotates if `remaining < 25%`
 - `_rotate_to_next_healthy()` — Finds the next token above 25% threshold
 - `get_all_token_gauges()` — Returns compact `"T1:→85% T2: 100% T3:⚠️EX"` string for TUI
@@ -349,153 +254,92 @@ New class managing a fleet of N GitHub tokens:
 
 **Class constants:** `MAX_RETRIES = 7`, `BASE_BACKOFF_S = 2.0`, `MAX_BACKOFF_S = 180.0`, `PAGE_SIZE = 20`, `RATE_LIMIT_PAUSE_THRESHOLD = 0.25`
 
-**Humanization delays:** `HUMAN_DELAY_MIN_S = 5.0`, `HUMAN_DELAY_MAX_S = 10.0` (search), `3.0–7.0s` (context fetch)
+**Humanization delays:** `HUMAN_DELAY_MIN_S = 5.0`, `HUMAN_DELAY_MAX_S = 10.0`
 
-#### `search_issues()` — Bounty Issue Search
+#### `search_macro_ecosystems()` — Grant/Fund Ecosystem Search (ONLY search function)
 ```
-Query: "/bounty $" is:issue is:open no:assignee language:X stars:N..M updated:DATE..DATE
-Logs: "RAW COUNT: N matching issues available on GitHub for this shard."
-Logs: "RAW COUNT: Issue search complete. Fetched N issues across X."
-Returns: (List[IssueData], total_count)
-```
+KEYWORD_CHUNKS (≤5 OR operators each — GitHub Search API limit):
+  Chunk 1: grant OR funding OR "ecosystem fund" OR "foundation grant" OR
+            "grant program" OR "developer grants"
+  Chunk 2: "monthly stipend" OR "contributor reward" OR incentivized OR
+            retroPGF OR gitcoin OR algora
+  Chunk 3: opencollective OR bounty OR sponsor OR "retroactive public goods"
 
-#### `search_macro_ecosystems()` — Grant/Fund Ecosystem Search
-```
-Query: grant OR bounty OR funding OR "ecosystem fund" in:readme,description language:X stars:N..M updated:DATE..DATE
-Fetches: README.md, README.rst, .github/FUNDING.yml inline in GraphQL
-Logs: "RAW COUNT: Macro search complete. Fetched N ecosystems across X."
-Returns: List[MacroTargetData]
-```
+Execution: Iterates all chunks; paginates each (up to max_search_pages).
+           Results accumulated across chunks, then deduplicated by repo_url.
 
-#### `search_friendly_repos()` — Reputation Farming Dragnet (NEW)
-```
-Query: is:public archived:false language:X stars:N..M updated:DATE..DATE
-Strategy: Dragnet — pulls ALL active repos in the shard, no keyword filter.
-          AI (Reputation Farming prompt) acts as the intelligence filter.
-Reuses: SEARCH_MACRO_REPOS_QUERY GraphQL (same fields: README, FUNDING.yml, PRs)
-Logs: "RAW COUNT: Friendly search complete. Fetched N ecosystems across X."
-Returns: List[MacroTargetData]
+Query (per chunk): (chunk) in:readme,description language:X stars:N..M updated:DATE..DATE
+Fetches: README.md, README.rst, .github/FUNDING.yml, CONTRIBUTING.md, GOVERNANCE.md,
+         docs/GRANTS.md inline in GraphQL
+Logs: "RAW COUNT: Macro search complete. Fetched N ecosystems (deduped: D) across X."
+Returns: List[MacroTargetData] (deduplicated)
 ```
 
-#### `fetch_issue_context()` — Post-Search Context Enrichment
-- Fetches: `issue{body, comments(first: 15), timelineItems(last: 50)}`
-- Bot detection: scans comments for `is_known_bot AND has_bounty_command`
-- Linked PR detection: `CrossReferencedEvent`, `ConnectedEvent`
-- Freshness sync: uses live `updatedAt` if newer than search index
-- Humanized delay applied after each fetch
+**Removed:** `search_issues()`, `search_friendly_repos()`, `fetch_issue_context()`, `SEARCH_ISSUES_QUERY`, `ISSUE_CONTEXT_QUERY`
 
 #### Rate Limiting & Retry
-- `_proactive_rate_limit_pause()`: Pauses if `remaining < 25% of total`
+- `_proactive_rate_limit_pause()`: No-op (rotation handled in `get_token()`)
 - `_execute_graphql()`: Up to 7 retries — HTTP 429/403, 500/502/503, timeout, connection errors
 - Per-token state tracked via `TokenStatus`; fleet state updated after every response
 
 ---
 
-### 4.3 `minimax_analyzer.py` — Zero-Trust AI Strategist (Reputation Farming Mode)
+### 4.3 `minimax_analyzer.py` & `openrouter_analyzer.py` — Ecosystem Due Diligence AI
 
-#### Dual-Purpose Prompts: Mercenary + Reputation Farming
+Supports dynamic backend routing (`llm_provider`). `openrouter_analyzer.py` features an automatic model rotation mechanism across free tier models (e.g., `google/gemma-4-31b-it:free`) to handle 429/402 limits seamlessly.
 
-The unified `SYSTEM_PROMPT` enforces a **mandatory Reputation Farming Friendliness Audit**:
+#### System Prompt: Due Diligence Expert Persona
 
 ```
-RULE 4 / RULE 3 — REPUTATION FARMING FRIENDLINESS AUDIT (MANDATORY FOR ALL TARGETS):
-  friendliness_score (1-10):
-    "Evaluate the repository for 'Reputation Farming' potential. Does the
-     README/CONTRIBUTING indicate a non-toxic maintainer? Do they have a high
-     probability of accepting simple PRs from newcomers? A score of 6.0+ means the
-     maintainer is chill, easy to work with, and good for warming up a GitHub account.
-     Score harshly if there are strict bureaucratic rules or toxic tones."
-  ai_policy: "Welcoming" | "Neutral" | "Restrictive"
-
-  RULES:
-  1. ENTRY_TYPE — AI must set entry_type to "issue" or "repo" based on the target
-  2. AUTHORIZATION — /bounty $N must be from OWNER/MEMBER/COLLABORATOR or bounty bot
-  3. SPAM/TROLL — Amount > $50,000 → bounty_amount must be "unknown"
-  4. HALLUCINATION PREVENTION — Only single-issue payouts; no ecosystem fund totals
+You are an Open Source Due Diligence Expert. Your objective is to audit GitHub repositories
+to find highly legitimate ecosystem funds, foundation grants, and structured contributor payouts.
+You perform deep analysis to verify legitimacy, payout history, and ROI.
 ```
 
-The unified `SYSTEM_PROMPT` uses an OpenAI-compatible `AnalysisResult` JSON schema:
+#### Due Diligence Directives
 
-```typescript
-interface AnalysisResult {
-  results: Array<{
-    entry_type: "issue" | "repo";
-    target: string;                    // Full GitHub URL
-    verification_status: "VERIFIED" | "UNVERIFIED" | "SUSPECTED";
-    language: string;                  // lowercase only
-    issue_info: { number: number|null; title: string; body: string; } | null;
-    bounty_amount: string;            // hard-capped at 50k
-    reasoning: string;
-  }>
-}
-```
+1. **LEGITIMACY CHECK** (Most Important — Zero-Tolerance Policy):
+   - VERIFIED: Has at least TWO of: (a) named grant program or past beneficiaries, (b) evidence of actual payouts (receipts, tx hashes, beneficiary lists), (c) active Algora/OpenCollective/Foundation funding page with recent activity. Mere mention of "grants" or "funding" without proof = SUSPECTED.
+   - SUSPECTED (Score 1-2): No explicit evidence of grant program, past payouts, or funding infrastructure. Vague "we have grants" language with no specifics, dead project, no payment evidence — assign score 1-2 ONLY.
 
-Rules:
-1. **ENTRY_TYPE** — AI must set `entry_type` to `"issue"` or `"repo"` based on the target
-2. **AUTHORIZATION** — `/bounty $N` must be from OWNER/MEMBER/COLLABORATOR or recognized bounty bot
-3. **SPAM/TROLL REJECTION** — Amount > $50,000 → `bounty_amount` must be `"unknown"`
-4. **HALLUCINATION PREVENTION** — Only single-issue payouts; no ecosystem fund totals
+2. **ACTIVITY CORRELATION**:
+   - High merge rate (>40%) + grant evidence = high legitimacy
+   - Low merge rate (<15%) + grant claims = suspicious
+   - A dead project with a grant promise is a SCAM
 
-#### `analyze_batch()` — Language-Agnostic Batch Dispatch
-- Separates `micro_targets` (IssueContext) from `macro_targets` (MacroTargetData)
-- Calls `_analyze_batch_type()` for each group with appropriate system prompt
-- Returns combined `List[MiniMaxVerdict]`
+3. **ROI SCORING** (Effort vs. Reward):
+   - Large, complex codebases with tiny grants = poor ROI
+   - Focused, small projects with meaningful grants = good ROI
 
-#### `_analyze_batch_type()` — Binary-Split Fail-Safe
-- On failure: recursively splits batch in half, retries each half independently
-- Max split depth: `config.max_split_depth` (default: 3)
-- At max depth: returns `_hard_reject_verdict()` for all targets in failed batch
-
-#### `_call_minimax()` — API Call with Retry
-- `max_tokens: 800` per response (compact JSON extraction)
-- `temperature: 0.1` (near-deterministic)
-- Rate limit guard: enforces ≥1s between API calls (class-level `_last_api_call_time`)
-- HTTP 429/403 → parse `Retry-After` → sleep; default 3600s if unparseable
-
-#### `_parse_batch_verdicts()` — v5 Schema
-- Extracts `entry_type`, `target`, `verification_status`, `language`, `issue_info`, `bounty_amount`, `reasoning`
-- `issue_info` parsed as JSON string; if invalid, defaults to `""`
-- Strips markdown fences if AI wraps JSON in triple-backticks despite instructions
+#### `_parse_batch_verdicts()` — v5.0 Schema
+- Extracts `target`, `verification_status`, `funding_scale`, `legitimacy_score`, `roi_summary`, `reasoning`
+- `entry_type` always set to `"repo"` (never `"issue"`)
+- `legitimacy_score` clamped to 0–10
 
 ---
 
-### 4.4 `scanner.py` — Zero-Trust Orchestration Pipeline
+### 4.4 `scanner.py` — Ecosystem Due Diligence Orchestration
 
-#### `SearchSpaceSharder.\_step_for_tier()` — Adaptive Scale (Updated)
+#### `Scanner.__init__()` — Sink Initialization
+On every startup:
 ```python
-if star_max >= 2000:
-    return 500   # Wide steps for sparse high-star territory
-return 50        # Fine steps for dense low-star territory
-```
-*(Previous logic used 4 tiers: 50/25/15/10 — now simplified to 2 tiers for cleaner coverage)*
-
-#### `Scanner.__init__()` — Sink Initialization (NEW)
-On every startup, after legacy migration:
-```python
-for path in [resolved_issue_path, resolved_repo_path, resolved_friendly_path]:
-    if not path.exists():
-        logger.info("Initializing empty sink: %s", path.name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("[\n]")
-```
-Guarantees all sinks are writable before the first iteration runs.
-
-#### `run_scan()` — Phase 1: Tri-Search (Updated)
-```python
-candidates, total_found = self._github.search_issues(...)
-macros = self._github.search_macro_ecosystems(...)
-friendly = self._github.search_friendly_repos(...)    # NEW
-# ...
-for item in candidates + macros + friendly:            # NEW — all three combined
+sink_path = Path(config.resolved_target_repo_path)
+if not sink_path.exists():
+    sink_path.parent.mkdir(parents=True, exist_ok=True)
+    sink_path.write_text("[\n]")
 ```
 
-#### `run_scan()` — Rejection Diagnostic Logging (Updated)
-All rejections now logged at `INFO` level (previously `DEBUG`) with "Dropped: " prefix:
-- `"Dropped: Pre-context rejected [repo]: <reason>"`
-- `"Dropped: Post-context rejected <url>: <reason>"`
-- `"Dropped: Authority gate rejected <url>: <reason>"`
+#### `run_scan()` — Phase 1: Macro Search Only
+```python
+macros = self._github.search_macro_ecosystems(lang, star_min, star_max, date_start, date_end)
+total_found = len(macros)  # Used for shard advancement
+# ... deduplication on repo_url only ...
+```
 
-#### `run_scan()` — AI Queue Flush Logic
+#### `run_scan()` — Hard Filter Rejection Logging
+All rejections logged at `INFO` level: `"Dropped: Hard filter rejected [<repo>]: <reason>"`
+
+#### `run_scan()` — AI Queue Flush Logic (SAFETY CATCH #3: Queue Stagnation Prevention)
 Three flush triggers checked per iteration:
 ```python
 is_warmup = (time.time() - _start_time) < 1800  # 30-minute warm-up window
@@ -508,54 +352,33 @@ if _ai_pending_tokens >= ai_max_tokens:
 elif is_warmup and len(_ai_pending_queue) >= 1:
     _flush_ai_queue(force=True)   # "🚀 [WARM-UP]"
 
-# Trigger 3: Periodic — flush if 120s+ since last flush
+# Trigger 3: Periodic — flush if 120s+ since last flush (prevents stagnation)
 elif len(_ai_pending_queue) >= 1 and time_since_flush >= 120:
     _flush_ai_queue(force=True)   # "⏰ [PERIODIC]"
 ```
 
-#### `_flush_ai_queue()` — Entry-Type-Based Sink Routing (Phase 5)
+#### `_flush_ai_queue()` — Gold Mine Filter + Single-Sink Write
 ```python
-# ENTRY_TYPE == "issue" → target_issue.json
-if entry_type == "issue":
-    if entry.repo_url in known_repos:
-        entry.diamond_target = True   # Diamond detection
-    _record_scanned_target(..., sink="issue")
+for macro in current_batch:
+    verdict = verdicts.get(macro.repo_url)
+    entry = _create_target_entry(macro, verdict)
 
-# ENTRY_TYPE == "repo" → target_repo.json
-elif entry_type == "repo":
-    _record_scanned_target(..., sink="repo")
-
-# ENTRY_TYPE == "friendly" / SUSPECTED → target_friendly.json
-else:
-    min_score = config.min_friendly_score   # default 6.0
-    if friendliness_score >= min_score:
-        entry.entry_type = "friendly"
-        _record_scanned_target(..., sink="friendly")
+    # Gold Mine Gate: VERIFIED AND legitimacy_score >= 6
+    if verdict.verification_status == VERIFICATION_VERIFIED and verdict.legitimacy_score >= 6:
+        qualified_entries.append(entry)
+        self._target_results.append(entry)
+        logger.info("✅ [GOLD MINE FOUND]: %s | Score: %d", url, verdict.legitimacy_score)
     else:
-        stats["gatekept"] += 1
-        _record_scanned_target(..., sink="friendly")   # still mark as seen
-        continue
+        logger.warning("🗑️ [JUNK DISCARDED]: %s | Status: %s | Reason: %s", ...)
+
+_safe_write_sink()  # → _atomic_write_sink(target_repo_path)
 ```
 
-#### `_record_scanned_target()` — Sink Priority Guard
+#### `_safe_write_sink()` — Atomic Single Write
 ```python
-SINK_PRIORITY = {"issue": 3, "repo": 2, "friendly": 1}
-if SINK_PRIORITY.get(sink, 0) < SINK_PRIORITY.get(prev_sink, 0):
-    logger.debug("Amnesia guard: skipping sink downgrade for %s (%s → %s)", ...)
-    return  # Paid entry preserved; downgrade silently discarded
+entries_to_write = [t.model_dump(by_alias=True) for t in self._target_results]
+_atomic_write_sink(Path(config.resolved_target_repo_path), entries_to_write)
 ```
-
-#### `_safe_write_triple_sinks()` — Atomic Triple Write
-```python
-issues   = [t.model_dump() for t in _target_results if t.entry_type == "issue"]
-repos    = [t.model_dump() for t in _target_results if t.entry_type == "repo"]
-friendly = [t.model_dump() for t in _target_results if t.entry_type == "friendly"]
-
-_atomic_merge_sink(resolved_issue_path, issues)
-_atomic_merge_sink(resolved_repo_path, repos)
-_atomic_merge_sink(resolved_friendly_path, friendly)
-```
-Each sink written independently via `tempfile + os.replace`. A crash in one does not affect the others. Deduplication key: `issue_url`.
 
 ---
 
@@ -570,26 +393,22 @@ Each sink written independently via `tempfile + os.replace`. A crash in one does
 | `--stars-min` | `star_range_min` | 50 |
 | `--stars-max` | `star_range_max` | 5000 |
 | `--min-qualified` | `min_qualified_repos` | 10 |
-| `--max-issues` | `max_repos` | 20 |
 | `--ai-batch-size` | `ai_batch_size` | 10 |
 | `--ai-max-tokens` | `ai_max_tokens` | 20000 |
 | `--max-search-pages` | `max_search_pages` | 5 |
 | `--output-dir` | `output_dir` | `.` |
-| `--target-issue-file` | `target_issue_file` | `target_issue.json` |
 | `--target-repo-file` | `target_repo_file` | `target_repo.json` |
-| `--target-friendly-file` | `target_friendly_file` | `target_friendly.json` |
-| `--min-friendly-score` | `min_friendly_score` | `6.0` |
 | `--daemon` | `daemon_mode` | False |
 | `--daemon-sleep` | `daemon_sleep_minutes` | 15 |
 | `--dry-run` | `dry_run` | False |
 | `--continuous` | `continuous_mode` | False |
 | `--verbose / -v` | `verbose` | False |
 
-**`main()` dispatch:** Non-daemon runs once; daemon loops; exit codes 0/1/2/3/130.
+**Removed flags:** `--target-issue-file`, `--target-repo-file`, `--target-friendly-file`, `--min-friendly-score`
 
 ---
 
-### 4.6 `start.py` — Triple-Sink Rich TUI Dashboard
+### 4.6 `start.py` — Ecosystem Due Diligence TUI Dashboard
 
 **Architecture:** Background `daemon_runner` thread (continuous scan loop) + `rich.live.Live` foreground renderer (4 refreshes/sec).
 
@@ -597,62 +416,35 @@ Config: `ScanConfig.from_env(daemon_mode=True, continuous_mode=True, daemon_slee
 
 #### `update_stats()` — File-polling with mtime optimization
 ```python
-# Paid sinks
-paid_data = []
-paid_data.extend(json.loads(issue_file.read_bytes()))    # target_issue.json
-paid_data.extend(json.loads(repo_file.read_bytes()))     # target_repo.json
-
-# Friendly/Training sink
-friendly_data = []
-friendly_data.extend(json.loads(friendly_file.read_bytes()))  # target_friendly.json
+eco_data = json.loads(ecosystems_file.read_bytes())  # Single file: target_repo.json
+for item in eco_data:
+    vstatus = item.get("verification_status")
+    funding_scale = item.get("funding_scale", "unknown")
+    # verified_usd / potential_usd computed from funding_scale parsing
 ```
 
-**USD Telemetry — paid sinks ONLY (Tier 3 never contributes to USD totals):**
-```python
-for item in paid_data:   # ← friendly_data deliberately excluded
-    usd = _parse_usd(item.get("bounty_amount", "unknown"))
-    if vstatus == VERIFICATION_VERIFIED:
-        verified_usd += usd
-    else:
-        potential_usd += usd
+**Removed metrics:** `bounty_count`, `friendly_count`, `avg_usd_str`, `hot_repos`, `known_issue_prices`
+
+#### Dashboard Layout (V5.0)
 ```
-
-**Session-scanned delta:** On first load, baselines `initial_history_count`. Each subsequent update shows `current_len - initial_history_count` as "Scanned this session".
-
-**Fleet state:** Reads live `current_scanner._github.fleet` for token gauges and active token suffix.
-
-#### Dashboard Layout (7 rows)
-```
-┌──────── B O U N T Y   H U N T E R   R A D A R  V4.2  ·  T H E   A U T O N O M O U S   P R E D A T O R ─────┐
-│ Zero-Trust Engine    │ Langs: Python, Rust... | Stars: ★500–10000 │ Runtime: 07:20:19         │
-│                      │                                            │ Status: Scanning ●         │
-│ Fleet Tactics        │ T1:→85% T2: 100% T3:⚠️EX T4:→78%         │ Token: ···bFZU             │
-│ Sharding Matrix      │ Cursor: Python ★7051..7100                 │ Scanned this session: 0    │
-│ AI Strategist        │ 🎯 MiniMax-M2.7 | Max: 20K tokens          │ Env: 20000                 │
-│                      │                                            │ ✅ Verified: $0.00          │
-│ Verification Matrix  │ ✅ VERIFIED: 0  ⚠️ UNVERIFIED: 0  🔍: 0  │ ⚠️ Potential: $0.00        │
-│                      │ 🏛️ Ecosystems: 0  🤝 Training: 0          │                             │
-│                      │               (score ≥ 6)                 │                             │
-│ Sink Targets         │ No hot repos yet.                          │ 💰 0 Bounties               │
-│                      │                                            │ 🏛️ 0 Ecosystems             │
-│                      │                                            │ 🤝 0 Training Grounds       │
-│                      │                                            │ Scanned: 0                  │
-│ Data Storage         │ Dir: C:\...\data                           │ scanned_history.json        │
-│                      │ target_issue.json / target_repo.json       │                             │
-│                      │ / target_friendly.json                     │                             │
-└────────────────────────────────────────────────────────────────────────────────────────────────┘
-│ Strategic Intelligence Stream                                                                   │
-│ 07:19:43 │ RAW COUNT: 0 matching issues available on GitHub for this shard.                    │
-│ 07:19:44 │ RAW COUNT: Issue search complete. Fetched 0 issues across Rust.                     │
-│ 07:19:45 │ GitHub friendly search query: is:public archived:false language:...                 │
-│ 07:19:46 │ Dropped: Pre-context rejected [repo/name]: Merge rate too low (0.00)               │
-│ 07:19:47 │ 🚀 [WARM-UP] Flushing AI queue immediately (5 targets / 18360 tokens).            │
-│ 07:19:48 │ ✅ [TIER-1 BOUNTY] [VERIFIED]: org/repo#42 → $500 (Low-Hanging Fruit)             │
-│ 07:19:49 │ 🤝 [TIER-3 FRIENDLY] score=7.0/6.0: org/chill-repo (Welcoming)                   │
+┌──────── ECOSYSTEM DUE DILIGENCE RADAR v5.0 ──────────────────────────────────────────┐
+│ Zero-Trust Engine    │ Langs: Python, Rust... | Stars: ★500–5000    │ Runtime: 07:20:19 │
+│                      │                                            │ Status: Scanning ●  │
+│ Fleet Tactics        │ T1:→85% T2: 100% T3:⚠️EX T4:→78%           │ Token: ···bFZU    │
+│ Sharding Matrix      │ Cursor: Python ★7051..7100                 │ Scanned: 142       │
+│ AI Strategist        │ 🎯 MiniMax-M2.7 | Max: 20K tokens          │ Env: 20000         │
+│ Ecosystem Verify     │ ✅ VERIFIED: 12  ⚠️ UNVERIFIED: 0  🔍: 8   │ ✅ Verified: $0    │
+│ Ecosystem Radar      │ 🏛️ Funded Ecosystems: 20                     │ ⚠️ Potential: $0  │
+│ Data Storage         │ Dir: C:\...\data                           │ Scanned: 142 total │
+│                      │ target_repo.json                      │                    │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+│ Strategic Intelligence Stream                                                               │
+│ 07:19:43 │ RAW COUNT: Macro search complete. Fetched 47 ecosystems across Python.        │
+│ 07:19:44 │ Dropped: Hard filter rejected [some/dead-repo]: Merge rate too low (0.0%)       │
+│ 07:19:45 │ 🚀 [WARM-UP] Flushing AI queue immediately (3 targets / 8420 tokens).          │
+│ 07:19:46 │ ✅ [ECOSYSTEM] [VERIFIED]: https://github.com/owner/repo | legitimacy=8 | $50k │
 └────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
-
-**Score threshold display:** Dynamic — reads `config.min_friendly_score` and renders `(score ≥ {int(config.min_friendly_score)})`.
 
 ---
 
@@ -663,50 +455,28 @@ main() / start.py daemon_runner()
     │
     ├─→ ScanConfig.from_env(**cli_overrides)
     │         └─→ validate_output_dir() + validate_target_languages()
-    │             min_friendly_score ← float(os.getenv("MIN_FRIENDLY_SCORE", "6.0"))
-    │             target_friendly_file ← "target_friendly.json"
-    │             resolved_friendly_path = output_dir / target_friendly_file
+    │             target_repo_file ← "target_repo.json"
+    │             resolved_target_repo_path = output_dir / target_repo_file
     │
     └─→ Scanner(config)
-              ├─→ _load_scanned_history()  [migrate old list fmt if needed]
-              ├─→ _migrate_legacy_target_json()  [one-time dual-sink migration]
-              ├─→ Sink Initialization  [create empty sinks if missing]
+              ├─→ _load_scanned_history()  [simplified dict: repo_url → {updated_at}]
               └─→ run_scan()
                         │
-                        ├─→ GitHubClient.search_issues(...)    → IssueData[], total_found
-                        ├─→ GitHubClient.search_macro(...)     → MacroTargetData[]
-                        ├─→ GitHubClient.search_friendly(...)  → MacroTargetData[]  [NEW]
-                        ├─→ [Dedup + Amnesia Cure + Priority Guard]
-                        ├─→ [passes_hard_filters() → "Dropped:" logged at INFO]
-                        ├─→ ThreadPoolExecutor(max_workers=min(20, n)):
-                        │     fetch_issue_context()
-                        │     └─→ passes_authority_filters()
-                        │           → _force_unpaid=True if rejected
-                        │
-                        ├─→ _ai_pending_queue.append(ctx)
-                        ├─→ Flush checks (token pool / warm-up / periodic)
-                        └─→ finally: _flush_ai_queue(force=True)
-                                    │
-                                    └─→ minimax.analyze_batch(batch)
-                                          └─→ SYSTEM_PROMPT (unified JSON schema)
+                        └─→ GitHubClient.search_macro_ecosystems(...) → MacroTargetData[]
+                            [Dedup on repo_url]
+                            [passes_hard_filters() → "Dropped:" logged at INFO]
+                            ├─→ _ai_pending_queue.append(macro)
+                            ├─→ Flush checks (token pool / warm-up / 120s periodic)
+                            └─→ finally: _flush_ai_queue(force=True)
+                                      │
+                                      └─→ minimax.analyze_batch(batch)
+                                            └─→ Due Diligence SYSTEM_PROMPT
                                                 └─→ List[MiniMaxVerdict]
                                                     │
-                                          ┌─────────┴──────────┐
-                                          │  Tiered Gatekeeper  │
-                                          ├─→ TIER 1 (paid issue) + diamond detection
-                                          │    _record_scanned_target(sink="issue")
-                                          │    entry.entry_type = "issue"
-                                          ├─→ TIER 2 (paid ecosystem)
-                                          │    _record_scanned_target(sink="repo")
-                                          │    entry.entry_type = "repo"
-                                          └─→ TIER 3 (score ≥ min_friendly_score)
-                                               _record_scanned_target(sink="friendly")
-                                               entry.entry_type = "friendly"
-                                                    │
-                                          _safe_write_triple_sinks()
-                                          ├─→ _atomic_merge_sink(issue_path, issues)
-                                          ├─→ _atomic_merge_sink(repo_path, repos)
-                                          └─→ _atomic_merge_sink(friendly_path, friendlies)
+                                      _create_target_entry(macro, verdict)
+                                                │
+                                      _safe_write_sink()
+                                      └─→ _atomic_write_sink(target_repo_path)
 ```
 
 ---
@@ -716,7 +486,10 @@ main() / start.py daemon_runner()
 ```
 ScanConfig
 ├── github_tokens: List[str] (required, comma-parsed from GITHUB_TOKENS or GITHUB_TOKEN)
-├── minimax_api_key: str (required)
+├── minimax_api_key: str
+├── openrouter_api_key: str
+├── llm_provider: str (default: "openrouter")
+├── minimax_group_id: Optional[str] (loaded from MINIMAX_GROUP_ID env)
 ├── target_languages: List[str] (required, comma-parsed, ordered)
 ├── star_range_min/max: int (50/5000)
 ├── min_qualified_repos: int (10)
@@ -725,17 +498,12 @@ ScanConfig
 ├── max_search_pages: int (5)
 ├── max_split_depth: int (3)
 ├── output_dir: str (resolved absolute path, auto-created)
-├── target_issue_file: str (default: "target_issue.json")     ← Tier 1
-├── target_repo_file: str (default: "target_repo.json")       ← Tier 2
-├── target_friendly_file: str (default: "target_friendly.json")← Tier 3
-├── min_friendly_score: float 1.0-10.0 (default: 6.0)        ← Tier 3 gate (Rep Farming threshold)
+├── target_repo_file: str (default: "target_repo.json")
 ├── daemon_mode, dry_run, verbose, continuous_mode: bool
 ├── daemon_sleep_minutes: int (15)
-├── resolved_issue_path → str  (property)
-├── resolved_repo_path  → str  (property)
-└── resolved_friendly_path → str  (property)
+└── resolved_target_repo_path → str  (property)
 
-TokenStatus  [new in v4.2]
+TokenStatus
 ├── token: str
 ├── index: int
 ├── remaining: Optional[int]
@@ -745,37 +513,12 @@ TokenStatus  [new in v4.2]
 ├── is_exhausted → bool  (< 25% remaining)  (property)
 └── display_name → str  ("Token#N")  (property)
 
-TokenFleetManager  [new in v4.2]
+TokenFleetManager
 ├── get_token() → str  (returns active token, auto-rotates)
 ├── update_token_state(token, remaining, total, reset_at)
 ├── get_fleet_summary() → str
 ├── get_active_token_suffix() → str  (last 4 chars)
 └── get_all_token_gauges() → str  (compact TUI string)
-
-IssueCommentData
-├── author: str
-├── author_association: str (OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR|NONE)
-├── body: str
-├── created_at: Optional[str]
-├── is_authority → bool  (property)
-├── is_known_bot → bool  (property)
-└── has_bounty_command → bool  (property)
-
-IssueData
-├── issue_number, issue_url, title, body, state: str
-├── created_at, updated_at: Optional[str]
-├── assignees_count, linked_pr_count: int
-├── repo_url, repo_name_with_owner: str
-├── language: Optional[str], stars: int
-├── repo_funding: RepositoryFundingData
-├── comments: List[IssueCommentData]
-├── friendliness_score: int = 0
-├── ai_policy: str = "Unknown"
-├── contributor_readiness: str = "Unknown"
-├── bot_confirmed: bool
-├── passes_hard_filters() → (bool, str)
-├── passes_authority_filters() → (bool, str)
-└── determine_verification_status() → str
 
 MacroTargetData
 ├── repo_url, repo_name_with_owner: str
@@ -783,41 +526,37 @@ MacroTargetData
 ├── language: Optional[str], stars: int, updated_at: Optional[str]
 ├── merged_prs, closed_prs: int
 ├── repo_funding: RepositoryFundingData
-├── friendliness_score: int = 0
-├── ai_policy: str = "Unknown"
-├── contributor_readiness: str = "Unknown"
 ├── has_funding_yml: bool
-├── merge_rate → float  (property)
+├── merge_rate → float  (SAFETY CATCH: returns 0.0 when total==0)
 ├── repo_value_score → int 1-10  (property, penalizes missing FUNDING.yml)
 └── passes_hard_filters() → (bool, str)  [score >= 2 AND merge_rate >= 0.15]
 
-MiniMaxVerdict
+MiniMaxVerdict  [v5.0]
 ├── target_url: str
-├── entry_type: str ("issue" | "repo")
-├── verification_status: str (VERIFIED|UNVERIFIED|SUSPECTED)
+├── entry_type: str (always "repo")
+├── verification_status: str (VERIFIED | SUSPECTED)
 ├── language: str
-├── issue_info: str (JSON string encoding {number,title,body} or "")
-├── bounty_amount: str
+├── funding_scale: str (e.g., "$50k Grant Pool", "unknown")
+├── legitimacy_score: int (0-10)
+├── roi_summary: str
 └── reasoning: str
 
-TargetEntry  [written to one of three sinks by entry_type]
-├── entry_type: str ("issue" → Tier 1 | "repo" → Tier 2 | "friendly" → Tier 3)
-├── issue_url: str
-├── repo_url: str
-├── target: str (alias for repo_url, backward compat with git_pr_loop.ps1)
+TargetEntry  [v5.0 — single sink]
+├── entry_type: str (always "repo")
+├── repo_url: str (primary key)
+├── target: str (alias for repo_url)
 ├── language: str
-├── bounty_amount: str ("unknown" for friendly)
+├── verification_status: str (VERIFIED | SUSPECTED)
+├── funding_scale: str
+├── legitimacy_score: int
+├── roi_summary: str
+├── reasoning: str
 ├── repo_fund_status: str
-├── issue_info: dict|None ({number,title,body} for issues; null for repos)
-├── diamond_target: bool (True if repo also in target_repo.json)
-├── verification_status: str  (VERIFIED|UNVERIFIED|SUSPECTED|FRIENDLY)
 └── scanned_at: str  (UTC ISO-8601)
 
-scanned_history entry
-├── amount: str
+scanned_history entry  [simplified v5.0]
 ├── updated_at: str
-├── verified: bool
-└── sink: str ("issue"|"repo"|"friendly")   ← priority guard key
+└── repo_url: str
 ```
 
 ---
@@ -826,26 +565,27 @@ scanned_history entry
 
 | Query | Constant | `type:` | Key Fields |
 |-------|----------|---------|------------|
-| Issue Search | `SEARCH_ISSUES_QUERY` | `ISSUE` | number, url, title, state, updatedAt, assignees, repository{url, stars, language} |
-| Issue Context | `ISSUE_CONTEXT_QUERY` | per-repo | hasSponsorshipsEnabled, fundingLinks, issue{body, comments(15), timelineItems(last:50)} |
-| Macro/Friendly Search | `SEARCH_MACRO_REPOS_QUERY` | `REPOSITORY` | url, nameWithOwner, description, stars, updatedAt, hasSponsorshipsEnabled, fundingLinks, pullRequests{MERGED, CLOSED}, readme_md, readme_rst, funding_yml |
+| Macro Ecosystem Search | `SEARCH_MACRO_REPOS_QUERY` | `REPOSITORY` | url, nameWithOwner, description, stars, updatedAt, hasSponsorshipsEnabled, fundingLinks, mergedPRs: pullRequests(states: MERGED), readme_md, readme_rst, funding_yml, contributing, governance, grants_md |
 
-> **Note:** `search_macro_ecosystems()` and `search_friendly_repos()` both reuse `SEARCH_MACRO_REPOS_QUERY` — they are differentiated only by their query string, not by GraphQL structure.
+**Removed:** `SEARCH_ISSUES_QUERY`, `ISSUE_CONTEXT_QUERY`
 
-**Example Issue search query string:**
+**Example Macro search query string (per chunk — each chunk is a separate API call):**
 ```
-"/bounty $" is:issue is:open no:assignee language:Python stars:420..580 updated:2024-04-05..2026-04-05
+# Chunk 1 (6 keywords, 5 ORs)
+(grant OR funding OR "ecosystem fund" OR "foundation grant" OR "grant program" OR "developer grants")
+  in:readme,description language:Rust stars:2076..2100 updated:2024-04-05..2026-04-05
+
+# Chunk 2 (6 keywords, 5 ORs)
+("monthly stipend" OR "contributor reward" OR incentivized OR retroPGF OR gitcoin OR algora)
+  in:readme,description language:Rust stars:2076..2100 updated:2024-04-05..2026-04-05
+
+# Chunk 3 (4 keywords, 3 ORs)
+(opencollective OR bounty OR sponsor OR "retroactive public goods")
+  in:readme,description language:Rust stars:2076..2100 updated:2024-04-05..2026-04-05
 ```
 
-**Example Macro search query string:**
-```
-grant OR bounty OR funding OR "ecosystem fund" in:readme,description language:Rust stars:2076..2100 updated:2024-04-05..2026-04-05
-```
-
-**Example Friendly (Dragnet) search query string:**
-```
-is:public archived:false language:Go stars:2076..2100 updated:2024-04-05..2026-04-05
-```
+> **Why chunks?** GitHub Search API silently rejects queries with >5 OR operators, returning 0 results.
+> Results are deduplicated by `repo_url` after all chunks complete.
 
 ---
 
@@ -858,60 +598,41 @@ is:public archived:false language:Go stars:2076..2100 updated:2024-04-05..2026-0
 | `GITHUB_TOKENS` | Comma-separated GitHub PATs (`ghp_A,ghp_B,...`) — fleet rotates when any token hits < 25% |
 | `GITHUB_TOKEN` | Single token fallback (if `GITHUB_TOKENS` not set) |
 | `MINIMAX_API_KEY` | MiniMax API key (model: MiniMax-M2.7) |
+| `MINIMAX_GROUP_ID` | MiniMax Group ID (optional, from MiniMax dashboard) |
 | `TARGET_LANGUAGES` | Comma-separated, **ordered** list: `"Python,Rust,Go,Solidity"` |
 
 ### Optional Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCAN_OUTPUT_DIR` | `.` (cwd) | Output directory for all generated files |
-| `TARGET_ISSUE_FILE` | `target_issue.json` | **Tier 1**: Paid issue sink filename |
-| `TARGET_REPO_FILE` | `target_repo.json` | **Tier 2**: Paid ecosystem sink filename |
-| `TARGET_FRIENDLY_FILE` | `target_friendly.json` | **Tier 3**: Reputation Farming sink filename |
-| `MIN_FRIENDLY_SCORE` | `6.0` | Minimum AI friendliness score (1–10) for Tier 3 qualification |
+| `SCAN_OUTPUT_DIR` | `.` (cwd) | Output directory |
+| `TARGET_REPO_FILE` | `target_repo.json` | Single ecosystem output sink |
 | `STAR_RANGE_MIN` | `50` | Lower bound of the star bucket grid |
 | `STAR_RANGE_MAX` | `5000` | Upper bound of the star bucket grid |
-| `MIN_QUALIFIED_REPOS` | `10` | Stop after N targets across all sinks (non-continuous mode) |
-| `AI_BATCH_SIZE` | `10` | Issues per concurrent AI batch |
+| `MIN_QUALIFIED_REPOS` | `10` | Stop after N qualified ecosystems (non-continuous mode) |
+| `AI_BATCH_SIZE` | `10` | Targets per concurrent AI batch |
 | `AI_MAX_TOKENS` | `20000` | Max tokens per AI batch before flush (range: 5000–100000) |
 | `MAX_SPLIT_DEPTH` | `3` | Max recursive binary-split depth on AI batch failure |
 | `DAEMON_MODE` | `false` | `"true"` for continuous daemon loop |
 | `DAEMON_SLEEP_MINUTES` | `15` | Minutes between daemon cycles |
-| `CONTINUOUS_MODE` | `false` | `"true"` to run continuously (no max iteration limit) |
+| `CONTINUOUS_MODE` | `false` | `"true"` to run continuously |
+
+**Removed:** `TARGET_ISSUE_FILE`, `TARGET_REPO_FILE`, `TARGET_FRIENDLY_FILE`, `MIN_FRIENDLY_SCORE`
 
 ---
 
 ## 9. Persistence & File I/O
 
-### `target_issue.json` (Tier 1 — Paid Issues)
-- **Format**: JSON array of `TargetEntry` dicts where `entry_type == "issue"`
-- **Key field**: `issue_url`
+### `target_repo.json` (Single Sink — Gold Mine Filtered)
+- **Gold Mine Filter**: Only entries with `verification_status == "VERIFIED"` AND `legitimacy_score >= 6` are written. All other verdicts (SUSPECTED, or VERIFIED with score < 6) are logged as `JUNK DISCARDED` and never written.
+- **Format**: JSON array of `TargetEntry` dicts where `entry_type == "repo"` and `verification_status == "VERIFIED"`
+- **Key field**: `repo_url` / `target`
 - **Write**: Atomic `tempfile + os.replace`
-- **Override**: `TARGET_ISSUE_FILE` env var or `--target-issue-file` CLI arg
-- **Init**: Created as `[\n]` on startup if missing
-
-### `target_repo.json` (Tier 2 — Paid Ecosystems)
-- **Format**: JSON array of `TargetEntry` dicts where `entry_type == "repo"`
-- **Key field**: `issue_url` (macro repos use `{repo_url}#ecosystem`)
-- **Write**: Atomic `tempfile + os.replace`, independent of Tier 1
 - **Override**: `TARGET_REPO_FILE` env var or `--target-repo-file` CLI arg
 - **Init**: Created as `[\n]` on startup if missing
+- **Pre-cleanup**: Run `cleanup_gold_mine.py --confirm` to purge legacy non-gold entries
 
-### `target_friendly.json` (Tier 3 — Reputation Farming)
-- **Format**: JSON array of `TargetEntry` dicts where `entry_type == "friendly"`
-- **Key field**: `issue_url`
-- **Content**: Repos with `friendliness_score >= MIN_FRIENDLY_SCORE (6.0)`, `bounty_amount == "unknown"`
-- **USD**: Deliberately excluded from all financial telemetry in `start.py`
-- **Purpose**: Finding beginner-friendly repos to farm GitHub activity/reputation while waiting for paid bounties
-- **Override**: `TARGET_FRIENDLY_FILE` env var or `--target-friendly-file` CLI arg
-- **Init**: Created as `[\n]` on startup if missing
-
-### Legacy migration (`target.json` as paid sink)
-On first `Scanner.__init__()`, if a legacy-format `target.json` exists:
-- Items with `entry_type == "issue"` or `None` → written to `target_issue.json` (if not already present)
-- Items with `entry_type == "repo"` → written to `target_repo.json` (if not already present)
-- Pure Tier-3 / empty files → skipped
-- `target.json` renamed to `target.json.bak`
+**Removed sinks:** `target_issue.json`, `target_friendly.json`
 
 ### `.scan_state.json`
 - **Format**: `{ "current_lang_index": N, "current_star_max": M, "current_star_min": K, ["sub_shards": [[min,max],...]] }`
@@ -919,14 +640,11 @@ On first `Scanner.__init__()`, if a legacy-format `target.json` exists:
 - **Sub-shard key**: Present only when a bucket yielded ≥ 1000 results and is being sub-divided
 
 ### `scanned_history.json`
-- **Format (v4.2)**: `{ "url": { "amount": "$X", "updated_at": "ISO", "verified": bool, "sink": "issue|repo|friendly" } }`
-- **Migration**: Old list format and v2 dict format auto-migrated on first load
+- **Format (v5.0)**: `{ "repo_url": { "updated_at": "ISO", "repo_url": "..." } }`
+- **Migration**: Old `{url: {amount, updated_at, verified, sink}}` format auto-migrated on first load
 - **Purpose**:
   1. **Amnesia cure** — skip re-analysis of unchanged targets
-  2. **HOT TARGET** — if `updated_at` advances, re-analyze (with old_amount for price comparison)
-  3. **Cancellation detection** — if amount drops, log WARNING
-  4. **Sink priority guard** — `sink` field prevents paid entries from being downgraded on rescan
-- **Priority**: `issue (3) > repo (2) > friendly (1)` — downgrades silently discarded (logged at DEBUG)
+  2. **Re-process** — if `updated_at` advances, re-analyze
 
 ---
 
@@ -943,14 +661,14 @@ GitHubClient
 └── TokenFleetManager: ALL tokens < 25% → fleet-wide pause until earliest reset
 
 MiniMaxAnalyzer
+├── Auth debug logging: key length + first/last 3 chars of Bearer prefix logged before every request (full key never printed)
 ├── MiniMaxAnalyzerError (base)
 │     └── MiniMaxNullChoicesError (API returned null choices — safety filter triggered)
 ├── HTTP 429/403 → parse Retry-After → sleep (default: 3600s if unparseable)
 ├── HTTP 500/502/503 → exponential backoff (BASE=3s, MAX=90s) → retry ×4
 ├── _parse_batch_verdicts() outer try/except
 │     ├── JSON parse failure → raise MiniMaxAnalyzerError → binary split
-│     ├── friendliness_score invalid → fallback 0 (below threshold → gatekept)
-│     └── markdown fence stripping on AI non-compliance
+│     └── legitimacy_score invalid → fallback 0
 ├── analyze_batch() binary-split retry: max_split_depth=3 (configurable)
 │     └── At max depth: _hard_reject_verdict() for all failed targets
 └── Rate limit guard: ≥1s between API calls enforced at class level
@@ -959,11 +677,14 @@ Scanner
 ├── ScannerError (base)
 ├── Phase 1 failure (iteration 1) → raise ScannerError → main.py exits 2
 ├── Phase 1 failure (later iteration) → break → finally: _flush_ai_queue(force=True)
-├── Context fetch failure → logger.error, skip target (no crash)
 ├── AI batch complete failure → logger.error, continue next batch
-├── _atomic_merge_sink() failure → logger.CRITICAL (only that sink affected, others continue)
-├── Sink priority downgrade → logger.DEBUG, record discarded silently
+├── _atomic_write_sink() failure → logger.CRITICAL (non-atomic fallback)
 └── Sink init failure → logger.CRITICAL (startup warning only, scan continues)
+
+Safety Catches
+├── #1 Zero-Division: merge_rate returns 0.0 when total==0 (dead project → hard filter reject)
+├── #2 Pydantic Alias: target field (alias of repo_url) serializes correctly via by_alias=True
+└── #3 Queue Stagnation: 120s periodic flush ensures small macro-only batches don't sit forever
 
 main.py Exit Codes
 ├── 0   → Success

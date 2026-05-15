@@ -152,22 +152,10 @@ Examples:
         help="Output directory for generated files (default: current directory, or SCAN_OUTPUT_DIR env var).",
     )
     parser.add_argument(
-        "--target-issue-file",
-        type=str,
-        default=None,
-        help="Target issue filename (default: target_issue.json, or TARGET_ISSUE_FILE env var).",
-    )
-    parser.add_argument(
         "--target-repo-file",
         type=str,
         default=None,
         help="Target repository filename (default: target_repo.json, or TARGET_REPO_FILE env var).",
-    )
-    parser.add_argument(
-        "--target-friendly-file",
-        type=str,
-        default=None,
-        help="Friendly/training target filename (default: target.json, or TARGET_FRIENDLY_FILE env var).",
     )
     parser.add_argument(
         "--min-friendly-score",
@@ -246,12 +234,8 @@ def main() -> int:
         cli_overrides["max_search_pages"] = args.max_search_pages
     if args.output_dir is not None:
         cli_overrides["output_dir"] = args.output_dir
-    if args.target_issue_file is not None:
-        cli_overrides["target_issue_file"] = args.target_issue_file
     if args.target_repo_file is not None:
         cli_overrides["target_repo_file"] = args.target_repo_file
-    if args.target_friendly_file is not None:
-        cli_overrides["target_friendly_file"] = args.target_friendly_file
     if args.min_friendly_score is not None:
         cli_overrides["min_friendly_score"] = args.min_friendly_score
     if args.daemon:

@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c ':*)",
+      "Bash(python -c \"import minimax_analyzer; print\\('URL:', minimax_analyzer.MINIMAX_API_URL\\); print\\('Model:', minimax_analyzer.MINIMAX_MODEL\\)\")",
+      "Bash(python cleanup_gold_mine.py target_repo.json)",
+      "Bash(python -c \"import models; import minimax_analyzer; import scanner; import start; print\\('All imports OK'\\)\")",
+      "Bash(python -c \"import main; import models; import scanner; import github_client; print\\('All imports OK'\\)\")"
+    ]
+  }
+}

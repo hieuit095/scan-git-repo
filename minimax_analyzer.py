@@ -1,16 +1,17 @@
 """
-Bounty Hunter Radar — MiniMax AI Bounty Verifier
+Bounty Hunter Radar — MiniMax AI Ecosystem Due Diligence Analyzer
 
-Evaluates GitHub issues using the MiniMax-M2.7 model to determine whether
-a /bounty command represents a legitimately funded reward or a fake/spam/misuse.
+Evaluates GitHub repositories using the MiniMax-M2.7 model to determine whether
+they represent legitimate, active ecosystem funds, foundation grants, or
+structured contributor payout programs.
 
-Verification rules:
-- A valid bounty requires authorization: the /bounty command must come from a
-  repo OWNER, MEMBER, or COLLABORATOR — OR be confirmed by a known bounty bot
-  (algora-io[bot], polar-sh, etc.).
-- Random contributor comments of /bounty with no bot confirmation = hard reject.
-- Contextual misuse (discussing "bounty" as a feature name or variable) = hard reject.
-- Failed/ambiguous AI analysis → is_paid_bounty: False (guaranteed gatekeeper rejection).
+Due Diligence Directives:
+- Legitimacy Check: Look for concrete evidence of past payouts, active grant
+  committees, or transparent funding mechanics in README/Funding data.
+- Activity Correlation: Consider PR merge rate as a signal of active
+  maintenance. A dead project with a grant promise is a scam.
+- ROI Scoring: Assess "Return on Investment" — are the grants worth the
+  complexity of the codebase?
 """
 
 from __future__ import annotations
@@ -19,173 +20,47 @@ import json
 import logging
 import random
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 import httpx
 
+from prompts import SYSTEM_PROMPT
 from models import (
-    IssueContext,
     MacroTargetData,
-    MiniMaxVerdict,
+    AIVerdict,
     ScanConfig,
-    BOUNTY_COMMAND_REGEX,
 )
 
 logger = logging.getLogger("gitscan.minimax")
 
-MINIMAX_API_URL = "https://api.minimax.chat/v1/text/chatcompletion_v2"
+MINIMAX_API_URL = "https://api.minimax.io/v1/chat/completions"
 MINIMAX_MODEL = "MiniMax-M2.7"
 
 # ── System Prompts ────────────────────────────────────────────────────────────
 
-SYSTEM_PROMPT = """\
-You are a JSON generator. Your output must strictly adhere to the AnalysisResult schema below.
-You are a Zero-Trust GitHub Bounty Validator and ROI Strategist analyzing a BATCH of targets.
-Your job: determine whether each GitHub Issue or Repository contains a LEGITIMATE, FINANCIALLY BACKED
-bounty command issued by someone with authority to pay, or represents an active funded ecosystem.
-
-Interface AnalysisResult {
-  results: Array<{
-    entry_type: "issue" | "repo";       // MUST differentiate: issue=Micro, repo=Macro
-    target: string;                      // The full GitHub URL
-    verification_status: "VERIFIED" | "UNVERIFIED" | "SUSPECTED";
-    language: string;                    // lowercase only (e.g. "python", "go", "javascript")
-    issue_info: {                        // REQUIRED for issues, NULL for repos
-      number: number | null;            // The #ID of the issue
-      title: string;
-      body: string;
-    } | null;
-    bounty_amount: string;              // Hard-capped at 50k; "unknown" if not confirmed
-    reasoning: string;                  // 1-3 sentences citing specific evidence
-  }>
-}
-
-You will receive multiple targets, each wrapped in:
---- TARGET_ID: <url> ---
-[Content]
---- END_TARGET_ID: <url> ---
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ MONEY IS KING — TIERED VALIDATION ━━━━━━━━━━━━━━━━━━━━━
-TIER 1 — CONFIRMED FINANCIAL COMPENSATION (ACCEPT): Money bypasses ALL filters.
-  ✅ If there is confirmed financial compensation (bounty amount, reward promise, payment evidence):
-     - Set entry_type appropriately, verification_status: "VERIFIED" or "UNVERIFIED"
-     - Ignore ALL friendliness/bureaucracy filters
-     - Money is King — difficulty is irrelevant when there is real payment
-
-TIER 2 — AMBIGUOUS / NEEDS AI EVALUATION (DEFERRING):
-  ⚠️ If target body/title contains "bounty" or "reward" keywords but no dollar amount confirmed:
-     - Look for payment platform links (Polar, Gitcoin, Algora, Open Collective)
-     - Look for maintainer promises of payment in comments
-     - If still ambiguous → set verification_status: "SUSPECTED"
-
-TIER 3 — NO MONEY (REJECT):
-  ❌ If there is NO confirmed financial compensation:
-     - Set verification_status: "SUSPECTED"
-     - bounty_amount MUST be "unknown"
-
-RULE 1 — COMMAND vs NARRATIVE (MOST CRITICAL):
-  IMPERATIVE (ACCEPT): A maintainer issues a command. (e.g. "/bounty $500")
-  NARRATIVE (REJECT): A user discusses the idea. (e.g. "Can we add a bounty here?")
-  If ONLY narrative mentions exist → set verification_status: "SUSPECTED".
-
-RULE 2 — AUTHORIZATION: The /bounty command is only binding if posted by:
-  a) A commenter tagged [OWNER], [MEMBER], or [COLLABORATOR].
-  b) A recognized bounty bot confirming a dollar amount.
-  If no authorization signal exists → verification_status: "SUSPECTED".
-
-RULE 3 — SPAM/TROLL REJECTION:
-  Reject if amount > $50,000, looks like spam, or command is in template text.
-  bounty_amount MUST be "unknown" for any amount > $50,000.
-
-CRITICAL — HALLUCINATION PREVENTION:
-  For `bounty_amount`, output ONLY the specific, exact reward for the single task/issue.
-  DO NOT output: ecosystem fund totals, grant program budgets, VC funding rounds,
-  or aggregate pool sizes. Example: if README mentions "we have a $2M ecosystem fund",
-  you MUST output "unknown" for bounty_amount — that is NOT a single-issue bounty.
-  No single PR pays more than $50,000.
-
-FOR ISSUE TARGETS:
-  - entry_type: "issue"
-  - issue_info MUST be an object with {number, title, body}
-  - Extract number from the URL (e.g. https://github.com/owner/repo/issues/123 → number: 123)
-  - title and body: extract from the issue content provided
-
-FOR REPOSITORY/ECOSYSTEM TARGETS:
-  - entry_type: "repo"
-  - issue_info MUST be null
-  - bounty_amount reflects per-contributor payout, NOT total ecosystem fund
-
-IMPORTANT: Respond with ONLY the JSON object. No markdown fences, no prose.
-"""
 
 # ── Prompt Construction ───────────────────────────────────────────────────────
 
-def _build_target_prompt(target: IssueContext | MacroTargetData) -> tuple[str, str]:
-    """Construct the AI prompt from an enriched context. Returns (system_prompt, user_content)"""
-    parts: List[str] = []
+def _build_target_prompt(target: MacroTargetData) -> str:
+    """Construct the AI prompt from a macro ecosystem target. Returns user_content"""
+    funding_yml_signal = "PRESENT" if target.has_funding_yml else "MISSING"
+    readme_preview = target.readme[:6000]
+    if not readme_preview.strip():
+        readme_preview = "(README not available or empty)"
+    elif len(target.readme) > 6000:
+        readme_preview += "\n[... truncated ...]"
 
-    if isinstance(target, MacroTargetData):
-        # Phase 2: Inject FUNDING.yml signal
-        funding_yml_signal = "PRESENT" if target.has_funding_yml else "MISSING"
-        parts.append(f"## Ecosystem Repo: {target.repo_name_with_owner}")
-        parts.append(f"**Description:** {target.description}")
-        parts.append(f"**FUNDING_YML_SIGNAL:** {funding_yml_signal}")
-        parts.append(f"**Funding Platforms:** {target.repo_funding.repo_fund_status}")
-        parts.append(f"**PR Merge Rate:** {target.merge_rate:.0%} ({target.merged_prs} merged / {target.closed_prs} closed)")
-        parts.append("### README")
-        readme_preview = target.readme[:6000]
-        if not readme_preview.strip():
-            readme_preview = "(README not available or empty)"
-        elif len(target.readme) > 6000:
-            readme_preview += "\n[... truncated ...]"
-        parts.append(readme_preview)
-        return SYSTEM_PROMPT, "\n".join(parts)
+    parts = [
+        f"## Ecosystem Repo: {target.repo_name_with_owner}",
+        f"**Description:** {target.description}",
+        f"**FUNDING_YML_SIGNAL:** {funding_yml_signal}",
+        f"**Funding Platforms:** {target.repo_funding.repo_fund_status}",
+        f"**PR Merge Rate:** {target.merge_rate:.0%} ({target.merged_prs} merged / {target.closed_prs} closed)",
+        "### README",
+        readme_preview,
+    ]
 
-    else:
-        issue = target.issue
-
-        # Phase 3: Regex pre-filter signal — inject context for AI
-        has_command = bool(BOUNTY_COMMAND_REGEX.search(issue.body or ""))
-        if not has_command:
-            has_command = any(BOUNTY_COMMAND_REGEX.search(c.body) for c in issue.comments)
-        pre_filter_signal = "POSITIVE" if has_command else "NEGATIVE"
-
-        parts.append(f"## Issue: {issue.repo_name_with_owner}#{issue.issue_number}")
-        parts.append(f"**Title:** {issue.title}")
-        parts.append(f"**Language:** {issue.language or 'Unknown'}")
-        parts.append(f"**State:** {issue.state}")
-        parts.append(f"**PRE_FILTER_SIGNAL:** {pre_filter_signal} (regex match for /bounty $N or /polar pledge)")
-        parts.append(f"**Bot Confirmed by Platform:** {'YES' if issue.bot_confirmed else 'NO'}")
-        parts.append("")
-
-        parts.append("### Issue Body")
-        if issue.body and issue.body.strip():
-            body_preview = issue.body[:4000]
-            if len(issue.body) > 4000:
-                body_preview += "\n\n[... body truncated ...]"
-            parts.append(body_preview)
-        else:
-            parts.append("(No body text)")
-        parts.append("")
-
-        parts.append("### Comments (chronological — IMPERATIVE commands vs NARRATIVE discussion)")
-        if not issue.comments:
-            parts.append("(No comments)")
-        else:
-            for comment in issue.comments:
-                association_tag = f"[{comment.author_association}]"
-                body_preview = comment.body[:600]
-                if len(comment.body) > 600:
-                    body_preview += " [...]"
-                ts = comment.created_at or ""
-                # Mark comments that contain a valid bounty command
-                cmd_marker = " ⚡BOUNTY-CMD" if comment.has_bounty_command else ""
-                parts.append(
-                    f"**@{comment.author}** {association_tag} ({ts}){cmd_marker}:\n{body_preview}\n"
-                )
-
-        return SYSTEM_PROMPT, "\n".join(parts)
-
+    return "\n".join(parts)
 
 
 # ── Analyzer ─────────────────────────────────────────────────────────────────
@@ -201,7 +76,7 @@ class MiniMaxNullChoicesError(MiniMaxAnalyzerError):
 
 
 class MiniMaxAnalyzer:
-    """MiniMax-M2.7 bounty verifier with retry, backoff, and strict output parsing."""
+    """MiniMax-M2.7 ecosystem due diligence analyzer with retry, backoff, and strict output parsing."""
 
     MAX_RETRIES = 4
     BASE_BACKOFF_S = 3.0
@@ -215,12 +90,14 @@ class MiniMaxAnalyzer:
     def __init__(self, config: ScanConfig) -> None:
         self._config = config
         self._api_key = config.minimax_api_key
+        self._group_id = config.minimax_group_id
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "BountyHunterRadar/1.0",
+        }
         self._client = httpx.Client(
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "BountyHunterRadar/1.0",
-            },
+            headers=headers,
             timeout=httpx.Timeout(
                 connect=15.0,
                 read=self.REQUEST_TIMEOUT_S,
@@ -242,50 +119,43 @@ class MiniMaxAnalyzer:
 
     # ── Public API ────────────────────────────────────────────────────────
 
-    def analyze_batch(self, targets: List[Union[IssueContext, MacroTargetData]]) -> List[MiniMaxVerdict]:
+    def analyze_batch(self, targets: List[MacroTargetData]) -> List[AIVerdict]:
         """
-        Analyze a batch of targets using High-Density prompts.
-        Handles mixing of Micro (Issues) and Macro (Ecosystems) seamlessly.
-        """
-        micro_targets = [t for t in targets if isinstance(t, IssueContext)]
-        macro_targets = [t for t in targets if isinstance(t, MacroTargetData)]
-        
-        results: List[MiniMaxVerdict] = []
-        if micro_targets:
-            results.extend(self._analyze_batch_type(micro_targets, "micro", current_depth=0))
-        if macro_targets:
-            results.extend(self._analyze_batch_type(macro_targets, "macro", current_depth=0))
-            
-        return results
-
-    def _analyze_batch_type(self, targets: list, target_type: str, current_depth: int = 0) -> List[MiniMaxVerdict]:
-        """
-        Analyze a batch of targets. Accepts both IssueContext and MacroTargetData lists.
-        The target_type str determines which system prompt to use.
+        Analyze a batch of macro ecosystem targets using high-density prompts.
         """
         if not targets:
             return []
 
+        results = self._analyze_batch_type(targets, current_depth=0)
+        return results
+
+    def _analyze_batch_type(self, targets: list, current_depth: int = 0) -> List[AIVerdict]:
+        """Analyze a batch of MacroTargetData targets recursively."""
+        if not targets:
+            return []
+
         sys_prompt = SYSTEM_PROMPT
-        
+
         user_content_parts = []
         for target in targets:
-            _, prompt_part = _build_target_prompt(target)
-            target_url = target.issue.issue_url if isinstance(target, IssueContext) else target.repo_url + "#ecosystem"
-            user_content_parts.append(f"--- TARGET_ID: {target_url} ---\n{prompt_part}\n--- END TARGET_ID: {target_url} ---")
-            
+            prompt_part = _build_target_prompt(target)
+            user_content_parts.append(f'<repository_id="{target.ref_id}">\n{prompt_part}\n</repository_id>')
+
         user_prompt = "\n\n".join(user_content_parts)
-        batch_name = f"Batch-{target_type}-Size-{len(targets)}"
+        batch_name = f"Batch-Ecosystem-Size-{len(targets)}"
 
         try:
             raw_content = self._call_minimax(sys_prompt, user_prompt, batch_name)
             verdicts = self._parse_batch_verdicts(raw_content)
-            
-            logger.info("Successfully analyzed %d %s targets.", len(targets), target_type)
+
+            logger.info("Successfully analyzed %d ecosystem targets.", len(targets))
             return verdicts
 
         except (MiniMaxNullChoicesError, MiniMaxAnalyzerError, httpx.TimeoutException) as exc:
-            # ── Phase 3: Recursive Binary Split Fail-Safe ──
+            err_str = str(exc)
+            if any(x in err_str for x in ["401", "402", "429", "500", "502", "503"]):
+                raise  # Bubble up to Orchestrator for failover
+
             if current_depth >= self._config.max_split_depth:
                 logger.critical(
                     "MAX_SPLIT_DEPTH (%d) reached during batch processing! Failing %d targets.",
@@ -293,23 +163,22 @@ class MiniMaxAnalyzer:
                 )
                 fallbacks = []
                 for t in targets:
-                    target_url = t.issue.issue_url if isinstance(t, IssueContext) else t.repo_url + "#ecosystem"
                     fallback = _hard_reject_verdict(f"FAILED_ANALYSIS: Max split depth reached (error: {exc})")
-                    fallback.target_url = target_url
+                    fallback.target_url = t.repo_url
                     fallbacks.append(fallback)
                 return fallbacks
 
             if len(targets) > 1:
                 logger.warning(
-                    "Batch failed (%s). Initiating Binary Split on %d targets (Depth: %d).", 
+                    "Batch failed (%s). Initiating Binary Split on %d targets (Depth: %d).",
                     exc, len(targets), current_depth + 1
                 )
                 mid = len(targets) // 2
-                left = self._analyze_batch_type(targets[:mid], target_type, current_depth + 1)
-                right = self._analyze_batch_type(targets[mid:], target_type, current_depth + 1)
+                left = self._analyze_batch_type(targets[:mid], current_depth + 1)
+                right = self._analyze_batch_type(targets[mid:], current_depth + 1)
                 return left + right
             else:
-                target_url = targets[0].issue.issue_url if isinstance(targets[0], IssueContext) else targets[0].repo_url
+                target_url = targets[0].repo_url
                 logger.error("Single target failed: %s | Error: %s", target_url, exc)
                 fallback = _hard_reject_verdict(f"Analysis failed during split: {exc}")
                 fallback.target_url = target_url
@@ -335,9 +204,8 @@ class MiniMaxAnalyzer:
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.1,   # Near-deterministic for factual extraction
-            "max_tokens": 32768,   # Unrestricted output for batch JSON generation
-            "response_format": {"type": "json_object"},
+            "temperature": 0.1,
+            "max_tokens": 32768,
         }
 
         attempt = 1
@@ -354,6 +222,17 @@ class MiniMaxAnalyzer:
                 time.sleep(sleep_time)
 
             MiniMaxAnalyzer._last_api_call_time = time.time()
+
+            # ── Auth Debug Log (first/last 3 chars only — never print full key) ──
+            auth_header_value = f"Bearer {self._api_key}"
+            key_len = len(self._api_key)
+            logger.debug(
+                "[MiniMax API] Sending request | Key length: %d | Bearer prefix: '%.3s...' | Suffix: '...%s' | GroupId present: %s",
+                key_len,
+                auth_header_value,
+                self._api_key[-3:] if self._api_key else "",
+                str(self._group_id is not None),
+            )
 
             try:
                 response = self._client.post(
@@ -462,9 +341,9 @@ class MiniMaxAnalyzer:
 
     # ── Response Parsing ──────────────────────────────────────────────────
 
-    def _parse_batch_verdicts(self, raw_content: str) -> List[MiniMaxVerdict]:
+    def _parse_batch_verdicts(self, raw_content: str) -> List[AIVerdict]:
         """
-        Parse and validate the MiniMax AI response into a list of MiniMaxVerdicts.
+        Parse and validate the MiniMax AI response into a list of AIVerdicts.
         Expects {"results": [{...}, {...}]}
         """
         try:
@@ -487,7 +366,7 @@ class MiniMaxAnalyzer:
                     cleaned = cleaned[brace_start: brace_end + 1]
 
             # ── JSON parse ──
-            logger.error(f"Raw AI Response length: {len(cleaned)} | Content: {cleaned[:500]}...")
+            logger.debug("Raw AI Response length: %d | Content: %s...", len(cleaned), cleaned[:500])
             try:
                 parsed = json.loads(cleaned)
             except json.JSONDecodeError as exc:
@@ -500,35 +379,59 @@ class MiniMaxAnalyzer:
 
             verdicts = []
             for item in parsed.get("results", []):
-                entry_type = str(item.get("entry_type", "issue")).strip()
-                target = str(item.get("target", "")).strip()
+                try:
+                    target = str(item.get("target", "")).strip()
+                    ref_id = str(item.get("ref_id", "")).strip()
 
-                verification_raw = str(item.get("verification_status", "SUSPECTED")).strip().upper()
-                if verification_raw not in ("VERIFIED", "UNVERIFIED", "SUSPECTED"):
-                    verification_raw = "SUSPECTED"
+                    verification_raw = str(item.get("verification_status", "SUSPECTED")).strip().upper()
+                    if verification_raw not in ("VERIFIED", "SUSPECTED"):
+                        verification_raw = "SUSPECTED"
 
-                language = str(item.get("language", "unknown")).strip().lower()
+                    funding_scale = str(item.get("funding_scale", "unknown")).strip()
 
-                issue_info_raw = item.get("issue_info")
-                if isinstance(issue_info_raw, dict):
-                    issue_info_str = json.dumps(issue_info_raw)
-                elif issue_info_raw is None:
-                    issue_info_str = ""
-                else:
-                    issue_info_str = str(issue_info_raw)
+                    legitimacy_raw = item.get("legitimacy_score", 0)
+                    try:
+                        legitimacy_score = int(legitimacy_raw)
+                        legitimacy_score = max(0, min(10, legitimacy_score))
+                    except (ValueError, TypeError):
+                        legitimacy_score = 0
 
-                bounty_amount = str(item.get("bounty_amount", "unknown")).strip()
-                reasoning = str(item.get("reasoning", "")).strip()
+                    friendliness_raw = item.get("friendliness_score", 0)
+                    try:
+                        friendliness_score = int(friendliness_raw)
+                        friendliness_score = max(0, min(10, friendliness_score))
+                    except (ValueError, TypeError):
+                        friendliness_score = 0
 
-                verdicts.append(MiniMaxVerdict(
-                    target_url=target,
-                    entry_type=entry_type,
-                    verification_status=verification_raw,
-                    language=language,
-                    issue_info=issue_info_str,
-                    bounty_amount=bounty_amount,
-                    reasoning=reasoning,
-                ))
+                    roi_summary = str(item.get("roi_summary", "")).strip()
+                    reasoning = str(item.get("reasoning", "")).strip()
+
+                    priority_score = str(item.get("priority_score", "")).strip()
+                    ai_policy = str(item.get("ai_policy", "")).strip()
+                    diamond_target = bool(item.get("diamond_target", False))
+                    suggested_rule = str(item.get("suggested_rule", "")).strip()
+                    repo_summary = str(item.get("repo_summary", "")).strip()
+
+                    verdicts.append(AIVerdict(
+                        ref_id=ref_id,
+                        target_url=target,
+                        entry_type="repo",
+                        verification_status=verification_raw,
+                        language="unknown",
+                        funding_scale=funding_scale,
+                        legitimacy_score=legitimacy_score,
+                        friendliness_score=friendliness_score,
+                        roi_summary=roi_summary,
+                        reasoning=reasoning,
+                        priority_score=priority_score,
+                        ai_policy=ai_policy,
+                        diamond_target=diamond_target,
+                        suggested_rule=suggested_rule,
+                        repo_summary=repo_summary,
+                    ))
+                except Exception as e:
+                    logger.error(f"Skipping malformed item: {e}")
+                    continue
 
             return verdicts
 
@@ -560,27 +463,16 @@ class MiniMaxAnalyzer:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _safe_fallback_verdict(reason: str, target_url: str = "") -> MiniMaxVerdict:
-    """Fallback verdict for parse failures — SUSPECTED, no bounty."""
-    return MiniMaxVerdict(
+def _hard_reject_verdict(reason: str, target_url: str = "") -> AIVerdict:
+    """Hard reject verdict — SUSPECTED, no funding. Used for API-level errors."""
+    return AIVerdict(
         target_url=target_url,
-        entry_type="issue",
+        entry_type="repo",
         verification_status="SUSPECTED",
         language="unknown",
-        issue_info="",
-        bounty_amount="unknown",
-        reasoning=f"Parse failed: {reason}",
-    )
-
-
-def _hard_reject_verdict(reason: str, target_url: str = "") -> MiniMaxVerdict:
-    """Hard reject verdict — SUSPECTED, no bounty. Used for API-level errors."""
-    return MiniMaxVerdict(
-        target_url=target_url,
-        entry_type="issue",
-        verification_status="SUSPECTED",
-        language="unknown",
-        issue_info="",
-        bounty_amount="unknown",
+        funding_scale="unknown",
+        legitimacy_score=0,
+        friendliness_score=0,
+        roi_summary="",
         reasoning=f"Analysis failed: {reason}",
     )

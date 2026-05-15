@@ -1,7 +1,0 @@
-{
-  "tool_name": "Bash",
-  "tool_input_preview": "{\"command\":\"python -c \\\"\\ncontent = open('project_map.md', 'r', encoding='utf-8').read()\\n\\nold = '''                                          ├→ SYSTEM_PROMPT_MICRO (+ Rep Farming)\\n                 ...",
-  "error": "Exit code 1\nTraceback (most recent call last):\r\n  File \"<string>\", line 18, in <module>\r\n    print(repr(content[idx-50:idx+150]))\r\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\n  File \"C:\\Python314\\Lib\\encodings\\cp1252.py\", line 19, in encode\r\n    return codecs.charmap_encode(input,self.errors,encoding_table)[0]\r\n           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\r\nUnicodeEncodeError: 'charmap' codec can't encode characters in position 48-50: character maps to <undefined>\r\nNOT FOUND",
-  "timestamp": "2026-04-06T15:16:01.274Z",
-  "retry_count": 1
-}

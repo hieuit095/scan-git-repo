@@ -2,8 +2,7 @@
 Bounty Hunter Radar — GitHub GraphQL API Client
 
 Handles all communication with the GitHub GraphQL API including:
-- Paginated issue search (bounty keyword + language + star range + date window)
-- Fetching issue body, comments, and timeline items (linked PR detection)
+- Paginated macro ecosystem search (grant programs, ecosystem funds, sponsorships)
 - Humanized inter-request delays with randomized jitter
 - Proactive rate limit monitoring (pause at <25% remaining)
 - Exponential backoff for HTTP 403/429/502/503 and GraphQL errors
@@ -18,19 +17,15 @@ import random
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 from models import (
-    IssueCommentData,
-    IssueContext,
-    IssueData,
     ScanConfig,
     MacroTargetData,
     RepositoryFundingData,
     FundingLink,
-    KNOWN_BOUNTY_BOTS,
 )
 
 logger = logging.getLogger("gitscan.github")
@@ -44,104 +39,20 @@ GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 HUMAN_DELAY_MIN_S = 5.0
 HUMAN_DELAY_MAX_S = 10.0
 
-HUMAN_DELAY_CONTEXT_MIN_S = 3.0
-HUMAN_DELAY_CONTEXT_MAX_S = 7.0
-
 # Proactively pause when remaining budget drops below this fraction
 RATE_LIMIT_PAUSE_THRESHOLD = 0.25  # 25%
 
 # GitHub default authenticated GraphQL budget
 GRAPHQL_RATE_LIMIT_BUDGET = 5000
 
-# ── GraphQL Query: Issue Search ──────────────────────────────────────────────
-
-SEARCH_ISSUES_QUERY = """
-query SearchIssues($queryString: String!, $first: Int!, $after: String) {
-  rateLimit {
-    remaining
-    resetAt
-    cost
-    limit
-  }
-  search(query: $queryString, type: ISSUE, first: $first, after: $after) {
-    issueCount
-    pageInfo {
-      hasNextPage
-      endCursor
-    }
-    nodes {
-      ... on Issue {
-        number
-        url
-        title
-        state
-        createdAt
-        updatedAt
-        assignees(first: 1) { totalCount }
-        repository {
-          url
-          nameWithOwner
-          stargazerCount
-          primaryLanguage { name }
-        }
-      }
-    }
-  }
-}
-"""
-
-# ── GraphQL Query: Issue Context (body + comments + timeline) ────────────────
-
-ISSUE_CONTEXT_QUERY = """
-query IssueContext($owner: String!, $name: String!, $number: Int!) {
-  rateLimit {
-    remaining
-    resetAt
-    cost
-    limit
-  }
-  repository(owner: $owner, name: $name) {
-    hasSponsorshipsEnabled
-    fundingLinks {
-      platform
-      url
-    }
-    issue(number: $number) {
-      body
-      updatedAt
-      comments(first: 15, orderBy: {field: UPDATED_AT, direction: ASC}) {
-        nodes {
-          author { login }
-          authorAssociation
-          body
-          createdAt
-        }
-      }
-      timelineItems(last: 50, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
-        nodes {
-          __typename
-          ... on CrossReferencedEvent {
-            source {
-              __typename
-              ... on PullRequest {
-                number
-                url
-                state
-              }
-            }
-          }
-          ... on ConnectedEvent {
-            subject {
-              __typename
-            }
-          }
-        }
-      }
-    }
-  }
-}
-}
-"""
+# ── Keyword Chunks for GitHub Search (≤5 OR operators each) ─────────────────
+# GitHub Search API rejects queries with >5 OR operators; split accordingly.
+KEYWORD_CHUNKS = [
+    'grant OR funding OR "ecosystem fund" OR "foundation grant" OR "grant program" OR "developer grants"',
+    '"monthly stipend" OR "contributor reward" OR incentivized OR retroPGF OR gitcoin OR algora',
+    'opencollective OR bounty OR sponsor OR "retroactive public goods"',
+    'topic:grant OR topic:funding',
+]
 
 # ── GraphQL Query: Macro Ecosystem Search ────────────────────────────────────
 
@@ -171,7 +82,7 @@ query SearchMacroRepos($queryString: String!, $first: Int!, $after: String) {
           platform
           url
         }
-        pullRequests(states: MERGED) { totalCount }
+        mergedPRs: pullRequests(states: MERGED) { totalCount }
         closed_prs: pullRequests(states: CLOSED) { totalCount }
         readme_md: object(expression: "HEAD:README.md") {
           ... on Blob { text }
@@ -182,6 +93,9 @@ query SearchMacroRepos($queryString: String!, $first: Int!, $after: String) {
         funding_yml: object(expression: "HEAD:.github/FUNDING.yml") {
           ... on Blob { text }
         }
+        contributing: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
+        governance: object(expression: "HEAD:GOVERNANCE.md") { ... on Blob { text } }
+        grants_md: object(expression: "HEAD:docs/GRANTS.md") { ... on Blob { text } }
       }
     }
   }
@@ -205,14 +119,14 @@ class GitHubRateLimitError(GitHubClientError):
 
 class TokenStatus:
     """Tracks rate limit state for a single GitHub token in the fleet."""
-    
+
     def __init__(self, token: str, index: int) -> None:
         self.token = token
         self.index = index
         self.remaining: Optional[int] = None
         self.total: int = GRAPHQL_RATE_LIMIT_BUDGET
         self.reset_at: Optional[str] = None
-    
+
     @property
     def fraction_remaining(self) -> float:
         """Returns the fraction of rate limit remaining (0.0 to 1.0)."""
@@ -221,12 +135,12 @@ class TokenStatus:
         if self.total <= 0:
             return 1.0
         return self.remaining / self.total
-    
+
     @property
     def is_exhausted(self) -> bool:
         """True if this token is below 25% threshold."""
         return self.fraction_remaining < RATE_LIMIT_PAUSE_THRESHOLD
-    
+
     @property
     def display_name(self) -> str:
         """Short name for logging: Token#1, Token#2, etc."""
@@ -238,37 +152,37 @@ class TokenFleetManager:
     Manages a fleet of GitHub tokens with automatic rotation when rate limits
     drop below the 25% threshold. Ensures the scanner never stops.
     """
-    
+
     def __init__(self, tokens: List[str]) -> None:
         if not tokens:
             raise ValueError("At least one GitHub token is required")
-        
+
         self._tokens = tokens
         self._statuses = [TokenStatus(t, i) for i, t in enumerate(tokens)]
         self._active_index = 0
         self._lock = threading.Lock()
         logger.info(f"🔄 [FLEET] Token Fleet initialized with {len(tokens)} tokens")
-    
+
     @property
     def active_token(self) -> str:
         """Returns the currently active token."""
         return self._tokens[self._active_index]
-    
+
     @property
     def active_status(self) -> TokenStatus:
         """Returns the TokenStatus for the currently active token."""
         return self._statuses[self._active_index]
-    
+
     @property
     def fleet_size(self) -> int:
         """Total number of tokens in the fleet."""
         return len(self._tokens)
-    
+
     @property
     def healthy_count(self) -> int:
         """Number of tokens above the 25% threshold."""
         return sum(1 for s in self._statuses if not s.is_exhausted)
-    
+
     def get_token(self) -> str:
         """
         Returns the currently active token, automatically rotating if needed.
@@ -276,13 +190,13 @@ class TokenFleetManager:
         """
         with self._lock:
             active = self._statuses[self._active_index]
-            
+
             # Check if current token needs rotation (below 25%)
             if active.is_exhausted:
                 self._rotate_to_next_healthy()
-            
+
             return self.active_token
-    
+
     def _rotate_to_next_healthy(self) -> None:
         """
         Find the next healthy token and rotate to it.
@@ -305,7 +219,7 @@ class TokenFleetManager:
                 s.remaining = None
                 s.reset_at = None
             return
-        
+
         # Find next healthy token
         original_index = self._active_index
         for _ in range(len(self._statuses)):
@@ -327,15 +241,15 @@ class TokenFleetManager:
                     new_tot,
                 )
                 return
-        
+
         # Should not reach here, but safety fallback
         self._active_index = 0
-    
+
     def _seconds_until_reset(self, reset_at: Optional[str]) -> float:
         """Calculate seconds until a rate limit reset."""
         if not reset_at:
             return 60.0  # Default 60 seconds
-        
+
         try:
             reset_dt = datetime.fromisoformat(reset_at.replace("Z", "+00:00"))
             now = datetime.now(timezone.utc)
@@ -343,7 +257,7 @@ class TokenFleetManager:
             return max(0.1, delta)
         except (ValueError, TypeError):
             return 60.0
-    
+
     def update_token_state(self, token: str, remaining: Optional[int], total: int, reset_at: Optional[str]) -> None:
         """
         Update the rate limit state for a specific token.
@@ -355,14 +269,14 @@ class TokenFleetManager:
                     status.remaining = remaining
                     status.total = total
                     status.reset_at = reset_at
-                    
+
                     pct = status.fraction_remaining
                     if pct < 0.05:
                         logger.critical(f"🔴 [FLEET] {status.display_name} CRITICAL: {remaining}/{total} ({pct*100:.0f}%)")
                     elif pct < RATE_LIMIT_PAUSE_THRESHOLD:
                         logger.warning(f"🟡 [FLEET] {status.display_name} WARNING: {remaining}/{total} ({pct*100:.0f}%)")
                     break
-    
+
     def get_fleet_summary(self) -> str:
         """Returns a human-readable fleet status string."""
         active = self._statuses[self._active_index]
@@ -371,12 +285,12 @@ class TokenFleetManager:
         remaining = active.remaining if active.remaining is not None else "?"
         total_limit = active.total
         return f"Fleet: [{healthy}/{total}] Active: {active.display_name} ({remaining}/{total_limit})"
-    
+
     def get_active_token_suffix(self) -> str:
         """Returns the last 4 characters of the currently active token for display."""
         token = self.active_token
         return token[-4:] if len(token) >= 4 else token
-    
+
     def get_all_token_gauges(self) -> str:
         """
         Returns a compact multi-token gauge string for the TUI dashboard.
@@ -389,16 +303,16 @@ class TokenFleetManager:
             else:
                 pct = s.fraction_remaining * 100
                 pct_str = f"{pct:.0f}%"
-            
+
             if s.index == self._active_index:
                 marker = "→"
             elif s.is_exhausted:
                 marker = "⚠️"
             else:
                 marker = " "
-            
+
             parts.append(f"T{s.index + 1}:{marker}{pct_str}")
-        
+
         return " ".join(parts)
 
 
@@ -434,8 +348,7 @@ class GitHubClient:
             ),
             follow_redirects=True,
         )
-        # Note: per-token rate limit tracking is now done via fleet manager
-    
+
     @property
     def fleet(self) -> TokenFleetManager:
         """Expose fleet manager for UI/stats access."""
@@ -461,434 +374,113 @@ class GitHubClient:
         date_start: str,
         date_end: str,
     ) -> List[MacroTargetData]:
-        """Search for Macro-Targets (grant programs, ecosystem funds) directly."""
-        keywords = 'grant OR bounty OR funding OR "gitcoin" OR "opencollective" OR "algora" OR "retroactive public goods"'
+        """Search for Macro-Targets (grant programs, ecosystem funds) directly.
+
+        Executes multiple queries — one per keyword chunk — to stay within GitHub's
+        5-OR operator limit, then deduplicates results by repo_url.
+        """
         pages_to_fetch = max(1, self._config.max_search_pages)
-        
-        all_macros = []
-        query_string = (
-            f'{keywords} '
-            f"in:readme,description "
-            f"language:{language} "
-            f"stars:{star_min}..{star_max} "
-            f"updated:{date_start}..{date_end}"
-        )
-        logger.info("GitHub macro search query: %s", query_string)
-        cursor: Optional[str] = None
-        pages_fetched = 0
 
-        while pages_fetched < pages_to_fetch:
-            self._proactive_rate_limit_pause()
-            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": cursor}
-            
-            data = self._execute_graphql(SEARCH_MACRO_REPOS_QUERY, variables)
-            search_data = data.get("search")
-            if not search_data: break
-            
-            self._update_rate_limit_state(data)
-            
-            for node in search_data.get("nodes", []):
-                if not node: continue
+        all_macros: List[MacroTargetData] = []
 
-                # README: try README.md first, fall back to README.rst
-                readme_obj = node.get("readme_md") or node.get("readme_rst") or {}
-                readme_text = readme_obj.get("text", "") if isinstance(readme_obj, dict) else ""
+        for chunk in KEYWORD_CHUNKS:
+            query_string = (
+                f'({chunk}) in:readme,description '
+                f"language:{language} "
+                f"stars:{star_min}..{star_max} "
+                f"pushed:>{date_start}"
+            )
+            logger.info("GitHub macro search query: %s", query_string)
+            cursor: Optional[str] = None
+            pages_fetched = 0
 
-                # FUNDING.yml: non-empty text means the file exists and is configured
-                funding_yml_obj = node.get("funding_yml") or {}
-                funding_yml_text = funding_yml_obj.get("text", "") if isinstance(funding_yml_obj, dict) else ""
-                has_funding_yml = bool(funding_yml_text and funding_yml_text.strip())
+            while pages_fetched < pages_to_fetch:
+                self._proactive_rate_limit_pause()
+                variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": cursor}
 
-                lang_obj = node.get("primaryLanguage") or {}
-                
-                funding = RepositoryFundingData(
-                    has_sponsorships=node.get("hasSponsorshipsEnabled", False),
-                    funding_links=[FundingLink(platform=l.get("platform", ""), url=l.get("url", "")) 
-                                    for l in node.get("fundingLinks", []) if isinstance(l, dict)]
-                )
-                
-                md = MacroTargetData(
-                    repo_url=node.get("url", ""),
-                    repo_name_with_owner=node.get("nameWithOwner", ""),
-                    description=node.get("description") or "",
-                    readme=readme_text,
-                    language=lang_obj.get("name", "unknown") if lang_obj else "unknown",
-                    stars=node.get("stargazerCount", 0),
-                    updated_at=node.get("updatedAt", ""),
-                    merged_prs=node.get("pullRequests", {}).get("totalCount", 0),
-                    closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
-                    repo_funding=funding,
-                    has_funding_yml=has_funding_yml,
-                )
-                if has_funding_yml:
-                    logger.debug("Macro target %s has FUNDING.yml ✔", md.repo_name_with_owner)
-                else:
-                    logger.debug("Macro target %s missing FUNDING.yml — score penalized", md.repo_name_with_owner)
-                all_macros.append(md)
-            
-            page_info = search_data.get("pageInfo", {})
-            pages_fetched += 1
-            if not page_info.get("hasNextPage"):
-                break
-            cursor = page_info.get("endCursor")
-            if not cursor:
-                break
-            self._humanized_delay("search")
-                
+                data = self._execute_graphql(SEARCH_MACRO_REPOS_QUERY, variables)
+                search_data = data.get("search")
+                if not search_data: break
+
+                self._update_rate_limit_state(data)
+
+                for node in search_data.get("nodes", []):
+                    if not node: continue
+
+                    # README: try README.md first, fall back to README.rst
+                    readme_obj = node.get("readme_md") or node.get("readme_rst") or {}
+                    readme_text = readme_obj.get("text", "") if isinstance(readme_obj, dict) else ""
+
+                    # Deep docs: CONTRIBUTING, GOVERNANCE, GRANTS.md concatenation
+                    extra_docs = []
+                    for doc_key in ("contributing", "governance", "grants_md"):
+                        doc_obj = node.get(doc_key) or {}
+                        doc_text = doc_obj.get("text", "") if isinstance(doc_obj, dict) else ""
+                        if doc_text and doc_text.strip():
+                            extra_docs.append(doc_text)
+                    if extra_docs:
+                        readme_text = readme_text + "\n\n" + "\n\n".join(extra_docs)
+
+                    # FUNDING.yml: non-empty text means the file exists and is configured
+                    funding_yml_obj = node.get("funding_yml") or {}
+                    funding_yml_text = funding_yml_obj.get("text", "") if isinstance(funding_yml_obj, dict) else ""
+                    has_funding_yml = bool(funding_yml_text and funding_yml_text.strip())
+
+                    lang_obj = node.get("primaryLanguage") or {}
+
+                    funding = RepositoryFundingData(
+                        has_sponsorships=node.get("hasSponsorshipsEnabled", False),
+                        funding_links=[FundingLink(platform=l.get("platform", ""), url=l.get("url", ""))
+                                        for l in node.get("fundingLinks", []) if isinstance(l, dict)]
+                    )
+
+                    md = MacroTargetData(
+                        repo_url=node.get("url", ""),
+                        repo_name_with_owner=node.get("nameWithOwner", ""),
+                        description=node.get("description") or "",
+                        readme=readme_text,
+                        language=lang_obj.get("name", "unknown") if lang_obj else "unknown",
+                        stars=node.get("stargazerCount", 0),
+                        updated_at=node.get("updatedAt", ""),
+                        merged_prs=node.get("mergedPRs", {}).get("totalCount", 0),
+                        closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
+                        repo_funding=funding,
+                        has_funding_yml=has_funding_yml,
+                    )
+                    if has_funding_yml:
+                        logger.debug("Macro target %s has FUNDING.yml ✔", md.repo_name_with_owner)
+                    else:
+                        logger.debug("Macro target %s missing FUNDING.yml — score penalized", md.repo_name_with_owner)
+                    all_macros.append(md)
+
+                page_info = search_data.get("pageInfo", {})
+                pages_fetched += 1
+                if not page_info.get("hasNextPage"):
+                    break
+                cursor = page_info.get("endCursor")
+                if not cursor:
+                    break
+                self._humanized_delay("search")
+
+        # Deduplicate by repo_url (repos may appear across multiple keyword chunks)
+        seen: Dict[str, MacroTargetData] = {}
+        for m in all_macros:
+            seen[m.repo_url] = m
+        deduplicated = list(seen.values())
+
         logger.info(
-            "RAW COUNT: Macro search complete. Fetched %d ecosystems across %s.",
+            "RAW COUNT: Macro search complete. Fetched %d ecosystems (deduped: %d) across %s.",
             len(all_macros),
+            len(deduplicated),
             language,
         )
-        return all_macros
-
-    def search_friendly_repos(
-        self,
-        language: str,
-        star_min: int,
-        star_max: int,
-        date_start: str,
-        date_end: str,
-    ) -> List[MacroTargetData]:
-        """Search for Friendly Repos (Training grounds) directly."""
-        # Vowel bypass: Forces GitHub's text indexer to evaluate the dragnet using
-        # common English vowels. Every repository has an 'a', 'e', or 'i' in its
-        # name, description, or readme — ensuring the indexer processes the query.
-        keywords = '"a" OR "e" OR "i" in:name,description,readme is:public archived:false'
-        pages_to_fetch = max(1, self._config.max_search_pages)
-        
-        all_friendly = []
-        query_string = (
-            f'{keywords} '
-            f"language:{language} "
-            f"stars:{star_min}..{star_max}"
-        )
-        logger.info("GitHub friendly search query: %s", query_string)
-        cursor: Optional[str] = None
-        pages_fetched = 0
-
-        while pages_fetched < pages_to_fetch:
-            self._proactive_rate_limit_pause()
-            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": cursor}
-            
-            data = self._execute_graphql(SEARCH_MACRO_REPOS_QUERY, variables)
-            search_data = data.get("search")
-            if not search_data: break
-            
-            self._update_rate_limit_state(data)
-            
-            for node in search_data.get("nodes", []):
-                if not node: continue
-
-                readme_obj = node.get("readme_md") or node.get("readme_rst") or {}
-                readme_text = readme_obj.get("text", "") if isinstance(readme_obj, dict) else ""
-                
-                funding_yml_obj = node.get("funding_yml") or {}
-                funding_yml_text = funding_yml_obj.get("text", "") if isinstance(funding_yml_obj, dict) else ""
-                has_funding_yml = bool(funding_yml_text and funding_yml_text.strip())
-
-                lang_obj = node.get("primaryLanguage") or {}
-                
-                funding = RepositoryFundingData(
-                    has_sponsorships=node.get("hasSponsorshipsEnabled", False),
-                    funding_links=[FundingLink(platform=l.get("platform", ""), url=l.get("url", "")) 
-                                    for l in node.get("fundingLinks", []) if isinstance(l, dict)]
-                )
-                
-                md = MacroTargetData(
-                    repo_url=node.get("url", ""),
-                    repo_name_with_owner=node.get("nameWithOwner", ""),
-                    description=node.get("description") or "",
-                    readme=readme_text,
-                    language=lang_obj.get("name", "unknown") if lang_obj else "unknown",
-                    stars=node.get("stargazerCount", 0),
-                    updated_at=node.get("updatedAt", ""),
-                    merged_prs=node.get("pullRequests", {}).get("totalCount", 0),
-                    closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
-                    repo_funding=funding,
-                    has_funding_yml=has_funding_yml,
-                )
-                all_friendly.append(md)
-            
-            page_info = search_data.get("pageInfo", {})
-            pages_fetched += 1
-            if not page_info.get("hasNextPage"):
-                break
-            cursor = page_info.get("endCursor")
-            if not cursor:
-                break
-            self._humanized_delay("search")
-                
-        logger.info(
-            "RAW COUNT: Friendly search complete. Fetched %d ecosystems across %s.",
-            len(all_friendly),
-            language,
-        )
-        return all_friendly
-
-    def search_issues(
-        self,
-        language: str,
-        star_min: int,
-        star_max: int,
-        date_start: str,
-        date_end: str,
-    ) -> Tuple[List[IssueData], int]:
-        """
-        Execute paginated GitHub issue searches for a specific language
-        using the bounty keyword, star range, and date window.
-
-        Args:
-            language: The target language to search.
-            star_min: Minimum star bound for this search iteration.
-            star_max: Maximum star bound for this search iteration.
-            date_start: Start boundary for issue created/updated date.
-            date_end: End boundary for issue created/updated date.
-
-        Returns:
-            A tuple of (List of raw IssueData objects, total available count).
-        """
-        pages_per_lang = max(1, self._config.max_search_pages)
-        
-        query_string = (
-            f'bounty OR "paid issue" OR "algora.io" OR "polar.sh" OR "issuehunt" OR "bountysource" OR "gitcoin.co" '
-            f"is:issue is:open no:assignee "
-            f"language:{language} "
-            f"stars:{star_min}..{star_max} "
-            f"updated:{date_start}..{date_end}"
-        )
-        logger.info("GitHub issue search query: %s", query_string)
-
-        cursor: Optional[str] = None
-        pages_fetched = 0
-        lang_issues: List[IssueData] = []
-
-        total_count = 0
-
-        while pages_fetched < pages_per_lang:
-            self._proactive_rate_limit_pause()
-
-            variables: Dict[str, Any] = {
-                "queryString": query_string,
-                "first": self.PAGE_SIZE,
-                "after": cursor,
-            }
-
-            data = self._execute_graphql(SEARCH_ISSUES_QUERY, variables)
-
-            search_data = data.get("search")
-            if search_data is None:
-                logger.error(
-                    "GraphQL response missing 'search' key. Full response: %s",
-                    json.dumps(data, indent=2)[:2000],
-                )
-                raise GitHubClientError(
-                    "Malformed GraphQL response: missing 'search' field."
-                )
-
-            self._update_rate_limit_state(data)
-            
-            # Keep track of the total issues available on GitHub matching this query
-            total_count = search_data.get("issueCount", total_count)
-            logger.info("RAW COUNT: %d matching issues available on GitHub for this shard.", total_count)
-
-            nodes = search_data.get("nodes", [])
-            if not nodes:
-                logger.info("No more results for %s on page %d.", language, pages_fetched + 1)
-                break
-
-            for node in nodes:
-                issue = self._parse_issue_search_node(node)
-                if issue is not None:
-                    lang_issues.append(issue)
-
-            page_info = search_data.get("pageInfo", {})
-            pages_fetched += 1
-            logger.info(
-                "[%s] Page %d/%d fetched — %d issues (total available: %d)",
-                language,
-                pages_fetched,
-                pages_per_lang,
-                len(lang_issues),
-                total_count,
-            )
-
-            if not page_info.get("hasNextPage", False):
-                logger.info("No more pages available for %s.", language)
-                break
-
-            cursor = page_info.get("endCursor")
-            if cursor is None:
-                logger.warning("hasNextPage=True but endCursor is None. Stopping.")
-                break
-
-            self._humanized_delay("pagination")
-
-        logger.info(
-            "RAW COUNT: Issue search complete. Fetched %d issues across %s.",
-            len(lang_issues),
-            language,
-        )
-        return lang_issues, total_count
-
-    def fetch_issue_context(self, issue: IssueData) -> IssueContext:
-        """
-        For a single issue, fetch the full body, last 15 comments, and
-        timeline items (to detect linked PRs).
-
-        Includes proactive rate limit checks and humanized delays.
-        """
-        self._proactive_rate_limit_pause()
-
-        # Parse owner and repo name from repo_name_with_owner ("owner/repo")
-        parts = issue.repo_name_with_owner.split("/", 1)
-        if len(parts) != 2:
-            logger.warning(
-                "Cannot parse owner/repo from '%s'. Returning minimal context.",
-                issue.repo_name_with_owner,
-            )
-            return IssueContext(issue=issue)
-
-        owner, repo_name = parts[0], parts[1]
-
-        variables: Dict[str, Any] = {
-            "owner": owner,
-            "name": repo_name,
-            "number": issue.issue_number,
-        }
-
-        data = self._execute_graphql(ISSUE_CONTEXT_QUERY, variables)
-        self._update_rate_limit_state(data)
-
-        repo_data = data.get("repository")
-        if repo_data is None:
-            logger.warning(
-                "No repository data returned for %s#%d. It may have been deleted.",
-                issue.repo_name_with_owner,
-                issue.issue_number,
-            )
-            return IssueContext(issue=issue)
-
-        issue_data = repo_data.get("issue")
-        if issue_data is None:
-            logger.warning(
-                "No issue data returned for %s#%d.",
-                issue.repo_name_with_owner,
-                issue.issue_number,
-            )
-            return IssueContext(issue=issue)
-
-        # ── Extract issue body and live timestamp ──
-        issue.body = issue_data.get("body") or ""
-        live_updated_at = issue_data.get("updatedAt")
-        search_updated_at = issue.updated_at
-        if live_updated_at and search_updated_at and live_updated_at > search_updated_at:
-            logger.info("Freshness sync: %s#%d live updatedAt (%s) is newer than search index (%s)",
-                        issue.repo_name_with_owner, issue.issue_number, live_updated_at, search_updated_at)
-            issue.updated_at = live_updated_at
-        elif live_updated_at:
-            issue.updated_at = live_updated_at
-
-        # ── Extract comments ──
-        comment_nodes = (
-            issue_data.get("comments", {}).get("nodes", [])
-            if issue_data.get("comments")
-            else []
-        )
-        comments: List[IssueCommentData] = []
-        bot_confirmed = False
-
-        for c in comment_nodes:
-            if c is None:
-                continue
-            author_data = c.get("author")
-            author = (
-                author_data.get("login", "ghost")
-                if author_data and isinstance(author_data, dict)
-                else "ghost"
-            )
-            comment = IssueCommentData(
-                author=author,
-                author_association=c.get("authorAssociation", "NONE"),
-                body=c.get("body", ""),
-                created_at=c.get("createdAt"),
-            )
-            comments.append(comment)
-
-            # Phase 1: Bot confirmation gate
-            if comment.is_known_bot and comment.has_bounty_command:
-                bot_confirmed = True
-                logger.debug(
-                    "Bot confirmation detected from @%s for %s#%d",
-                    author,
-                    issue.repo_name_with_owner,
-                    issue.issue_number,
-                )
-
-        issue.comments = comments
-        issue.bot_confirmed = bot_confirmed
-
-        # ── Detect linked PRs via timelineItems ──
-        linked_pr_count = 0
-        timeline_data = issue_data.get("timelineItems", {})
-        timeline_nodes = (
-            timeline_data.get("nodes", []) if isinstance(timeline_data, dict) else []
-        )
-
-        for timeline_node in timeline_nodes:
-            if timeline_node is None:
-                continue
-
-            typename = timeline_node.get("__typename", "")
-
-            if typename == "CrossReferencedEvent":
-                source = timeline_node.get("source", {})
-                if isinstance(source, dict) and source.get("__typename") == "PullRequest":
-                    pr_state = source.get("state", "")
-                    pr_url = source.get("url", "")
-                    linked_pr_count += 1
-                    logger.debug(
-                        "  Linked PR detected via CrossReferencedEvent: %s (state=%s)",
-                        pr_url,
-                        pr_state,
-                    )
-
-            elif typename == "ConnectedEvent":
-                # ConnectedEvent always links a PR to an issue
-                subject = timeline_node.get("subject", {})
-                if isinstance(subject, dict) and subject.get("__typename") == "PullRequest":
-                    linked_pr_count += 1
-                    logger.debug(
-                        "  Linked PR detected via ConnectedEvent for %s#%d",
-                        issue.repo_name_with_owner,
-                        issue.issue_number,
-                    )
-
-        issue.linked_pr_count = linked_pr_count
-
-        logger.info(
-            "Fetched context for %s#%d: body=%d chars, comments=%d, linked_prs=%d, bot_confirmed=%s",
-            issue.repo_name_with_owner,
-            issue.issue_number,
-            len(issue.body),
-            len(comments),
-            linked_pr_count,
-            issue.bot_confirmed,
-        )
-
-        self._humanized_delay("context_fetch")
-
-        return IssueContext(issue=issue)
+        return deduplicated
 
     # ── Humanization ───────────────────────────────────────────────────────
 
     def _humanized_delay(self, context: str) -> None:
         """Inject a randomized delay between requests to mimic human browsing."""
-        if context == "context_fetch":
-            delay = random.uniform(HUMAN_DELAY_CONTEXT_MIN_S, HUMAN_DELAY_CONTEXT_MAX_S)
-        else:
-            delay = random.uniform(HUMAN_DELAY_MIN_S, HUMAN_DELAY_MAX_S)
-
+        delay = random.uniform(HUMAN_DELAY_MIN_S, HUMAN_DELAY_MAX_S)
         logger.debug(
             "Humanized delay (%.2fs) after %s request.",
             delay,
@@ -953,13 +545,19 @@ class GitHubClient:
             try:
                 # HOT-SWAP: Get fresh token from fleet (handles rotation if needed)
                 current_token = self._fleet.get_token()
-                
+
                 # Dynamically update the Authorization header without closing session
                 self._client.headers["Authorization"] = f"Bearer {current_token}"
-                
+
                 response = self._client.post(
                     GITHUB_GRAPHQL_URL, content=payload
                 )
+
+                # HTTP 401: Unauthorized - rotate token and retry
+                if response.status_code == 401:
+                    logger.warning(f"Token {current_token[-4:]} is unauthorized/invalid (401). Marking as exhausted.")
+                    self._fleet.update_token_state(current_token, 0, 5000, None)
+                    continue
 
                 # HTTP 429: Primary rate limit - rotate token and retry immediately
                 if response.status_code == 429:
@@ -1026,7 +624,7 @@ class GitHubClient:
                         reset_at = self._extract_rate_limit_reset(body)
                         wait_seconds = self._seconds_until_reset(reset_at)
                         logger.warning(
-                            "[RATE LIMIT HIT] Sleeping for %.1f seconds... (GraphQL RATE_LIMITED)",
+                            "[RATE LIMIT HIT] Sleeping for %s seconds... (GraphQL RATE_LIMITED)",
                             wait_seconds,
                         )
                         time.sleep(wait_seconds)
@@ -1107,66 +705,6 @@ class GitHubClient:
             f"Last error: {last_exception!r}"
         )
 
-    # ── Parsing Helpers ────────────────────────────────────────────────────
-
-    def _parse_issue_search_node(
-        self, node: Dict[str, Any]
-    ) -> Optional[IssueData]:
-        """Parse a single issue search result node into an IssueData object."""
-        if not node:
-            return None
-
-        try:
-            url = node.get("url", "")
-            number = node.get("number")
-            if not url or number is None:
-                return None
-
-            state = node.get("state", "OPEN")
-            assignees_data = node.get("assignees", {})
-            assignees_count = (
-                assignees_data.get("totalCount", 0)
-                if isinstance(assignees_data, dict)
-                else 0
-            )
-
-            repo_node = node.get("repository", {}) or {}
-            repo_url = repo_node.get("url", "")
-            repo_nwo = repo_node.get("nameWithOwner", "")
-            stars = repo_node.get("stargazerCount", 0)
-
-            lang_data = repo_node.get("primaryLanguage")
-            language = (
-                lang_data.get("name")
-                if lang_data and isinstance(lang_data, dict)
-                else None
-            )
-
-            return IssueData(
-                issue_number=number,
-                issue_url=url,
-                title=node.get("title", ""),
-                body="",  # populated in fetch_issue_context
-                state=state,
-                created_at=node.get("createdAt"),
-                updated_at=node.get("updatedAt"),
-                assignees_count=assignees_count,
-                linked_pr_count=0,  # populated in fetch_issue_context
-                repo_url=repo_url,
-                repo_name_with_owner=repo_nwo,
-                language=language,
-                stars=stars,
-                comments=[],  # populated in fetch_issue_context
-            )
-
-        except Exception as exc:
-            logger.error(
-                "Failed to parse issue search node: %s. Node: %s",
-                exc,
-                json.dumps(node)[:500],
-            )
-            return None
-
     # ── Rate Limit Helpers ─────────────────────────────────────────────────
 
     def _parse_retry_after(self, response: httpx.Response) -> float:
@@ -1192,36 +730,6 @@ class GitHubClient:
 
         return 3600.0
 
-    def _parse_retry_after_for_403(self, response: httpx.Response) -> float:
-        """
-        Parse wait duration for HTTP 403 (secondary rate limit / abuse).
-        Falls back to a conservative 3600s if no header is present.
-        """
-        retry_after = response.headers.get("Retry-After") or response.headers.get("retry-after")
-        if retry_after:
-            try:
-                return max(float(retry_after), 1.0)
-            except (ValueError, TypeError):
-                pass
-
-        reset_ts = (
-            response.headers.get("X-RateLimit-Reset")
-            or response.headers.get("x-ratelimit-reset")
-        )
-        if reset_ts:
-            try:
-                reset_time = datetime.fromtimestamp(int(reset_ts), tz=timezone.utc)
-                delta = (reset_time - datetime.now(timezone.utc)).total_seconds()
-                return max(delta + 5.0, 1.0)
-            except (ValueError, TypeError, OSError):
-                pass
-
-        logger.warning(
-            "HTTP 403 with NO Retry-After or X-RateLimit-Reset header. "
-            "Applying aggressive 3600s default wait."
-        )
-        return 3600.0
-
     def _extract_rate_limit_reset(
         self, body: Dict[str, Any]
     ) -> Optional[str]:
@@ -1243,7 +751,7 @@ class GitHubClient:
         except (ValueError, TypeError):
             return 60.0
 
-    # ── Backoff Helpers ────────────────────────────────────────────────────
+    # ── Backoff Helpers ───────────────────────────────────────────────────
 
     def _calculate_backoff(
         self, attempt: int, multiplier: float = 1.0, floor: float = 0.0
