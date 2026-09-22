@@ -115,6 +115,57 @@ query SearchMacroRepos($queryString: String!, $first: Int!, $after: String) {
 }
 """
 
+SEARCH_PAID_ISSUES_QUERY = """
+query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
+  rateLimit {
+    remaining
+    resetAt
+    cost
+    limit
+  }
+  search(query: $queryString, type: ISSUE, first: $first, after: $after) {
+    issueCount
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on Issue {
+        id
+        number
+        title
+        url
+        body
+        state
+        createdAt
+        updatedAt
+        closedAt
+        author { login }
+        authorAssociation
+        repository {
+          id
+          nameWithOwner
+          url
+          stargazerCount
+          primaryLanguage { name }
+        }
+        labels(first: 10) { nodes { name } }
+        comments(first: 20) {
+          nodes {
+            author { login }
+            authorAssociation
+            body
+            createdAt
+            url
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 class GitHubClientError(Exception):
     """Base exception for GitHub client errors."""
     pass
@@ -503,6 +554,52 @@ class GitHubClient:
             language,
         )
         return deduplicated
+
+    def search_paid_issues(
+        self,
+        query_string: str,
+        cursor: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Phase 3B: bounded GraphQL search(type: ISSUE).
+
+        Returns {"nodes": [...], "end_cursor": str|None, "has_next_page": bool,
+        "total_found": int} so the discovery channel can persist real cursor state.
+        """
+        pages_to_fetch = max(1, max_pages if max_pages is not None else self._config.max_search_pages)
+        nodes: List[Dict[str, Any]] = []
+        total_found = 0
+        end_cursor: Optional[str] = cursor
+        has_next = False
+        pages_fetched = 0
+
+        while pages_fetched < pages_to_fetch:
+            self._proactive_rate_limit_pause()
+            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": end_cursor}
+            data = self._execute_graphql(SEARCH_PAID_ISSUES_QUERY, variables)
+            search_data = data.get("search")
+            if not search_data:
+                break
+            self._update_rate_limit_state(data)
+            if pages_fetched == 0:
+                total_found = search_data.get("issueCount", 0) or 0
+            for node in search_data.get("nodes", []):
+                if node:
+                    nodes.append(node)
+            page_info = search_data.get("pageInfo", {})
+            end_cursor = page_info.get("endCursor")
+            has_next = bool(page_info.get("hasNextPage"))
+            pages_fetched += 1
+            if not has_next or not end_cursor:
+                break
+            self._humanized_delay("issue-search")
+
+        return {
+            "nodes": nodes,
+            "end_cursor": end_cursor,
+            "has_next_page": has_next,
+            "total_found": total_found,
+        }
 
     # ── Humanization ───────────────────────────────────────────────────────
 

@@ -36,6 +36,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from discovery import (
     CandidateUnion,
+    DiscoveryBatch,
     DiscoveryChannel,
     DiscoveryContext,
     DiscoveryCoverageState,
@@ -115,7 +116,7 @@ def test_1_strict_macro_channel_signature_works():
         date_start="2024-01-01",
         date_end="2026-01-01",
     )
-    candidates = channel.discover(ctx)
+    candidates = channel.discover(ctx).candidates
     assert len(candidates) == 0
     assert len(fake_client.call_args) == 1
     call = fake_client.call_args[0]
@@ -304,17 +305,19 @@ def test_5_per_channel_context_uses_each_channel_attributes():
         name = "channel_alpha"
         query_family = "family_alpha"
 
-        def discover(self, context: DiscoveryContext) -> List[Candidate]:
+        def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
+            from discovery import DiscoveryBatch
             recorded_contexts.append((context.channel_name, context.query_family))
-            return []
+            return DiscoveryBatch(candidates=[])
 
     class MockChannelB:
         name = "channel_beta"
         query_family = "family_beta"
 
-        def discover(self, context: DiscoveryContext) -> List[Candidate]:
+        def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
+            from discovery import DiscoveryBatch
             recorded_contexts.append((context.channel_name, context.query_family))
-            return []
+            return DiscoveryBatch(candidates=[])
 
     temp_dir = tempfile.mkdtemp(prefix="gitscan_test5_")
     try:
@@ -403,7 +406,7 @@ def test_7_and_8_macro_sharder_receives_only_macro_count():
             query_family = "ecosystem_shards"
 
             def discover(self, ctx):
-                return macro_cands
+                return DiscoveryBatch(candidates=macro_cands, total_found=len(macro_cands))
 
         # Channel 2: Issue channel returning 950 dummy candidates
         issue_cands = [
@@ -425,7 +428,7 @@ def test_7_and_8_macro_sharder_receives_only_macro_count():
             query_family = "issue_shards"
 
             def discover(self, ctx):
-                return issue_cands
+                return DiscoveryBatch(candidates=issue_cands, total_found=len(issue_cands))
 
         scanner.discovery_channels = [FakeMacroChannel(), FakeIssueChannel()]
 

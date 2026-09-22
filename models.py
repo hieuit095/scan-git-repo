@@ -688,6 +688,7 @@ class Candidate(BaseModel):
     issue_number: Optional[int] = None
     issue_title: Optional[str] = None
     issue_url: Optional[str] = None
+    issue_state: Optional[str] = Field(default=None, description="GitHub issue state: OPEN or CLOSED")
     language: Optional[str] = None
     description: str = ""
     body_content: str = ""  # README for repos, issue description for issues

@@ -39,6 +39,7 @@ from models import (
     is_monetary_security_policy,
 )
 from discovery import (
+    DiscoveryBatch,
     DiscoveryChannel,
     DiscoveryContext,
     CandidateUnion,
@@ -231,7 +232,7 @@ def test_e_macro_repository_discovery_channel():
         star_min=100,
         star_max=500,
     )
-    candidates = channel.discover(context)
+    candidates = channel.discover(context).candidates
 
     assert len(candidates) == 1
     cand = candidates[0]
@@ -271,7 +272,7 @@ def test_f_issue_native_candidate_bypasses_macro_data():
 
     channel = NullIssueDiscoveryChannel([issue_cand])
     context = DiscoveryContext(channel_name="test_issue_channel")
-    discovered = channel.discover(context)
+    discovered = channel.discover(context).candidates
 
     assert len(discovered) == 1
     c = discovered[0]

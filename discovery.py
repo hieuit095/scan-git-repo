@@ -1,14 +1,16 @@
 """
-Discovery Foundation Module (Phase 3A)
+Discovery Foundation Module (Phase 3A + Phase 3B)
 
 Architectural foundation for multi-channel discovery.
 Provides:
   - DiscoveryChannel (Protocol)
   - DiscoveryContext
+  - DiscoveryBatch (Phase 3B typed result with cursor metadata)
   - DiscoveryCoverageState
   - CandidateUnion (deterministic deduplication, evidence/provenance merge)
   - MacroRepositoryDiscoveryChannel (transitional adapter wrapping legacy macro search)
   - NullIssueDiscoveryChannel (fixture/test issue channel)
+  - PaidIssueDiscoveryChannel (Phase 3B real GitHub issue search -> CandidateKind.ISSUE)
   - HistoryPolicy / should_skip_candidate
   - Candidate prefiltering (isolating repo hard filters from issue candidates)
 """
@@ -36,6 +38,12 @@ from models import (
     VERIFICATION_SUSPECTED,
 )
 from github_client import GitHubClient
+from paid_issues import (
+    detect_bounty_amount,
+    detect_platform,
+    extract_issue_evidence,
+    has_explicit_negative_issue_evidence,
+)
 
 logger = logging.getLogger("gitscan.discovery")
 
@@ -98,16 +106,34 @@ def select_newest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optio
 
 # ── Task 1: Discovery Channel Contract ────────────────────────────────────────
 
+class DiscoveryBatch(BaseModel):
+    """Phase 3B: typed discovery result carrying candidates plus cursor metadata."""
+    candidates: List[Candidate] = Field(default_factory=list)
+    end_cursor: Optional[str] = None
+    has_next_page: bool = False
+    total_found: int = 0
+
+
+def _coerce_batch(result: Any) -> DiscoveryBatch:
+    """Backward-compatible coercion: List[Candidate] -> DiscoveryBatch."""
+    if isinstance(result, DiscoveryBatch):
+        return result
+    cands = list(result) if isinstance(result, (list, tuple)) else []
+    return DiscoveryBatch(candidates=cands, total_found=len(cands))
+
+
 @runtime_checkable
 class DiscoveryChannel(Protocol):
     """
     Standard contract for all candidate discovery sources.
     Every channel produces Candidate objects, never legacy MacroTargetData.
+    Phase 3B: discover() returns DiscoveryBatch (candidates + cursor metadata).
+    Legacy List[Candidate] returns are coerced via _coerce_batch.
     """
     name: str
     query_family: str
 
-    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+    def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
         ...
 
 
@@ -134,12 +160,15 @@ class DiscoveryCoverageState(BaseModel):
         context: DiscoveryContext,
         total_found: int,
         end_cursor: Optional[str] = None,
+        has_next_page: bool = False,
+        query_variant: Optional[str] = None,
     ) -> None:
         key = self.make_shard_key(context)
         self.coverage_shards[key] = {
             "channel": context.channel_name,
             "channel_name": context.channel_name,
             "query_family": context.query_family,
+            "query_variant": query_variant or context.query_family,
             "language": context.language,
             "star_min": context.star_min,
             "star_max": context.star_max,
@@ -147,6 +176,7 @@ class DiscoveryCoverageState(BaseModel):
             "date_end": context.date_end,
             "total_found": total_found,
             "end_cursor": end_cursor,
+            "has_next_page": has_next_page,
             "last_scanned_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -300,6 +330,7 @@ class CandidateUnion:
         # 6. Preserve Node IDs and Metadata
         repo_node_id = c1.repo_node_id or c2.repo_node_id
         issue_node_id = c1.issue_node_id or c2.issue_node_id
+        issue_state = c1.issue_state or c2.issue_state
         issue_num = c1.issue_number if c1.issue_number is not None else c2.issue_number
         issue_title = c1.issue_title or c2.issue_title
         issue_url = c1.issue_url or c2.issue_url
@@ -316,6 +347,7 @@ class CandidateUnion:
             repo_node_id=repo_node_id,
             issue_node_id=issue_node_id,
             issue_number=issue_num,
+            issue_state=issue_state,
             issue_title=issue_title,
             issue_url=issue_url,
             language=language,
@@ -343,7 +375,7 @@ class MacroRepositoryDiscoveryChannel:
     def __init__(self, github_client: GitHubClient) -> None:
         self.github_client = github_client
 
-    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+    def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
         lang = context.language or ""
         star_min = context.star_min if context.star_min is not None else 0
         star_max = context.star_max if context.star_max is not None else 5000
@@ -374,7 +406,7 @@ class MacroRepositoryDiscoveryChannel:
             )
             candidates.append(cand)
 
-        return candidates
+        return DiscoveryBatch(candidates=candidates, total_found=len(candidates))
 
 
 # ── Task 7: Test / Fixture Issue Channel ──────────────────────────────────────
@@ -391,7 +423,7 @@ class NullIssueDiscoveryChannel:
     def __init__(self, sample_candidates: Optional[List[Candidate]] = None) -> None:
         self.sample_candidates = sample_candidates or []
 
-    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+    def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
         now_str = datetime.now(timezone.utc).isoformat()
         results: List[Candidate] = []
         for cand in self.sample_candidates:
@@ -406,10 +438,167 @@ class NullIssueDiscoveryChannel:
                 )
             )
             results.append(c_copy)
-        return results
+        return DiscoveryBatch(candidates=results, total_found=len(results))
 
 
 # ── Task 10: Extracted History Skip Decision Helper ───────────────────────────
+
+# Phase 3B: bounded issue-search query families (high recall; verification stays strict).
+PAID_ISSUE_QUERY_FAMILIES: Dict[str, List[str]] = {
+    "bounty_keywords": ['"bounty"', '"reward"', '"paid"', '"cash reward"'],
+    "monetary_signals": ['"USD"', '"USDC"', '"USDT"', "reward USD"],
+    "platform_terms": ["algora", "polar", "opire"],
+    "bounty_labels": ["label:bounty", "label:reward", "label:paid"],
+    "bot_command_signals": ['"/bounty"', '"bounty added"', '"reward added"'],
+}
+
+
+def build_paid_issue_queries(cursor_context: str = "") -> List[tuple]:
+    """Return bounded (family, query) pairs; one query per variant, never one giant OR."""
+    out: List[tuple] = []
+    suffix = " type:issue state:open"
+    if cursor_context:
+        suffix += f" {cursor_context}"
+    for family, variants in PAID_ISSUE_QUERY_FAMILIES.items():
+        for variant in variants:
+            out.append((family, f"{variant}{suffix}"))
+    return out
+
+
+def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: str) -> Candidate:
+    """Convert one GraphQL Issue node into a CandidateKind.ISSUE candidate.
+
+    A search hit starts as a discovery signal only. Only structured extraction
+    (EXPLICIT_REWARD / BOUNTY_COMMAND / PLATFORM_BOT_CONFIRMATION) may set
+    supports_paid_claim=True.
+    """
+    repo = node.get("repository") or {}
+    repo_name = repo.get("nameWithOwner") or "unknown"
+    repo_url = repo.get("url") or ""
+    repo_id = repo.get("id")
+    lang_obj = repo.get("primaryLanguage") or {}
+    issue_id = node.get("id")
+    number = node.get("number")
+    title = node.get("title") or ""
+    url = node.get("url") or ""
+    body = node.get("body") or ""
+    state = (node.get("state") or "OPEN").upper()
+    author = (node.get("author") or {}).get("login")
+    assoc = node.get("authorAssociation")
+    created = node.get("createdAt")
+    updated = node.get("updatedAt")
+
+    evidences: List[Evidence] = []
+    evidences.extend(extract_issue_evidence(
+        body, source_kind="issue_body", source_url=url or None,
+        actor=author, actor_association=assoc, timestamp=created,
+    ))
+    for c in ((node.get("comments") or {}).get("nodes") or []):
+        if not isinstance(c, dict):
+            continue
+        cbody = c.get("body") or ""
+        if not cbody.strip():
+            continue
+        evidences.extend(extract_issue_evidence(
+            cbody, source_kind="issue_comment", source_url=c.get("url") or url or None,
+            actor=(c.get("author") or {}).get("login"),
+            actor_association=c.get("authorAssociation"),
+            timestamp=c.get("createdAt"),
+        ))
+
+    title_hit = bool(title and ("bounty" in title.lower() or "reward" in title.lower()))
+    labels = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
+    bounty_label = any("bounty" in (lb or "").lower() or "reward" in (lb or "").lower() for lb in labels)
+
+    now_str = datetime.now(timezone.utc).isoformat()
+    cand = Candidate(
+        candidate_id=f"ISSUE_{number}" if number else f"ISSUE_{issue_id or 'unknown'}",
+        candidate_kind=CandidateKind.ISSUE,
+        repo_name_with_owner=repo_name,
+        repo_url=repo_url,
+        repo_node_id=repo_id,
+        issue_node_id=issue_id,
+        issue_number=number,
+        issue_state=state,
+        issue_title=title,
+        issue_url=url,
+        language=lang_obj.get("name") if lang_obj else None,
+        description=title,
+        body_content=(body or "")[:4000],
+        activity=ActivityMetrics(
+            stars=repo.get("stargazerCount", 0) or 0,
+            comments_count=len((node.get("comments") or {}).get("nodes") or []),
+            updated_at=updated,
+        ),
+        evidences=evidences,
+        signals=OpportunitySignals(
+            has_active_issue_bounty=False,
+            is_discontinued=has_explicit_negative_issue_evidence(
+                Candidate(
+                    candidate_id="tmp", candidate_kind=CandidateKind.ISSUE,
+                    repo_name_with_owner=repo_name, repo_url=repo_url,
+                    evidences=evidences,
+                )
+            ),
+            payout_platform=detect_platform([body, title]),
+            bounty_amount=detect_bounty_amount([body, title]),
+        ),
+        discovery_provenance=[
+            DiscoveryProvenance(
+                channel="paid_issue",
+                query_family=query_family,
+                query=query,
+                discovered_at=now_str,
+                source_ref=issue_id or url,
+            )
+        ],
+    )
+    cand.signals.has_active_issue_bounty = any(
+        e.supports_paid_claim and e.confidence >= 0.70 for e in evidences
+    )
+    if title_hit or bounty_label:
+        prov = cand.discovery_provenance[0]
+        prov.query = (prov.query or "") + (" [title-hit]" if title_hit else " [label-hit]")
+    return cand
+
+
+class PaidIssueDiscoveryChannel:
+    """Phase 3B: real GitHub issue search -> CandidateKind.ISSUE (never MacroTargetData)."""
+    name: str = "paid_issue"
+    query_family: str = "paid_issue_search"
+
+    def __init__(self, github_client: GitHubClient, max_families: Optional[int] = None) -> None:
+        self.github_client = github_client
+        self.max_families = max_families
+
+    def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
+        pairs = build_paid_issue_queries()
+        families_seen: List[str] = []
+        union = CandidateUnion()
+        last_cursor: Optional[str] = None
+        any_next = False
+        total = 0
+        for family, query in pairs:
+            if self.max_families is not None and family not in families_seen:
+                if len(families_seen) >= self.max_families:
+                    continue
+                families_seen.append(family)
+            page = self.github_client.search_paid_issues(query, cursor=context.cursor, max_pages=1)
+            nodes = page.get("nodes", [])
+            total += page.get("total_found", 0) or 0
+            last_cursor = page.get("end_cursor") or last_cursor
+            any_next = any_next or bool(page.get("has_next_page"))
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                cand = candidate_from_issue_node(node, family, query)
+                union.add(cand)
+        return DiscoveryBatch(
+            candidates=union.values(),
+            end_cursor=last_cursor,
+            has_next_page=any_next,
+            total_found=total,
+        )
 
 def should_skip_candidate(
     candidate: Candidate | str,

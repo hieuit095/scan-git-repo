@@ -24,29 +24,31 @@ from typing import List, Dict, Any
 from github_client import GitHubClient, GitHubClientError
 from ai_orchestrator import AIOrchestrator
 from discovery import (
+    DiscoveryBatch,
     DiscoveryChannel,
     DiscoveryContext,
     DiscoveryCoverageState,
     CandidateUnion,
     MacroRepositoryDiscoveryChannel,
+    PaidIssueDiscoveryChannel,
+    _coerce_batch,
     should_skip_candidate,
     prefilter_candidate,
 )
 from models import (
     Candidate,
     CandidateKind,
-    EvidenceType,
-    PAID_EVIDENCE_ALLOWLIST,
     MacroTargetData,
     AIVerdict,
     ScanConfig,
     ScanResult,
     TargetEntry,
     VERIFICATION_VERIFIED,
-    VERIFICATION_UNVERIFIED,
     VERIFICATION_SUSPECTED,
+    VERIFICATION_NONE,
     finalize_verdict,
 )
+from paid_issues import verify_paid_issue_candidate
 
 logger = logging.getLogger("gitscan.scanner")
 
@@ -296,9 +298,10 @@ class Scanner:
         self._github: GitHubClient = GitHubClient(self._config)
         self.ai_orchestrator: AIOrchestrator = AIOrchestrator(self._config)
 
-        # Phase 3A Task 8: Discovery channel registry
+        # Phase 3A Task 8: Discovery channel registry (Phase 3B: + PaidIssueDiscoveryChannel)
         self.discovery_channels: List[DiscoveryChannel] = [
-            MacroRepositoryDiscoveryChannel(self._github)
+            MacroRepositoryDiscoveryChannel(self._github),
+            PaidIssueDiscoveryChannel(self._github),
         ]
 
         self._target_results: List[TargetEntry] = []
@@ -375,15 +378,21 @@ class Scanner:
         updated_at: str = "",
         verification_status: str = "NONE",
         requires_deep_review: bool = False,
+        canonical_id: str = "",
     ) -> None:
-        """Record a repo URL in scanned history with classification outcome (Task 1)."""
-        self._scanned_history[repo_url] = {
+        """Record a target in scanned history. Phase 3B: issues keyed by canonical_id."""
+        key = canonical_id or repo_url
+        self._scanned_history[key] = {
             "updated_at": updated_at,
             "repo_url": repo_url,
+            "target_url": repo_url,
             "verification_status": verification_status,
             "requires_deep_review": requires_deep_review,
             "last_scanned_at": datetime.now(timezone.utc).isoformat(),
         }
+        # Backward compat: keep URL-keyed alias pointing at the same record.
+        if canonical_id and canonical_id != repo_url and self._scanned_history.get(repo_url) is not self._scanned_history[key]:
+            self._scanned_history[repo_url] = self._scanned_history[key]
         self._save_scanned_history()
 
     # ── Main Pipeline ──────────────────────────────────────────────────────
@@ -444,7 +453,8 @@ class Scanner:
                         date_end=date_end,
                     )
                     try:
-                        cands = channel.discover(context)
+                        batch: DiscoveryBatch = _coerce_batch(channel.discover(context))
+                        cands = batch.candidates
                         discovered_candidates.extend(cands)
                         channel_found = len(cands)
 
@@ -452,11 +462,12 @@ class Scanner:
                         if channel.name == "macro_repository":
                             macro_total_found += channel_found
 
-                        # Phase 3A.1 Task 8: Record and atomically persist discovery coverage
+                        # Phase 3A.1 Task 8 + 3B: Record and atomically persist discovery coverage
                         self.coverage_state.record_progress(
                             context=context,
-                            total_found=channel_found,
-                            end_cursor=getattr(context, "cursor", None),
+                            total_found=batch.total_found or channel_found,
+                            end_cursor=batch.end_cursor,
+                            has_next_page=batch.has_next_page,
                         )
                         self.coverage_state.save_to_file(self._coverage_path)
 
@@ -693,11 +704,12 @@ class Scanner:
         candidate: Candidate,
         verdict: Optional[AIVerdict] = None,
     ) -> TargetEntry:
-        """Helper to create TargetEntry for issue-native candidates."""
+        """Helper to create TargetEntry for issue-native candidates (real issue fields, no dummies)."""
         issue_info = {
             "number": candidate.issue_number if candidate.issue_number is not None else 0,
             "title": candidate.issue_title or "",
             "body": (candidate.body_content or "")[:1000],
+            "state": candidate.issue_state or "OPEN",
         }
         status = verdict.verification_status if verdict else VERIFICATION_SUSPECTED
         review = verdict.requires_deep_review if verdict else True
@@ -740,9 +752,9 @@ class Scanner:
         stats: Optional[dict] = None,
     ) -> None:
         """
-        Phase 3A.1 Task 5: Candidate-native issue routing.
+        Phase 3B: thin orchestrator over the canonical paid_issues.verify_paid_issue_candidate.
+        verify -> record history (canonical_id) -> create TargetEntry -> qualified/suspected/discarded.
         Never converts CandidateKind.ISSUE to MacroTargetData.
-        Applies zero-trust deterministic verification or safe fail-closed SUSPECTED review routing.
         """
         if candidate.candidate_kind != CandidateKind.ISSUE:
             raise ValueError(f"Expected CandidateKind.ISSUE, got {candidate.candidate_kind}")
@@ -750,42 +762,21 @@ class Scanner:
         if stats is not None:
             stats["analyzed"] = stats.get("analyzed", 0) + 1
 
-        # Check for negative policies / disqualifications
-        has_negative = any(
-            e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
-            for e in candidate.evidences
-        ) or candidate.signals.is_discontinued or candidate.signals.is_closed_prs
+        result = verify_paid_issue_candidate(candidate)
+        verification_status = result.verification_status
+        requires_deep_review = result.requires_deep_review
+        is_confirmed_paid = result.is_confirmed_paid
 
-        # Check for deterministic positive paid evidence from allowlist
-        valid_paid_evidences = [
-            e for e in candidate.evidences
-            if e.evidence_type in PAID_EVIDENCE_ALLOWLIST
-            and e.supports_paid_claim
-            and e.confidence >= 0.70
-        ]
-
-        if has_negative:
-            verification_status = VERIFICATION_UNVERIFIED
-            requires_deep_review = False
-            is_confirmed_paid = False
-            reason = "Disqualified by negative policy or closed/discontinued status"
-        elif valid_paid_evidences and not candidate.signals.has_project_funding_only:
-            verification_status = VERIFICATION_VERIFIED
-            requires_deep_review = False
-            is_confirmed_paid = True
-            reason = f"Deterministic paid issue evidence confirmed: {valid_paid_evidences[0].extracted_claim}"
-        else:
-            verification_status = VERIFICATION_SUSPECTED
-            requires_deep_review = True
-            is_confirmed_paid = False
-            reason = "Issue candidate requires deep review; failing closed to safe SUSPECTED"
-
-        # Record in scanned history using canonical target URL
+        try:
+            canonical = candidate.canonical_id
+        except ValueError:
+            canonical = candidate.target_url
         self._record_scanned_target(
             candidate.target_url,
             candidate.activity.updated_at or "",
             verification_status=verification_status,
             requires_deep_review=requires_deep_review,
+            canonical_id=canonical,
         )
 
         dummy_verdict = AIVerdict(
@@ -794,27 +785,31 @@ class Scanner:
             verification_status=verification_status,
             requires_deep_review=requires_deep_review,
             is_confirmed_paid=is_confirmed_paid,
-            priority_score="High Priority" if is_confirmed_paid else "Review Required",
-            roi_summary=reason,
-            reasoning=reason,
-            payout_platform=candidate.signals.payout_platform or "unknown",
-            funding_scale=candidate.signals.bounty_amount or "unknown",
+            priority_score=result.priority_score,
+            roi_summary=result.roi_summary,
+            reasoning=result.reasoning,
+            payout_platform=result.payout_platform,
+            funding_scale=result.funding_scale,
             evidence_url=candidate.issue_url or "",
-            legitimacy_score=8 if is_confirmed_paid else 5,
+            legitimacy_score=result.legitimacy_score,
+            opportunity_types=result.opportunity_types,
+            evidences=result.evidences,
         )
 
         entry = self._create_issue_target_entry(candidate, dummy_verdict)
+        entry.opportunity_types = result.opportunity_types
+        entry.evidences = result.evidences
 
         if is_confirmed_paid:
             if qualified_entries is not None:
                 qualified_entries.append(entry)
             self._target_results.append(entry)
-            logger.info("✅ [CONFIRMED PAID ISSUE]: %s | Proof: %s", candidate.canonical_id, entry.evidence_url)
+            logger.info("✅ [CONFIRMED PAID ISSUE]: %s | Proof: %s", canonical, entry.evidence_url)
         elif verification_status == VERIFICATION_SUSPECTED or requires_deep_review:
             self._suspected_review.append(entry)
-            logger.info("🔍 [ISSUE SUSPECTED REVIEW]: %s | Reason: %s", candidate.canonical_id, reason)
+            logger.info("🔍 [ISSUE SUSPECTED REVIEW]: %s | Reason: %s", canonical, result.reasoning)
         else:
-            logger.info("🗑️ [DISCARDED ISSUE]: %s | Reason: %s", candidate.canonical_id, reason)
+            logger.info("🗑️ [DISCARDED ISSUE]: %s | Reason: %s", canonical, result.reasoning)
 
         if not self._config.dry_run and is_confirmed_paid:
             self._safe_write_sink()
