@@ -17,6 +17,7 @@ import logging
 import os
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -38,6 +39,7 @@ from discovery import (
     FRIENDLY_TRACK,
     PAID_TRACKS,
     _coerce_batch,
+    diversify_by_repo,
     history_key,
     should_skip_candidate,
     prefilter_candidate,
@@ -56,8 +58,11 @@ from models import (
     TRACK_SECURITY,
     TRACK_GRANT,
     aggregate_track_outcomes,
+    aggregate_money_metadata,
+    candidate_repo_identity,
     is_qualifying_money_outcome,
     merge_track_outcome_maps,
+    strongest_evidence_url,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
     VERIFICATION_NONE,
@@ -400,6 +405,8 @@ class Scanner:
         # Phase 3C.1: ONE canonical entry per identity; output lists are views of it.
         self._canonical_entries: Dict[str, TargetEntry] = {}
         self._qualified_entries: List[TargetEntry] = []
+        # Phase 5: per-track discovery tally for yield metrics (diagnostic only).
+        self._track_discovery: Dict[str, Dict[str, Any]] = {}
 
         # Scanned history dict — simplified for ecosystem-only:
         # { "repo_url": { "updated_at": "..." } }
@@ -524,6 +531,7 @@ class Scanner:
         # logs and the stop condition all see unique targets only.
         self._qualified_entries = qualified_entries
         self._canonical_entries = {}
+        self._track_discovery = {}
 
         seen_urls: set[str] = set()
         max_iterations = float("inf") if self._config.continuous_mode else 10
@@ -629,17 +637,28 @@ class Scanner:
                     # Phase 3C.1: per-track plan. A track is executed only when it is
                     # due (its own history) AND passes its own prefilter; one track's
                     # freshness or rejection never gates another track.
-                    plan = [p for p in self._build_track_plan(cand) if p.is_due and p.prefilter_passed]
-                    if not plan:
+                    plan = self._build_track_plan(cand)
+                    for item in plan:
+                        self._record_track_discovery(cand, item.track)
+                    runnable = [p for p in plan if p.is_due and p.prefilter_passed]
+                    if not runnable:
                         logger.info(
                             "Dropped: no runnable track [%s]: %s",
                             cid,
                             "; ".join(f"{p.track} due={p.is_due} prefilter={p.prefilter_passed}"
-                                      for p in self._build_track_plan(cand)),
+                                      for p in plan),
                         )
                         continue
 
-                    candidates_to_process.append((cand, plan))
+                    candidates_to_process.append((cand, runnable))
+
+                # Phase 5: diversity-aware ordering for the bounded processing window.
+                # Nothing is dropped; a high-volume repo no longer monopolizes the
+                # head of the queue (AI token budget / early loop exit).
+                if len(candidates_to_process) > 1:
+                    order = {id(c): i for i, c in enumerate(
+                        diversify_by_repo([c for c, _ in candidates_to_process]))}
+                    candidates_to_process.sort(key=lambda item: order[id(item[0])])
 
                 stats["candidates"] += len(candidates_to_process)
 
@@ -705,6 +724,23 @@ class Scanner:
             stats["analyzed"],
         )
 
+        track_metrics = self._build_track_metrics()
+        for track, m in sorted(track_metrics.items()):
+            logger.info(
+                "[YIELD] %s: discovered=%d unique_targets=%d unique_repos=%d "
+                "verified=%d suspected=%d none=%d qualified=%d (verified/unique=%.3f qualified/unique=%.3f)",
+                track, m["discovered"], m["unique_targets"], m["unique_repositories"],
+                m["verified"], m["suspected"], m["none"], m["qualified"],
+                m["verified_ratio"], m["qualified_ratio"],
+            )
+            if track == TRACK_PAID_ISSUE:
+                logger.info(
+                    "[DIVERSITY] paid_issue: unique_issue_repositories=%d "
+                    "max_from_single_repo=%d dominant_repo=%s dominant_repo_share=%.3f",
+                    m["unique_issue_repositories"], m["max_candidates_from_single_repo"],
+                    m["dominant_repo"], m["dominant_repo_share"],
+                )
+
         return ScanResult(
             qualified=qualified_entries,
             total_candidates=stats["candidates"],
@@ -713,6 +749,7 @@ class Scanner:
             qualified_count=len(qualified_entries),
             gatekept_count=0,
             suspected_review=self._suspected_review,
+            track_metrics=track_metrics,
         )
 
     def _flush_ai_queue(self, qualified_entries: List[TargetEntry], stats: dict, force: bool = False) -> None:
@@ -796,6 +833,11 @@ class Scanner:
                         reasoning=verdict.reasoning or verdict.roi_summary,
                         evidences=verdict.evidences,
                         evaluated_at=datetime.now(timezone.utc).isoformat(),
+                        payout_platform=verdict.payout_platform,
+                        amount=verdict.funding_scale,
+                        evidence_url=verdict.evidence_url or strongest_evidence_url(verdict.evidences),
+                        suggested_rule=verdict.suggested_rule or "contributor-bounty",
+                        roi_summary=verdict.roi_summary,
                     )
                     self._apply_track_outcomes(source_candidate, {TRACK_PAID_REPO: outcome})
 
@@ -878,6 +920,56 @@ class Scanner:
         except ValueError:
             return candidate.target_url or candidate.repo_url
 
+    # ── Phase 5: per-track yield metrics (diagnostic only) ─────────────────
+
+    def _record_track_discovery(self, candidate: Candidate, track: str) -> None:
+        data = self._track_discovery.setdefault(
+            track, {"targets": set(), "repos": Counter()})
+        data["targets"].add(self._entry_identity(candidate))
+        data["repos"][candidate_repo_identity(candidate)] += 1
+
+    def _build_track_metrics(self) -> Dict[str, Dict[str, Any]]:
+        """Deterministic per-track discovery/yield counters."""
+        metrics: Dict[str, Dict[str, Any]] = {}
+        for track, data in self._track_discovery.items():
+            targets = data["targets"]
+            repos = data["repos"]
+            statuses: Counter = Counter()
+            qualified = 0
+            for cid in targets:
+                entry = self._canonical_entries.get(cid)
+                if entry is None:
+                    continue
+                outcome = entry.track_outcomes.get(track)
+                if outcome is None:
+                    continue
+                statuses[outcome.verification_status] += 1
+                if is_qualifying_money_outcome(outcome):
+                    qualified += 1
+            unique_targets = len(targets)
+            discovered = sum(repos.values())
+            entry_metrics: Dict[str, Any] = {
+                "discovered": discovered,
+                "unique_targets": unique_targets,
+                "unique_repositories": len(repos),
+                "verified": statuses.get(VERIFICATION_VERIFIED, 0),
+                "suspected": statuses.get(VERIFICATION_SUSPECTED, 0),
+                "none": statuses.get(VERIFICATION_NONE, 0),
+                "qualified": qualified,
+                "verified_ratio": round(statuses.get(VERIFICATION_VERIFIED, 0) / unique_targets, 3) if unique_targets else 0.0,
+                "qualified_ratio": round(qualified / unique_targets, 3) if unique_targets else 0.0,
+            }
+            if track == TRACK_PAID_ISSUE:
+                top = repos.most_common(1)
+                entry_metrics["unique_issue_repositories"] = len(repos)
+                entry_metrics["max_candidates_from_single_repo"] = top[0][1] if top else 0
+                entry_metrics["dominant_repo"] = top[0][0] if top else ""
+                entry_metrics["dominant_repo_share"] = (
+                    round(top[0][1] / discovered, 3) if top and discovered else 0.0
+                )
+            metrics[track] = entry_metrics
+        return metrics
+
     def _base_entry(self, candidate: Candidate) -> TargetEntry:
         if candidate.candidate_kind == CandidateKind.ISSUE:
             return self._create_issue_target_entry(candidate)
@@ -898,6 +990,8 @@ class Scanner:
         base = existing if existing is not None else self._base_entry(candidate)
         merged_outcomes = merge_track_outcome_maps(base.track_outcomes, outcomes)
         aggregate = aggregate_track_outcomes(merged_outcomes)
+        # Phase 5: money output truth comes from the qualifying outcomes only.
+        aggregate.update(aggregate_money_metadata(merged_outcomes))
         entry = base.model_copy(update={**aggregate, "track_outcomes": merged_outcomes})
         self._canonical_entries[key] = entry
         self._refresh_output_lists()
@@ -972,6 +1066,8 @@ class Scanner:
             reasoning=result.reasoning,
             evidences=result.evidences,
             evaluated_at=datetime.now(timezone.utc).isoformat(),
+            suggested_rule=result.suggested_rule,
+            roi_summary=result.roi_summary,
         )
         self._log_track_outcome("friendly repo", canonical, outcome)
 
@@ -1013,6 +1109,11 @@ class Scanner:
             reasoning=result.reasoning,
             evidences=result.evidences,
             evaluated_at=datetime.now(timezone.utc).isoformat(),
+            payout_platform=result.payout_platform,
+            amount="unknown",   # deterministic extraction only; never invented
+            evidence_url=strongest_evidence_url(result.evidences) or candidate.repo_url or "",
+            suggested_rule="security-bounty",
+            roi_summary=result.roi_summary,
         )
         self._log_track_outcome("security", canonical, outcome)
         if qualified_entries is not None:
@@ -1053,6 +1154,11 @@ class Scanner:
             reasoning=result.reasoning,
             evidences=result.evidences,
             evaluated_at=datetime.now(timezone.utc).isoformat(),
+            payout_platform=result.payout_platform,
+            amount="unknown",   # deterministic extraction only; never invented
+            evidence_url=strongest_evidence_url(result.evidences) or candidate.repo_url or "",
+            suggested_rule="developer-grant",
+            roi_summary=result.roi_summary,
         )
         self._log_track_outcome("grant", canonical, outcome)
         if qualified_entries is not None:
@@ -1060,7 +1166,11 @@ class Scanner:
         return outcome
 
     def _create_repo_target_entry(self, candidate: Candidate) -> TargetEntry:
-        """Repo-only base TargetEntry (no dummy issue data, no track verdict)."""
+        """Repo-only NEUTRAL base TargetEntry.
+
+        Money metadata (rule/amount/platform/evidence/reasoning) is supplied by the
+        qualifying TrackOutcome aggregate, never assumed here.
+        """
         return TargetEntry(
             entry_type="repo",
             repo_url=candidate.repo_url or "",
@@ -1068,7 +1178,7 @@ class Scanner:
             canonical_id=self._entry_identity(candidate),
             language=candidate.language or "unknown",
             issue_info={},
-            rule="friendly-contribution",
+            rule="",
             status="PENDING",
             stars=candidate.activity.stars,
             bounty_amount="unknown",
@@ -1082,7 +1192,7 @@ class Scanner:
             opportunity_types=[],
             evidences=candidate.evidences,
             requires_deep_review=False,
-            is_confirmed_paid=False,   # reputation goal: never faked payment
+            is_confirmed_paid=False,
             legitimacy_score=0,
             reasoning="",
         )
@@ -1181,7 +1291,7 @@ class Scanner:
         )
 
         outcome = TrackOutcome(
-            track="paid_issue",
+            track=TRACK_PAID_ISSUE,
             verification_status=result.verification_status,
             opportunity_types=result.opportunity_types,
             is_confirmed_paid=result.is_confirmed_paid,
@@ -1191,6 +1301,11 @@ class Scanner:
             reasoning=result.reasoning,
             evidences=result.evidences,
             evaluated_at=datetime.now(timezone.utc).isoformat(),
+            payout_platform=result.payout_platform,
+            amount=result.funding_scale,
+            evidence_url=candidate.issue_url or strongest_evidence_url(result.evidences) or "",
+            suggested_rule="issue-bounty",
+            roi_summary=result.roi_summary,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

@@ -1302,9 +1302,16 @@ TRACK_GOALS: Dict[str, TrackGoal] = {
 MONEY_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.MONEY)
 REPUTATION_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.REPUTATION)
 
-# Phase 4: ACTIVE production money tracks (single source of truth).
+# Phase 4/5: ACTIVE production money tracks (explicit — a future MONEY track is
+# NOT production-active until it is added here).
 # `friendly_repo` is intentionally NOT active/production (reputation only).
-ACTIVE_MONEY_TRACKS = MONEY_TRACK_NAMES
+PRODUCTION_MONEY_TRACKS = frozenset({
+    TRACK_PAID_REPO,
+    TRACK_PAID_ISSUE,
+    TRACK_SECURITY,
+    TRACK_GRANT,
+})
+ACTIVE_MONEY_TRACKS = PRODUCTION_MONEY_TRACKS
 
 # Backwards-compatible aliases (Phase 3C.1 names).
 PAID_TRACK_NAMES = frozenset({TRACK_PAID_REPO, TRACK_PAID_ISSUE})
@@ -1330,13 +1337,25 @@ class TrackOutcome(BaseModel):
     reasoning: str = ""
     evidences: List[Evidence] = Field(default_factory=list)
     evaluated_at: str = ""
+    # Phase 5: normalized money metadata (backward compatible defaults; legacy
+    # serialized outcomes without these keys still load).
+    payout_platform: str = "unknown"
+    amount: str = "unknown"
+    evidence_url: str = ""
+    suggested_rule: str = ""
+    roi_summary: str = ""
+
+
+def _known(value: str) -> int:
+    return 1 if value and value != "unknown" else 0
 
 
 def _outcome_merge_key(outcome: TrackOutcome) -> tuple:
     """Total order for same-track merging, so merge(A,B) == merge(B,A).
 
-    Newest evaluation wins; equal timestamps fall back to status rank, then to a
-    deterministic serialization as the final tie-break (never insertion order).
+    Newest evaluation wins; at equal timestamps a stronger/more informative
+    outcome wins (status, then known metadata before unknown), with the
+    serialized form as the final deterministic tie-break — never insertion order.
     """
     return (
         outcome.evaluated_at or "",
@@ -1345,6 +1364,11 @@ def _outcome_merge_key(outcome: TrackOutcome) -> tuple:
         outcome.legitimacy_score,
         outcome.friendliness_score,
         len(outcome.evidences),
+        # Phase 5: known money metadata must never be replaced by "unknown".
+        _known(outcome.payout_platform),
+        _known(outcome.amount),
+        1 if outcome.evidence_url else 0,
+        1 if outcome.suggested_rule else 0,
         outcome.model_dump_json(),
     )
 
@@ -1464,13 +1488,16 @@ def is_negative_authoritative_for_track(evidence: Evidence, track: str) -> bool:
 
 
 def verify_money_track_outcome(outcome: TrackOutcome) -> bool:
-    """Phase 4: FINAL zero-trust money authority gate for one track outcome.
+    """Phase 4/5: FINAL zero-trust money authority gate for one track outcome.
 
-    Requires: MONEY goal, VERIFIED, confirmed payment, a payable opportunity
-    type, the money legitimacy threshold, at least one authoritative positive
-    evidence at sufficient confidence, and no authoritative negative for the
-    track. Track-specific verifiers still run first — this never replaces them.
+    Requires: a track that is EXPLICITLY production-active (a future MONEY track
+    is not activated by its goal alone), MONEY goal, VERIFIED, confirmed payment,
+    a payable opportunity type, the money legitimacy threshold, at least one
+    authoritative positive evidence at sufficient confidence, and no
+    authoritative negative for the track. Track verifiers still run first.
     """
+    if outcome.track not in PRODUCTION_MONEY_TRACKS:
+        return False
     if TRACK_GOALS.get(outcome.track) != TrackGoal.MONEY:
         return False
     if outcome.verification_status != VERIFICATION_VERIFIED:
@@ -1492,6 +1519,96 @@ def verify_money_track_outcome(outcome: TrackOutcome) -> bool:
     if any(is_negative_authoritative_for_track(e, outcome.track) for e in outcome.evidences):
         return False
     return True
+
+
+# Default rule per money track (used when a track supplies no suggested_rule).
+MONEY_TRACK_RULES: Dict[str, str] = {
+    TRACK_PAID_REPO: "contributor-bounty",
+    TRACK_PAID_ISSUE: "issue-bounty",
+    TRACK_SECURITY: "security-bounty",
+    TRACK_GRANT: "developer-grant",
+}
+
+
+def strongest_evidence_url(evidences: List[Evidence], require_paid_claim: bool = True) -> str:
+    """Deterministic strongest evidence URL (strength, confidence, then URL)."""
+    best_url = ""
+    best_key: Optional[tuple] = None
+    for e in evidences:
+        if require_paid_claim and not e.supports_paid_claim:
+            continue
+        if not e.source_url:
+            continue
+        rank = EVIDENCE_AUTHORITY_RANK.get(
+            e.evidence_strength.value if hasattr(e.evidence_strength, "value") else str(e.evidence_strength), 0
+        )
+        key = (rank, e.confidence, e.source_url)
+        if best_key is None or key > best_key:
+            best_url, best_key = e.source_url, key
+    return best_url
+
+
+def candidate_repo_identity(candidate: Candidate) -> str:
+    """Repository identity of a candidate (issues group under their parent repo)."""
+    if candidate.repo_node_id:
+        return f"github:repo:{candidate.repo_node_id}"
+    return f"repo:{candidate.repo_name_with_owner or candidate.repo_url}"
+
+
+def aggregate_money_metadata(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any]:
+    """Phase 5: canonical TargetEntry money fields derived from QUALIFYING money
+    outcomes only. Order-independent (tracks processed in sorted order).
+
+    Known values are never overwritten by `unknown`; amounts from different
+    tracks are never summed.
+    """
+    qualifying = sorted(
+        (o for o in outcomes.values() if verify_money_track_outcome(o)),
+        key=lambda o: o.track,
+    )
+    if not qualifying:
+        return {}
+
+    rules: List[str] = []
+    for o in qualifying:
+        rule = o.suggested_rule or MONEY_TRACK_RULES.get(o.track, "")
+        if rule and rule not in rules:
+            rules.append(rule)
+
+    platforms: List[str] = []
+    for o in qualifying:
+        p = (o.payout_platform or "").strip()
+        if p and p != "unknown" and p not in platforms:
+            platforms.append(p)
+
+    amounts: List[str] = []
+    for o in qualifying:
+        a = (o.amount or "").strip()
+        if a and a != "unknown" and a not in amounts:
+            amounts.append(a)
+
+    # Strongest evidence URL across outcomes; prefer an outcome that carries one.
+    url_scores: List[tuple] = []
+    for o in qualifying:
+        url = o.evidence_url or strongest_evidence_url(o.evidences)
+        if url:
+            strength = max(
+                [EVIDENCE_AUTHORITY_RANK.get(
+                    e.evidence_strength.value if hasattr(e.evidence_strength, "value") else str(e.evidence_strength), 0)
+                 for e in o.evidences if e.supports_paid_claim] or [0]
+            )
+            url_scores.append((strength, url, o.track))
+    evidence_url = max(url_scores)[1] if url_scores else ""
+
+    roi_summary = next((o.roi_summary for o in qualifying if o.roi_summary), "")
+
+    return {
+        "rule": rules[0] if len(rules) == 1 else "+".join(rules),
+        "payout_platform": ", ".join(platforms) if platforms else "unknown",
+        "bounty_amount": ", ".join(amounts) if amounts else "unknown",
+        "evidence_url": evidence_url,
+        "roi_summary": roi_summary,
+    }
 
 
 def is_qualifying_money_outcome(outcome: TrackOutcome) -> bool:
@@ -1818,4 +1935,6 @@ class ScanResult(BaseModel):
     session_language: str = ""
     star_band: str = ""
     suspected_review: List[TargetEntry] = Field(default_factory=list)
+    # Phase 5: lightweight per-track yield metrics (diagnostic, no analytics subsystem).
+    track_metrics: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 

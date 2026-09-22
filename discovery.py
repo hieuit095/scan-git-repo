@@ -39,6 +39,7 @@ from models import (
     OpportunitySignals,
     ActivityMetrics,
     VERIFICATION_SUSPECTED,
+    candidate_repo_identity,
 )
 from github_client import GitHubClient
 from paid_issues import (
@@ -572,6 +573,39 @@ class NullIssueDiscoveryChannel:
             )
             results.append(c_copy)
         return DiscoveryBatch(candidates=results, total_found=len(results))
+
+
+# ── Phase 5: diversity-aware candidate ordering ───────────────────────────────
+
+def diversify_by_repo(candidates: List[Candidate]) -> List[Candidate]:
+    """Round-robin candidates by repository identity (fair bounded windows).
+
+    Deterministic: repositories keep first-seen order; within a repository the
+    discovered order is preserved. NOTHING is dropped — the same candidates come
+    out, reordered so one high-volume repo cannot monopolize the head of a
+    bounded processing window.
+
+    [A1 A2 A3 A4 B1 C1 C2] -> [A1 B1 C1 A2 C2 A3 A4]
+    """
+    buckets: Dict[str, List[Candidate]] = {}
+    for cand in candidates:
+        try:
+            key = candidate_repo_identity(cand)
+        except ValueError:
+            key = cand.repo_url or cand.canonical_id
+        buckets.setdefault(key, []).append(cand)
+
+    ordered: List[Candidate] = []
+    round_index = 0
+    while True:
+        added = False
+        for bucket in buckets.values():
+            if round_index < len(bucket):
+                ordered.append(bucket[round_index])
+                added = True
+        if not added:
+            return ordered
+        round_index += 1
 
 
 # ── Task 10: Extracted History Skip Decision Helper ───────────────────────────
