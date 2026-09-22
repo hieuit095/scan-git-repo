@@ -71,6 +71,7 @@ query SearchMacroRepos($queryString: String!, $first: Int!, $after: String) {
     }
     nodes {
       ... on Repository {
+        id
         url
         nameWithOwner
         description
@@ -459,6 +460,7 @@ class GitHubClient:
                     md = MacroTargetData(
                         repo_url=node.get("url", ""),
                         repo_name_with_owner=node.get("nameWithOwner", ""),
+                        repo_node_id=node.get("id"),
                         description=node.get("description") or "",
                         readme=readme_text,
                         language=lang_obj.get("name", "unknown") if lang_obj else "unknown",

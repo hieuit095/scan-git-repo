@@ -26,6 +26,7 @@ from ai_orchestrator import AIOrchestrator
 from discovery import (
     DiscoveryChannel,
     DiscoveryContext,
+    DiscoveryCoverageState,
     CandidateUnion,
     MacroRepositoryDiscoveryChannel,
     should_skip_candidate,
@@ -34,6 +35,8 @@ from discovery import (
 from models import (
     Candidate,
     CandidateKind,
+    EvidenceType,
+    PAID_EVIDENCE_ALLOWLIST,
     MacroTargetData,
     AIVerdict,
     ScanConfig,
@@ -309,6 +312,10 @@ class Scanner:
         state_path = Path(self._config.output_dir) / ".scan_state.json"
         self.sharder = SearchSpaceSharder(self._config, state_path)
 
+        # Phase 3A.1 Task 8: Discovery coverage persistence
+        self._coverage_path = Path(self._config.output_dir) / ".discovery_coverage.json"
+        self.coverage_state = DiscoveryCoverageState.load_from_file(self._coverage_path)
+
         # Pending AI targets — macro ecosystems only
         self._ai_pending_queue: List[MacroTargetData] = []
         self._ai_pending_tokens: int = 0
@@ -395,8 +402,10 @@ class Scanner:
         iteration = 0
 
         try:
-            self._github = GitHubClient(self._config)
-            self.ai_orchestrator = AIOrchestrator(self._config)
+            if not getattr(self, "_github", None):
+                self._github = GitHubClient(self._config)
+            if not getattr(self, "ai_orchestrator", None):
+                self.ai_orchestrator = AIOrchestrator(self._config)
 
             while (
                 self._config.continuous_mode or len(qualified_entries) < self._config.min_qualified_repos
@@ -419,21 +428,38 @@ class Scanner:
                     lang, star_min, star_max,
                 )
 
-                # ── Phase 1: Candidate-Native Multi-Channel Discovery (Task 1 & 8) ───
-                context = DiscoveryContext(
-                    channel_name="macro_repository",
-                    query_family="ecosystem_shards",
-                    language=lang,
-                    star_min=star_min,
-                    star_max=star_max,
-                    date_start=date_start,
-                    date_end=date_end,
-                )
+                # ── Phase 1: Candidate-Native Multi-Channel Discovery (Phase 3A.1 Tasks 7, 8, 9) ───
                 discovered_candidates: List[Candidate] = []
+                macro_total_found = 0
+
                 for channel in self.discovery_channels:
+                    # Phase 3A.1 Task 7: Build distinct context per channel using its own name and query_family
+                    context = DiscoveryContext(
+                        channel_name=channel.name,
+                        query_family=channel.query_family,
+                        language=lang,
+                        star_min=star_min,
+                        star_max=star_max,
+                        date_start=date_start,
+                        date_end=date_end,
+                    )
                     try:
                         cands = channel.discover(context)
                         discovered_candidates.extend(cands)
+                        channel_found = len(cands)
+
+                        # Phase 3A.1 Task 9: Track macro repository total separately
+                        if channel.name == "macro_repository":
+                            macro_total_found += channel_found
+
+                        # Phase 3A.1 Task 8: Record and atomically persist discovery coverage
+                        self.coverage_state.record_progress(
+                            context=context,
+                            total_found=channel_found,
+                            end_cursor=getattr(context, "cursor", None),
+                        )
+                        self.coverage_state.save_to_file(self._coverage_path)
+
                     except GitHubClientError as exc:
                         logger.error("Discovery channel '%s' failed: %s", getattr(channel, "name", "unknown"), exc)
                         if iteration == 1:
@@ -441,9 +467,8 @@ class Scanner:
                         else:
                             break
 
-                total_found = len(discovered_candidates)
-                # Commit progress
-                self.sharder.commit_and_advance(total_found)
+                # Phase 3A.1 Task 9: SearchSpaceSharder advances using ONLY macro repository count
+                self.sharder.commit_and_advance(macro_total_found)
 
                 # ── Deduplication + Provenance Merge (Task 3, 5 & 10) ──────────
                 candidate_union = CandidateUnion()
@@ -493,14 +518,18 @@ class Scanner:
                     logger.info("All candidates rejected by hard filters. Next iteration.")
                     continue
 
-                # ── Phase 3: Token-Aware Batching & AI Due Diligence (Task 9 Adapter) ───
+                # ── Phase 3: Candidate Routing & AI Due Diligence (Phase 3A.1 Tasks 3, 4 & 5) ───
                 for cand in filtered_candidates:
-                    # Transitional adapter: Convert repository Candidate to MacroTargetData for batch AI
-                    # Note: Issue candidates are not routed to MacroTargetData (Task 12)
-                    macro = cand.to_macro_target()
-                    tokens = macro.estimate_tokens()
-                    self._ai_pending_queue.append(macro)
-                    self._ai_pending_tokens += tokens
+                    if cand.candidate_kind == CandidateKind.REPO:
+                        self._route_repository_candidate(cand)
+                    elif cand.candidate_kind == CandidateKind.ISSUE:
+                        self._route_issue_candidate(cand, qualified_entries, stats)
+                    else:
+                        logger.warning(
+                            "Unknown candidate kind '%s' for [%s]. Failing closed.",
+                            cand.candidate_kind,
+                            cand.canonical_id,
+                        )
 
                 # SAFETY CATCH #3: Prevent AI Queue Stagnation
                 # With fewer targets (macro-only), ensure periodic flush is aggressive enough.
@@ -647,6 +676,148 @@ class Scanner:
 
                 if not self._config.dry_run:
                     self._safe_write_sink()
+
+    def _route_repository_candidate(self, candidate: Candidate) -> None:
+        """
+        Phase 3A.1 Task 4: Transitional adapter routing repository Candidate to
+        MacroTargetData for legacy token-aware batching and AIOrchestrator pipeline.
+        This is the ONLY allowed Candidate -> MacroTargetData compatibility path.
+        """
+        macro = candidate.to_macro_target()
+        tokens = macro.estimate_tokens()
+        self._ai_pending_queue.append(macro)
+        self._ai_pending_tokens += tokens
+
+    def _create_issue_target_entry(
+        self,
+        candidate: Candidate,
+        verdict: Optional[AIVerdict] = None,
+    ) -> TargetEntry:
+        """Helper to create TargetEntry for issue-native candidates."""
+        issue_info = {
+            "number": candidate.issue_number if candidate.issue_number is not None else 0,
+            "title": candidate.issue_title or "",
+            "body": (candidate.body_content or "")[:1000],
+        }
+        status = verdict.verification_status if verdict else VERIFICATION_SUSPECTED
+        review = verdict.requires_deep_review if verdict else True
+        paid = verdict.is_confirmed_paid if verdict else False
+        payout = candidate.signals.payout_platform or (verdict.payout_platform if verdict else "unknown")
+        bounty = candidate.signals.bounty_amount or (verdict.funding_scale if verdict else "unknown")
+
+        return TargetEntry(
+            entry_type="issue",
+            repo_url=candidate.repo_url or "",
+            target=candidate.target_url,
+            language=candidate.language or "unknown",
+            issue_info=issue_info,
+            rule=verdict.suggested_rule if verdict else "issue-bounty",
+            verification_status=status,
+            status="PENDING",
+            stars=candidate.activity.stars,
+            bounty_amount=bounty,
+            payout_platform=payout,
+            evidence_url=candidate.issue_url or (verdict.evidence_url if verdict else ""),
+            repo_fund_status="Funded" if candidate.signals.has_active_issue_bounty else "unknown",
+            priority_score=verdict.priority_score if verdict else "Review Required",
+            roi_summary=verdict.roi_summary if verdict else f"Candidate issue #{candidate.issue_number}: requires deep review",
+            friendliness_score=verdict.friendliness_score if verdict else 0,
+            ai_policy=candidate.signals.ai_policy or "Neutral",
+            diamond_target=verdict.diamond_target if verdict else False,
+            scanned_at=datetime.now(timezone.utc).isoformat(),
+            opportunity_types=candidate.opportunity_types,
+            evidences=candidate.evidences,
+            requires_deep_review=review,
+            is_confirmed_paid=paid,
+            legitimacy_score=verdict.legitimacy_score if verdict else 5,
+            reasoning=verdict.reasoning if verdict else "Candidate-native issue evaluation: routed to suspected review",
+        )
+
+    def _route_issue_candidate(
+        self,
+        candidate: Candidate,
+        qualified_entries: Optional[List[TargetEntry]] = None,
+        stats: Optional[dict] = None,
+    ) -> None:
+        """
+        Phase 3A.1 Task 5: Candidate-native issue routing.
+        Never converts CandidateKind.ISSUE to MacroTargetData.
+        Applies zero-trust deterministic verification or safe fail-closed SUSPECTED review routing.
+        """
+        if candidate.candidate_kind != CandidateKind.ISSUE:
+            raise ValueError(f"Expected CandidateKind.ISSUE, got {candidate.candidate_kind}")
+
+        if stats is not None:
+            stats["analyzed"] = stats.get("analyzed", 0) + 1
+
+        # Check for negative policies / disqualifications
+        has_negative = any(
+            e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
+            for e in candidate.evidences
+        ) or candidate.signals.is_discontinued or candidate.signals.is_closed_prs
+
+        # Check for deterministic positive paid evidence from allowlist
+        valid_paid_evidences = [
+            e for e in candidate.evidences
+            if e.evidence_type in PAID_EVIDENCE_ALLOWLIST
+            and e.supports_paid_claim
+            and e.confidence >= 0.70
+        ]
+
+        if has_negative:
+            verification_status = VERIFICATION_UNVERIFIED
+            requires_deep_review = False
+            is_confirmed_paid = False
+            reason = "Disqualified by negative policy or closed/discontinued status"
+        elif valid_paid_evidences and not candidate.signals.has_project_funding_only:
+            verification_status = VERIFICATION_VERIFIED
+            requires_deep_review = False
+            is_confirmed_paid = True
+            reason = f"Deterministic paid issue evidence confirmed: {valid_paid_evidences[0].extracted_claim}"
+        else:
+            verification_status = VERIFICATION_SUSPECTED
+            requires_deep_review = True
+            is_confirmed_paid = False
+            reason = "Issue candidate requires deep review; failing closed to safe SUSPECTED"
+
+        # Record in scanned history using canonical target URL
+        self._record_scanned_target(
+            candidate.target_url,
+            candidate.activity.updated_at or "",
+            verification_status=verification_status,
+            requires_deep_review=requires_deep_review,
+        )
+
+        dummy_verdict = AIVerdict(
+            target_url=candidate.target_url,
+            entry_type="issue",
+            verification_status=verification_status,
+            requires_deep_review=requires_deep_review,
+            is_confirmed_paid=is_confirmed_paid,
+            priority_score="High Priority" if is_confirmed_paid else "Review Required",
+            roi_summary=reason,
+            reasoning=reason,
+            payout_platform=candidate.signals.payout_platform or "unknown",
+            funding_scale=candidate.signals.bounty_amount or "unknown",
+            evidence_url=candidate.issue_url or "",
+            legitimacy_score=8 if is_confirmed_paid else 5,
+        )
+
+        entry = self._create_issue_target_entry(candidate, dummy_verdict)
+
+        if is_confirmed_paid:
+            if qualified_entries is not None:
+                qualified_entries.append(entry)
+            self._target_results.append(entry)
+            logger.info("✅ [CONFIRMED PAID ISSUE]: %s | Proof: %s", candidate.canonical_id, entry.evidence_url)
+        elif verification_status == VERIFICATION_SUSPECTED or requires_deep_review:
+            self._suspected_review.append(entry)
+            logger.info("🔍 [ISSUE SUSPECTED REVIEW]: %s | Reason: %s", candidate.canonical_id, reason)
+        else:
+            logger.info("🗑️ [DISCARDED ISSUE]: %s | Reason: %s", candidate.canonical_id, reason)
+
+        if not self._config.dry_run and is_confirmed_paid:
+            self._safe_write_sink()
 
     def _create_target_entry(self, macro, verdict) -> TargetEntry:
         return TargetEntry(

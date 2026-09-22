@@ -345,6 +345,20 @@ class EvidenceStrength(str, Enum):
     PLATFORM_CONFIRMED = "platform_confirmed"
 
 
+EVIDENCE_AUTHORITY_RANK: Dict[str, int] = {
+    EvidenceStrength.NONE.value: 0,
+    EvidenceStrength.WEAK.value: 1,
+    EvidenceStrength.FIRST_PARTY.value: 2,
+    EvidenceStrength.AUTHORIZED.value: 3,
+    EvidenceStrength.PLATFORM_CONFIRMED.value: 4,
+    "none": 0,
+    "weak": 1,
+    "first_party": 2,
+    "authorized": 3,
+    "platform_confirmed": 4,
+}
+
+
 PAID_EVIDENCE_ALLOWLIST = {
     EvidenceType.BOUNTY_COMMAND.value,
     EvidenceType.EXPLICIT_REWARD.value,
@@ -690,18 +704,27 @@ class Candidate(BaseModel):
         Phase 3A Task 3: Stable canonical identity.
         Format:
           issue:
-            github:issue:<issue_node_id>
-            or issue:<owner>/<repo>#<issue_number>
+            1. github:issue:<issue_node_id>
+            2. issue:<owner>/<repo>#<issue_number> (when issue_number is positive)
+            3. issue-url:<normalized URL> (when issue_url is present)
+            otherwise: raises ValueError (fails closed, never collapses to #0)
           repo:
-            github:repo:<repo_node_id>
-            or repo:<owner>/<repo>
+            1. github:repo:<repo_node_id>
+            2. repo:<owner>/<repo>
         """
         if self.candidate_kind == CandidateKind.ISSUE:
             if self.issue_node_id:
                 return f"github:issue:{self.issue_node_id}"
-            repo_part = self.repo_name_with_owner or "unknown"
-            num = self.issue_number if self.issue_number is not None else 0
-            return f"issue:{repo_part}#{num}"
+            if self.issue_number is not None and self.issue_number > 0:
+                repo_part = self.repo_name_with_owner or "unknown"
+                return f"issue:{repo_part}#{self.issue_number}"
+            if self.issue_url and self.issue_url.strip():
+                norm_url = self.issue_url.strip().lower().rstrip("/")
+                return f"issue-url:{norm_url}"
+            raise ValueError(
+                f"CandidateKind.ISSUE requires at least one stable issue locator "
+                f"(issue_node_id, positive issue_number, or issue_url). None provided for '{self.repo_name_with_owner}'."
+            )
         else:
             if self.repo_node_id:
                 return f"github:repo:{self.repo_node_id}"

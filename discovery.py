@@ -13,11 +13,12 @@ Provides:
   - Candidate prefiltering (isolating repo hard filters from issue candidates)
 """
 
-from __future__ import annotations
-
+import json
 import logging
+import os
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple, runtime_checkable
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +27,8 @@ from models import (
     CandidateKind,
     DiscoveryProvenance,
     Evidence,
+    EvidenceStrength,
+    EVIDENCE_AUTHORITY_RANK,
     MacroTargetData,
     OpportunityType,
     OpportunitySignals,
@@ -54,6 +57,45 @@ class DiscoveryContext(BaseModel):
     page: int = Field(default=1, description="Page number")
 
 
+# ── Timestamp Comparison Helper (Phase 3A.1 Task 12) ───────────────────────────
+
+def select_newest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optional[str]:
+    """
+    Select the most recent valid ISO timestamp between two timestamp strings (Task 12).
+    Safely handles None, empty strings, timezone offsets, and malformed strings.
+    If one is valid and the other invalid/missing, the valid one wins.
+    If both are invalid, returns the first non-empty string or None.
+    """
+    def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
+        if not ts or not isinstance(ts, str) or not ts.strip():
+            return None
+        clean = ts.strip()
+        try:
+            return datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                dt = datetime.strptime(clean, "%Y-%m-%d")
+                return dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+
+    dt1 = _parse_iso(ts1)
+    dt2 = _parse_iso(ts2)
+
+    if dt1 is not None and dt2 is not None:
+        if dt1.tzinfo is None and dt2.tzinfo is not None:
+            dt1 = dt1.replace(tzinfo=timezone.utc)
+        elif dt2.tzinfo is None and dt1.tzinfo is not None:
+            dt2 = dt2.replace(tzinfo=timezone.utc)
+        return ts1 if dt1 >= dt2 else ts2
+    elif dt1 is not None:
+        return ts1
+    elif dt2 is not None:
+        return ts2
+    else:
+        return ts1 or ts2 or None
+
+
 # ── Task 1: Discovery Channel Contract ────────────────────────────────────────
 
 @runtime_checkable
@@ -63,6 +105,7 @@ class DiscoveryChannel(Protocol):
     Every channel produces Candidate objects, never legacy MacroTargetData.
     """
     name: str
+    query_family: str
 
     def discover(self, context: DiscoveryContext) -> List[Candidate]:
         ...
@@ -95,6 +138,7 @@ class DiscoveryCoverageState(BaseModel):
         key = self.make_shard_key(context)
         self.coverage_shards[key] = {
             "channel": context.channel_name,
+            "channel_name": context.channel_name,
             "query_family": context.query_family,
             "language": context.language,
             "star_min": context.star_min,
@@ -109,6 +153,30 @@ class DiscoveryCoverageState(BaseModel):
     def is_covered(self, context: DiscoveryContext) -> bool:
         key = self.make_shard_key(context)
         return key in self.coverage_shards
+
+    def save_to_file(self, file_path: Union[Path, str]) -> None:
+        """Atomically persist coverage state via tempfile rename (Phase 3A.1 Task 8)."""
+        p = Path(file_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = p.with_suffix(f".tmp.{os.getpid()}")
+        payload = self.model_dump_json(indent=2)
+        with open(temp_file, "w", encoding="utf-8") as f:
+            f.write(payload)
+        temp_file.replace(p)
+
+    @classmethod
+    def load_from_file(cls, file_path: Union[Path, str]) -> DiscoveryCoverageState:
+        """Load coverage state from disk (Phase 3A.1 Task 8)."""
+        p = Path(file_path)
+        if not p.exists():
+            return cls()
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return cls.model_validate(data)
+        except Exception as e:
+            logger.warning("Failed to load discovery coverage from %s (%s); starting fresh", p, e)
+            return cls()
 
 
 # ── Task 5: Candidate Union & Deterministic Merge Logic ────────────────────────
@@ -167,8 +235,11 @@ class CandidateUnion:
         merged_provenance = list(provenance_map.values())
 
         # 2. Merge Evidences: unique by (evidence_type, source_kind, source_url, extracted_claim)
-        # If identical source+claim, preserve the one with higher confidence/authority.
-        # If claims differ, preserve both.
+        # Phase 3A.1 Task 13: Deterministic authority rank ordering:
+        # 1. Stronger authority (PLATFORM_CONFIRMED=4, AUTHORIZED=3, FIRST_PARTY=2, WEAK=1, NONE=0)
+        # 2. supports_paid_claim flag
+        # 3. Confidence score
+        # Prevents WEAK / 0.99 from replacing AUTHORIZED / 0.90 on collision.
         evidence_map: Dict[Tuple[str, str, Optional[str], str], Evidence] = {}
         for e in c1.evidences + c2.evidences:
             ekey = (e.evidence_type, e.source_kind, e.source_url, e.extracted_claim)
@@ -176,8 +247,15 @@ class CandidateUnion:
                 evidence_map[ekey] = e
             else:
                 existing_e = evidence_map[ekey]
-                # Compare strength and confidence
-                if (e.confidence, e.supports_paid_claim) > (existing_e.confidence, existing_e.supports_paid_claim):
+                e_rank = EVIDENCE_AUTHORITY_RANK.get(
+                    e.evidence_strength.value if hasattr(e.evidence_strength, "value") else str(e.evidence_strength), 0
+                )
+                ex_rank = EVIDENCE_AUTHORITY_RANK.get(
+                    existing_e.evidence_strength.value if hasattr(existing_e.evidence_strength, "value") else str(existing_e.evidence_strength), 0
+                )
+                e_score = (e_rank, 1 if e.supports_paid_claim else 0, e.confidence)
+                ex_score = (ex_rank, 1 if existing_e.supports_paid_claim else 0, existing_e.confidence)
+                if e_score > ex_score:
                     evidence_map[ekey] = e
 
         merged_evidences = list(evidence_map.values())
@@ -195,14 +273,17 @@ class CandidateUnion:
             has_active_issue_bounty=s1.has_active_issue_bounty or s2.has_active_issue_bounty,
             has_developer_grant=s1.has_developer_grant or s2.has_developer_grant,
             is_friendly_only=s1.is_friendly_only or s2.is_friendly_only,
-            is_discontinued=s1.is_discontinued and s2.is_discontinued,
-            is_closed_prs=s1.is_closed_prs and s2.is_closed_prs,
+            # Phase 3A.1 Task 11: Negative signals must use OR semantics so that an
+            # observed negative state discovered in any channel is never erased by a
+            # default False from another channel.
+            is_discontinued=s1.is_discontinued or s2.is_discontinued,
+            is_closed_prs=s1.is_closed_prs or s2.is_closed_prs,
             payout_platform=s1.payout_platform or s2.payout_platform,
             bounty_amount=s1.bounty_amount or s2.bounty_amount,
             ai_policy=s1.ai_policy if s1.ai_policy != "Neutral" else s2.ai_policy,
         )
 
-        # 5. Merge Activity Metrics: highest counts, most recent updated_at
+        # 5. Merge Activity Metrics: highest counts, most recent updated_at (Phase 3A.1 Task 12)
         a1 = c1.activity
         a2 = c2.activity
         merged_activity = ActivityMetrics(
@@ -213,7 +294,7 @@ class CandidateUnion:
             open_issues=max(a1.open_issues, a2.open_issues),
             closed_issues=max(a1.closed_issues, a2.closed_issues),
             comments_count=max(a1.comments_count, a2.comments_count),
-            updated_at=a1.updated_at or a2.updated_at,
+            updated_at=select_newest_iso_timestamp(a1.updated_at, a2.updated_at),
         )
 
         # 6. Preserve Node IDs and Metadata
@@ -257,6 +338,7 @@ class MacroRepositoryDiscoveryChannel:
     Converts MacroTargetData into canonical Candidate domain objects with provenance.
     """
     name: str = "macro_repository"
+    query_family: str = "ecosystem_shards"
 
     def __init__(self, github_client: GitHubClient) -> None:
         self.github_client = github_client
@@ -268,12 +350,13 @@ class MacroRepositoryDiscoveryChannel:
         date_start = context.date_start or ""
         date_end = context.date_end or ""
 
+        # Phase 3A.1 Task 1: Call real GitHubClient signature
         macro_targets = self.github_client.search_macro_ecosystems(
             language=lang,
             star_min=star_min,
             star_max=star_max,
-            pushed_after=date_start,
-            pushed_before=date_end,
+            date_start=date_start,
+            date_end=date_end,
         )
 
         now_str = datetime.now(timezone.utc).isoformat()
@@ -303,6 +386,7 @@ class NullIssueDiscoveryChannel:
     and evaluation without ever passing through MacroTargetData.
     """
     name: str = "test_issue_channel"
+    query_family: str = "test_issues"
 
     def __init__(self, sample_candidates: Optional[List[Candidate]] = None) -> None:
         self.sample_candidates = sample_candidates or []
