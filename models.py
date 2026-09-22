@@ -1271,6 +1271,7 @@ class TargetEntry(BaseModel):
     entry_type: str = "repo"
     repo_url: str
     target: str = Field(default="", description="Alias for repo_url for backward compatibility")
+    canonical_id: str = Field(default="", description="Stable identity: github:issue:<node_id> / github:repo:<node_id>")
     language: str = "unknown"
     issue_info: Dict[str, Any] = Field(default_factory=dict)
     rule: str = "general-security"
@@ -1301,6 +1302,58 @@ class TargetEntry(BaseModel):
             self.target = self.repo_url
         elif self.target and not self.repo_url:
             self.repo_url = self.target
+
+
+def target_entry_identity(entry: Union[TargetEntry, Dict[str, Any]]) -> str:
+    """Phase 3B.2: primary identity for a sink record (single source of truth).
+
+    Priority:
+      1. canonical_id (github:issue:<node_id> / github:repo:<node_id> / ...)
+      2. issue entries -> target (issue URL) then repo_url
+      3. repo entries   -> repo_url then target
+    Legacy issue records (no canonical_id) stay distinct via their issue target URL.
+    Returns "" when no identity can be derived (caller must skip such records).
+    """
+    keys = target_entry_identity_keys(entry)
+    return keys[0] if keys else ""
+
+
+def target_entry_identity_keys(entry: Union[TargetEntry, Dict[str, Any]]) -> List[str]:
+    """All identity forms of a record, most-specific first (used for sink merge).
+
+    An issue's `repo_url` is deliberately NOT a matching key when an issue URL is
+    known: every issue in a repo shares it, so including it would collapse issues
+    into the repository record. This is what lets a legacy record (issue target
+    only) merge with a modern one (canonical_id + issue target) on rescan.
+    """
+    if isinstance(entry, dict):
+        get = entry.get
+    else:
+        def get(key: str, default: Any = None) -> Any:
+            return getattr(entry, key, default)
+
+    canonical = (get("canonical_id") or "").strip()
+    entry_type = (get("entry_type") or "repo").strip().lower()
+    target = (get("target") or "").strip()
+    repo_url = (get("repo_url") or "").strip()
+
+    keys: List[str] = []
+    if canonical:
+        keys.append(canonical)
+    if entry_type == "issue":
+        if target and target != repo_url:
+            keys.append(target)
+        if not keys and repo_url:
+            keys.append(repo_url)
+    else:
+        primary = repo_url or target
+        if primary:
+            keys.append(primary)
+
+    seen: Dict[str, None] = {}
+    for k in keys:
+        seen.setdefault(k, None)
+    return list(seen)
 
 
 class ScanResult(BaseModel):

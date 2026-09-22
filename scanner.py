@@ -47,6 +47,8 @@ from models import (
     VERIFICATION_SUSPECTED,
     VERIFICATION_NONE,
     finalize_verdict,
+    target_entry_identity,
+    target_entry_identity_keys,
 )
 from paid_issues import verify_paid_issue_candidate
 
@@ -733,11 +735,16 @@ class Scanner:
         paid = verdict.is_confirmed_paid if verdict else False
         payout = candidate.signals.payout_platform or (verdict.payout_platform if verdict else "unknown")
         bounty = candidate.signals.bounty_amount or (verdict.funding_scale if verdict else "unknown")
+        try:
+            canonical = candidate.canonical_id
+        except ValueError:
+            canonical = candidate.target_url
 
         return TargetEntry(
             entry_type="issue",
             repo_url=candidate.repo_url or "",
             target=candidate.target_url,
+            canonical_id=canonical,
             language=candidate.language or "unknown",
             issue_info=issue_info,
             rule=verdict.suggested_rule if verdict else "issue-bounty",
@@ -747,7 +754,8 @@ class Scanner:
             bounty_amount=bounty,
             payout_platform=payout,
             evidence_url=candidate.issue_url or (verdict.evidence_url if verdict else ""),
-            repo_fund_status="Funded" if candidate.signals.has_active_issue_bounty else "unknown",
+            # Phase 3B.2: a paid issue does NOT prove repository-level funding.
+            repo_fund_status=candidate.funding_data.repo_fund_status if candidate.funding_data else "unknown",
             priority_score=verdict.priority_score if verdict else "Review Required",
             roi_summary=verdict.roi_summary if verdict else f"Candidate issue #{candidate.issue_number}: requires deep review",
             friendliness_score=verdict.friendliness_score if verdict else 0,
@@ -832,8 +840,14 @@ class Scanner:
             self._safe_write_sink()
 
     def _create_target_entry(self, macro, verdict) -> TargetEntry:
+        # Phase 3B.2: stable repo identity for the sink (prefer GraphQL node id).
+        if getattr(macro, "repo_node_id", None):
+            canonical = f"github:repo:{macro.repo_node_id}"
+        else:
+            canonical = f"repo:{macro.repo_name_with_owner or macro.repo_url}"
         return TargetEntry(
             repo_url=macro.repo_url,
+            canonical_id=canonical,
             language=macro.language or verdict.language or "unknown",
             issue_info={
                 "number": 0,
@@ -884,17 +898,33 @@ class Scanner:
             except Exception:
                 pass
 
-        merged_dict: Dict[str, dict] = {}
-        for item in existing:
-            key = item.get("repo_url") or item.get("target")
-            if key:
-                merged_dict[key] = item
-        for item in new_data:
-            key = item.get("repo_url") or item.get("target")
-            if key:
-                merged_dict[key] = item
+        # Phase 3B.2: upsert by identity keys so multiple issues of one repo never
+        # collide, and a rescan replaces only the record it identifies.
+        merged_list: List[dict] = []
+        key_index: Dict[str, int] = {}
 
-        final_list = list(merged_dict.values())
+        def upsert(item: dict) -> None:
+            keys = target_entry_identity_keys(item)
+            if not keys:
+                return
+            for k in keys:
+                if k in key_index:
+                    pos = key_index[k]
+                    merged_list[pos] = item
+                    for k2 in keys:
+                        key_index.setdefault(k2, pos)
+                    return
+            pos = len(merged_list)
+            merged_list.append(item)
+            for k in keys:
+                key_index.setdefault(k, pos)
+
+        for item in existing:
+            upsert(item)
+        for item in new_data:
+            upsert(item)
+
+        final_list = merged_list
 
         logger.info("💾 ATTEMPTING WRITE: %s with %d items", path.name, len(final_list))
 

@@ -39,10 +39,12 @@ from models import (
 )
 from github_client import GitHubClient
 from paid_issues import (
+    ISSUE_SPECIFIC_PAID_TYPES,
     detect_bounty_amount,
     detect_platform,
     extract_issue_evidence,
     has_explicit_negative_issue_evidence,
+    is_authorized_issue_evidence,
 )
 
 logger = logging.getLogger("gitscan.discovery")
@@ -635,8 +637,14 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
             )
         ],
     )
+    # Phase 3B.2: an "active bounty" signal requires issue-specific, authorized
+    # evidence — a random user claiming a reward must not raise this flag.
     cand.signals.has_active_issue_bounty = any(
-        e.supports_paid_claim and e.confidence >= 0.70 for e in evidences
+        e.evidence_type in ISSUE_SPECIFIC_PAID_TYPES
+        and e.supports_paid_claim
+        and e.confidence >= 0.70
+        and is_authorized_issue_evidence(e)
+        for e in evidences
     )
     if title_hit or bounty_label:
         prov = cand.discovery_provenance[0]
@@ -667,7 +675,6 @@ class PaidIssueDiscoveryChannel:
         self.max_pages_per_variant = max_pages_per_variant
         self.rescan_ttl_seconds = rescan_ttl_seconds
         self.coverage: Optional[DiscoveryCoverageState] = None
-        self._next_variant_index = 0
 
     def attach_coverage(self, coverage_state: DiscoveryCoverageState) -> None:
         """Scanner injects coverage so the channel can resume per-variant cursors."""
@@ -686,50 +693,60 @@ class PaidIssueDiscoveryChannel:
             return True
         return (datetime.now(timezone.utc) - dt).total_seconds() >= self.rescan_ttl_seconds
 
+    def _variant_plan(
+        self, queries: List[tuple], language: Optional[str], date_start: str, date_end: str,
+    ) -> List[tuple]:
+        """Phase 3B.2: restart-safe fair ordering derived purely from persisted coverage.
+
+        Priority: never-scanned -> incomplete (oldest first) -> TTL-expired (oldest first).
+        Completed-and-recent variants are omitted (skipped). Correctness does not depend
+        on any in-memory pointer, so a fresh process keeps making fair progress.
+        """
+        allowed = None
+        if self.max_families is not None:
+            allowed = list(dict.fromkeys(f for f, _ in PAID_ISSUE_QUERY_FAMILIES.items()))[: self.max_families]
+
+        never: List[tuple] = []
+        incomplete: List[tuple] = []
+        expired: List[tuple] = []
+        for family, variant, query in queries:
+            if allowed is not None and family not in allowed:
+                continue
+            entry = None
+            if self.coverage is not None:
+                entry = self.coverage.get_query_progress(
+                    self.name, family, variant, language, date_start, date_end,
+                )
+            if not entry:
+                never.append((family, variant, query, entry))
+            elif entry.get("has_next_page") and entry.get("end_cursor"):
+                incomplete.append((family, variant, query, entry))
+            elif self._rescan_due(entry):
+                expired.append((family, variant, query, entry))
+        incomplete.sort(key=lambda t: str(t[3].get("last_scanned_at") or ""))
+        expired.sort(key=lambda t: str(t[3].get("last_scanned_at") or ""))
+        return never + incomplete + expired
+
     def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
         date_start = context.date_start or ""
         date_end = context.date_end or ""
         language = None  # GitHub ISSUE search is not language-qualified here.
         queries = build_paid_issue_queries(date_start=date_start)
-        families_seen: List[str] = []
 
         union = CandidateUnion()
         progress_list: List[DiscoveryQueryProgress] = []
         executed = pages = raw = 0
-        n = len(queries)
-        start = self._next_variant_index % n if n else 0
-        last_idx = start
 
-        # Round-robin across variants so a small per-run cap cannot starve later
-        # families, while each variant still resumes its own cursor.
-        for offset in range(n):
+        for family, variant, query, entry in self._variant_plan(queries, language, date_start, date_end):
             if executed >= self.max_queries_per_run:
                 break
-            idx = (start + offset) % n
-            family, variant, query = queries[idx]
-            if self.max_families is not None and family not in families_seen:
-                if len(families_seen) >= self.max_families:
-                    continue
-                families_seen.append(family)
 
-            prev = None
-            if self.coverage is not None:
-                prev = self.coverage.get_query_progress(
-                    self.name, family, variant, language, date_start, date_end,
-                )
-
-            cursor = None
-            if prev:
-                if prev.get("has_next_page") and prev.get("end_cursor"):
-                    cursor = prev["end_cursor"]          # resume
-                elif not self._rescan_due(prev):
-                    continue                              # completed recently; do not restart
+            cursor = entry["end_cursor"] if (entry and entry.get("has_next_page") and entry.get("end_cursor")) else None
 
             page = self.github_client.search_paid_issues(
                 query, cursor=cursor, max_pages=self.max_pages_per_variant,
             )
             executed += 1
-            last_idx = idx
             pages += page.get("pages_fetched", 1 if page.get("nodes") else 0)
             nodes = [n_ for n_ in page.get("nodes", []) if isinstance(n_, dict)]
             raw += len(nodes)
@@ -746,8 +763,6 @@ class PaidIssueDiscoveryChannel:
                 language=language,
                 date_start=date_start,
             ))
-
-        self._next_variant_index = (last_idx + 1) % n if n else 0
 
         unique = len(union)
         logger.info(
