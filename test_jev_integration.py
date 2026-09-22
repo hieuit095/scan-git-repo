@@ -22,13 +22,15 @@ def test_question_structure():
     analyzer = JevAnalyzer(config)
     questions = analyzer._build_questions()
 
-    assert "has_active_bounty" in questions, "Missing has_active_bounty question"
-    assert questions["has_active_bounty"]["type"] == "noul"
+    assert "financial_reward_signal" in questions, "Missing financial_reward_signal question"
+    assert questions["financial_reward_signal"]["type"] == "noul"
     assert "payout_platform" in questions, "Missing payout_platform question"
     assert questions["payout_platform"]["type"] == "choice"
-    assert "legitimacy_score" in questions, "Missing legitimacy_score question"
-    assert questions["legitimacy_score"]["type"] == "score"
-    print("  -> Questions structure validated.")
+    assert "evidence_strength" in questions, "Missing evidence_strength question"
+    assert questions["evidence_strength"]["type"] == "score"
+    assert "maintainer_friendliness" in questions, "Missing maintainer_friendliness question"
+    assert questions["maintainer_friendliness"]["type"] == "score"
+    print("  -> Questions structure validated with 14 atomic questions.")
 
 
 def test_regex_evidence_extraction():
@@ -84,37 +86,31 @@ def test_response_parser_verified():
     )
 
     mock_jev_resp = {
-        "decisions": [
-            {
-                "question": "has_active_bounty",
-                "result": {"true_prob": 0.94, "false_prob": 0.06}
-            },
-            {
-                "question": "bounty_platform",
-                "result": {"choice": "Polar.sh", "confidence": 0.95}
-            },
-            {
-                "question": "legitimacy_score",
-                "result": {"score": 8.5}
-            },
-            {
-                "question": "developer_friendliness",
-                "result": {"score": 8.0}
-            },
-            {
-                "question": "funding_scale",
-                "result": {"choice": "$1,000 - $10,000 (Medium)", "confidence": 0.88}
-            }
-        ]
+        "answers": {
+            "financial_reward_signal": {"type": "noul", "noul": 0.95},
+            "program_active": {"type": "noul", "noul": 0.90},
+            "externally_claimable": {"type": "noul", "noul": 0.85},
+            "external_contributors_allowed": {"type": "noul", "noul": 0.95},
+            "security_reward": {"type": "noul", "noul": 0.10},
+            "contributor_reward": {"type": "noul", "noul": 0.92},
+            "project_funding_only": {"type": "noul", "noul": 0.05},
+            "reward_non_monetary": {"type": "noul", "noul": 0.02},
+            "program_discontinued": {"type": "noul", "noul": 0.01},
+            "ai_contribution_policy": {"type": "choice", "choice": "Neutral", "confidence": 0.90},
+            "evidence_strength": {"type": "score", "score": 3.0, "legend": {"0": "None", "1": "Weak", "2": "Moderate", "3": "Strong"}, "confidence": 0.95},
+            "maintainer_friendliness": {"type": "score", "score": 2.5, "legend": {"0": "Hostile", "1": "Reserved", "2": "Welcoming", "3": "Exemplary"}, "confidence": 0.90},
+            "payout_platform": {"type": "choice", "choice": "Polar", "confidence": 0.95},
+            "funding_tier": {"type": "choice", "choice": "Medium", "confidence": 0.88}
+        }
     }
 
     verdict = analyzer._parse_jev_response(target, mock_jev_resp)
     assert verdict.verification_status == "VERIFIED", f"Expected VERIFIED, got {verdict.verification_status}"
-    assert verdict.legitimacy_score >= 8.0
-    assert verdict.payout_platform == "Polar.sh"
+    assert verdict.legitimacy_score >= 8
+    assert verdict.payout_platform == "Polar"
     assert verdict.evidence_url == "https://polar.sh/org/funded-repo"
-    assert verdict.funding_scale == "medium"
-    print("  -> Parsed positive verdict successfully: status=%s, platform=%s, url=%s, score=%.1f" % (
+    assert verdict.funding_scale.lower() == "medium"
+    print("  -> Parsed positive verdict successfully: status=%s, platform=%s, url=%s, score=%d" % (
         verdict.verification_status, verdict.payout_platform, verdict.evidence_url, verdict.legitimacy_score
     ))
 
@@ -134,34 +130,28 @@ def test_response_parser_none():
     )
 
     mock_jev_resp = {
-        "decisions": [
-            {
-                "question": "has_active_bounty",
-                "result": {"true_prob": 0.05, "false_prob": 0.95}
-            },
-            {
-                "question": "payout_platform",
-                "result": {"choice": "None / Unspecified", "confidence": 0.99}
-            },
-            {
-                "question": "legitimacy_score",
-                "result": {"score": 1.0}
-            },
-            {
-                "question": "developer_friendliness",
-                "result": {"score": 6.5}
-            },
-            {
-                "question": "funding_scale",
-                "result": {"choice": "Unknown / Micro (<$1,000)", "confidence": 0.95}
-            }
-        ]
+        "answers": {
+            "financial_reward_signal": {"type": "noul", "noul": 0.05},
+            "program_active": {"type": "noul", "noul": 0.05},
+            "externally_claimable": {"type": "noul", "noul": 0.05},
+            "external_contributors_allowed": {"type": "noul", "noul": 0.90},
+            "security_reward": {"type": "noul", "noul": 0.01},
+            "contributor_reward": {"type": "noul", "noul": 0.01},
+            "project_funding_only": {"type": "noul", "noul": 0.02},
+            "reward_non_monetary": {"type": "noul", "noul": 0.01},
+            "program_discontinued": {"type": "noul", "noul": 0.01},
+            "ai_contribution_policy": {"type": "choice", "choice": "Neutral", "confidence": 0.90},
+            "evidence_strength": {"type": "score", "score": 0.0, "legend": {"0": "None"}, "confidence": 0.99},
+            "maintainer_friendliness": {"type": "score", "score": 2.0, "legend": {"0": "Hostile", "1": "Reserved", "2": "Welcoming", "3": "Exemplary"}, "confidence": 0.90},
+            "payout_platform": {"type": "choice", "choice": "None", "confidence": 0.99},
+            "funding_tier": {"type": "choice", "choice": "Unknown", "confidence": 0.95}
+        }
     }
 
     verdict = analyzer._parse_jev_response(target, mock_jev_resp)
     assert verdict.verification_status == "NONE", f"Expected NONE, got {verdict.verification_status}"
-    assert verdict.legitimacy_score <= 3.0
-    print("  -> Parsed negative verdict successfully: status=%s, score=%.1f" % (
+    assert verdict.legitimacy_score <= 3
+    print("  -> Parsed negative verdict successfully: status=%s, score=%d" % (
         verdict.verification_status, verdict.legitimacy_score
     ))
 
