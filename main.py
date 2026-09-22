@@ -69,7 +69,7 @@ Environment Variables:
   TARGET_REPO_FILE      Filename for paid ecosystem targets (default: target_repo.json)
   TARGET_FRIENDLY_FILE  Filename for friendly/training targets (default: target.json)
   MIN_FRIENDLY_SCORE    Minimum friendliness score (1-10) for unpaid repos (default: 7.0)
-  STAR_RANGE_MIN        Minimum repo star count for search (default: 50)
+  STAR_RANGE_MIN        Minimum repo star count for search (default: 30)
   STAR_RANGE_MAX        Maximum repo star count for search (default: 5000)
   MIN_QUALIFIED_REPOS   Target number of bounties to find (default: 10)
   AI_BATCH_SIZE         Issues per AI verification batch (default: 10)
@@ -107,7 +107,7 @@ Examples:
         "--stars-min",
         type=int,
         default=None,
-        help="Minimum repo star count (default: 50, or STAR_RANGE_MIN env var).",
+        help="Minimum repo star count (default: 30, or STAR_RANGE_MIN env var).",
     )
     parser.add_argument(
         "--stars-max",
@@ -322,9 +322,8 @@ def main() -> int:
 
         if results.qualified:
             logger.info(
-                "✓ Success: %d bounties qualified and written to %s and %s",
+                "✓ Success: %d bounties qualified and written to %s",
                 len(results.qualified),
-                config.resolved_issue_path,
                 config.resolved_repo_path,
             )
             return 0

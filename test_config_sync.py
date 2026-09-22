@@ -34,8 +34,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     print(f"  PASS" if sharder.state['current_star_max'] == 10000 else f"  FAIL")
     
     print("=" * 60)
-    print("TEST 3: Saved range 9450..9500 (within new config 5000..10000)")
-    sp.write_text('{"current_lang_index":0,"current_star_max":9500,"current_star_min":9450}')
+    print("TEST 3: Saved range 9451..9500 (within new config 5000..10000)")
+    sp.write_text('{"current_lang_index":0,"current_star_max":9500,"current_star_min":9451}')
     sharder = SearchSpaceSharder(config, sp)
     print(f"  Result: star_min={sharder.state['current_star_min']}, star_max={sharder.state['current_star_max']}")
     print(f"  Expected: 9451..9500 (preserve existing position)")

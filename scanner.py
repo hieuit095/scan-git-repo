@@ -55,7 +55,7 @@ class SearchSpaceSharder:
 
     Guarantees: No 0-width shards ever. Star range always descends (top-down).
     """
-    MIN_STEP = 50  # Absolute minimum step size to prevent 0-width shards
+    MIN_STEP = 10  # Absolute minimum step size to prevent 0-width shards
 
     def __init__(self, config: ScanConfig, state_path: Path):
         self.config = config
@@ -449,8 +449,39 @@ class Scanner:
                 # ── Phase 2: Structural Hard Filters ─────────────────────────
                 filtered_targets: List[MacroTargetData] = []
                 for t in targets_to_process:
-                    if t.merged_prs <= 100:
-                        logger.info(f"| [FILTERED] {t.repo_url} | Merged PRs: {t.merged_prs} (Threshold: >100) | Reason: Low community activity")
+                    # Dynamic PR thresholding:
+                    # Default: 100 merged PRs required.
+                    # Lower to 15 if contributor bounty or security signals are present.
+                    pr_threshold = 100
+                    lower_readme = t.readme.lower()
+                    lower_security = t.security_policy.lower()
+                    lower_bounty = t.bounty_policy.lower()
+                    combined_text = f"{lower_readme} {lower_security} {lower_bounty}"
+
+                    has_bounty_signals = (
+                        t.has_bounty_md
+                        or t.has_security_md
+                        or t.has_funding_yml
+                        or "algora" in combined_text
+                        or "polar.sh" in combined_text
+                        or "gitcoin" in combined_text
+                        or "opencollective" in combined_text
+                        or "bountysource" in combined_text
+                        or "opire" in combined_text
+                        or "paid contributor" in combined_text
+                        or "contributor bounty" in combined_text
+                        or "developer grant" in combined_text
+                        or "bug bounty" in combined_text
+                        or "immunefi" in combined_text
+                        or "hackerone" in combined_text
+                        or "huntr" in combined_text
+                        or "bugcrowd" in combined_text
+                    )
+                    if has_bounty_signals:
+                        pr_threshold = 15
+
+                    if t.merged_prs <= pr_threshold:
+                        logger.info(f"| [FILTERED] {t.repo_url} | Merged PRs: {t.merged_prs} (Threshold: >{pr_threshold}) | Reason: Low community activity")
                         continue
 
                     passed, reason = t.passes_hard_filters()
@@ -575,43 +606,33 @@ class Scanner:
 
                     entry = self._create_target_entry(macro, verdict)
 
-                    # Friendliness Overrule Gate (v5.2):
-                    # Path 1 — Gold Mine: VERIFIED AND legitimacy_score >= 6
-                    # Path 2 — Friendly Seed: friendliness_score >= 9 (overrides low legitimacy)
+                    # Verified Gold Mine Gate:
+                    # Only save repos with VERIFIED status and legitimacy_score >= 6
                     is_gold_mine = (
                         verdict.verification_status == VERIFICATION_VERIFIED
                         and verdict.legitimacy_score >= 6
                     )
-                    is_friendly_seed = (verdict.friendliness_score >= 9)
 
                     if is_gold_mine:
                         qualified_entries.append(entry)
                         self._target_results.append(entry)
                         logger.info(
-                            "✅ [GOLD MINE FOUND]: %s (%s) | Legitimacy: %d | Funding: %s",
+                            "✅ [GOLD MINE FOUND]: %s (%s) | Platform: %s | Legitimacy: %d | Funding: %s | Proof: %s",
                             url,
                             macro.ref_id,
+                            verdict.payout_platform,
                             verdict.legitimacy_score,
                             verdict.funding_scale,
-                        )
-                    elif is_friendly_seed:
-                        qualified_entries.append(entry)
-                        self._target_results.append(entry)
-                        logger.info(
-                            "🌱 [FRIENDLY SEED FOUND]: %s (%s) | Friendliness: %d | Legitimacy: %d",
-                            url,
-                            macro.ref_id,
-                            verdict.friendliness_score,
-                            verdict.legitimacy_score,
+                            verdict.evidence_url or "N/A",
                         )
                     else:
                         logger.warning(
-                            "🗑️ [JUNK DISCARDED]: %s | Status: %s | Legit: %d | Friendly: %d | Reason: %s",
+                            "🗑️ [JUNK DISCARDED]: %s | Status: %s | Legit: %d | Platform: %s | Reason: %s",
                             url,
                             verdict.verification_status,
                             verdict.legitimacy_score,
-                            verdict.friendliness_score,
-                            verdict.roi_summary,
+                            verdict.payout_platform,
+                            verdict.reasoning or verdict.roi_summary,
                         )
 
                 if not self._config.dry_run:
@@ -631,6 +652,8 @@ class Scanner:
             status="PENDING",
             stars=macro.stars,
             bounty_amount=verdict.funding_scale if verdict.funding_scale else "unknown",
+            payout_platform=verdict.payout_platform if verdict.payout_platform else "unknown",
+            evidence_url=verdict.evidence_url if verdict.evidence_url else "",
             repo_fund_status=macro.repo_funding.repo_fund_status if getattr(macro, 'repo_funding', None) else "Not Funded",
             priority_score=verdict.priority_score,
             roi_summary=verdict.roi_summary,
@@ -639,7 +662,7 @@ class Scanner:
             diamond_target=verdict.diamond_target,
             legitimacy_score=verdict.legitimacy_score,
             reasoning=verdict.reasoning,
-            scanned_at=datetime.utcnow().isoformat() + "Z"
+            scanned_at=datetime.now(timezone.utc).isoformat()
         )
 
     def _safe_write_sink(self) -> None:
@@ -687,15 +710,6 @@ class Scanner:
                     tf.flush()
                     os.fsync(tf.fileno())
                     temp_name = tf.name
-                if os.name == 'nt' and path.exists():
-                    try:
-                        os.remove(path)
-                    except PermissionError:
-                        time.sleep(0.5)
-                        try:
-                            os.remove(path)
-                        except PermissionError:
-                            pass
                 os.replace(temp_name, path)
                 temp_name = None
                 logger.info("✅ WRITE SUCCESS: %s", path.name)

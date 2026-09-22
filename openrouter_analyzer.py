@@ -13,6 +13,8 @@ import json
 import logging
 import random
 import time
+import concurrent.futures
+import threading
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -37,20 +39,39 @@ OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 def _build_target_prompt(target: MacroTargetData) -> str:
     """Construct the AI prompt from a macro ecosystem target. Returns user_content"""
     funding_yml_signal = "PRESENT" if target.has_funding_yml else "MISSING"
-    readme_preview = target.readme[:6000]
+    bounty_md_signal = "PRESENT" if target.has_bounty_md else "MISSING"
+    security_md_signal = "PRESENT" if target.has_security_md else "MISSING"
+    
+    pruned = target.get_pruned_payload()
+    readme_preview = pruned["readme"]
     if not readme_preview.strip():
         readme_preview = "(README not available or empty)"
-    elif len(target.readme) > 6000:
+    elif len(target.readme) > 4000:
         readme_preview += "\n[... truncated ...]"
 
+    bounty_preview = pruned["bounty_policy"]
+    if not bounty_preview.strip():
+        bounty_preview = "(BOUNTY.md not available or empty)"
+
+    security_preview = pruned["security_policy"]
+    if not security_preview.strip():
+        security_preview = "(SECURITY.md not available or empty)"
+
     parts = [
+        f"**Repository ID:** {target.ref_id}",
         f"## Ecosystem Repo: {target.repo_name_with_owner}",
-        f"**Description:** {target.description}",
+        f"**Description:** {pruned['description']}",
         f"**FUNDING_YML_SIGNAL:** {funding_yml_signal}",
+        f"**BOUNTY_MD_SIGNAL:** {bounty_md_signal}",
+        f"**SECURITY_MD_SIGNAL:** {security_md_signal}",
         f"**Funding Platforms:** {target.repo_funding.repo_fund_status}",
         f"**PR Merge Rate:** {target.merge_rate:.0%} ({target.merged_prs} merged / {target.closed_prs} closed)",
         "### README",
         readme_preview,
+        "### BOUNTY POLICY (BOUNTY.md)",
+        bounty_preview,
+        "### SECURITY POLICY (SECURITY.md)",
+        security_preview,
     ]
 
     return "\n".join(parts)
@@ -84,7 +105,8 @@ class OpenRouterAnalyzer:
         self._config = config
         self._api_key = config.openrouter_api_key
         self._model_index = 0
-        self._models = FREE_MODELS
+        self._models = list(FREE_MODELS)
+        self._lock = threading.Lock()
         
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -117,64 +139,50 @@ class OpenRouterAnalyzer:
 
     def analyze_batch(self, targets: List[MacroTargetData]) -> List[AIVerdict]:
         """
-        Analyze a batch of macro ecosystem targets using high-density prompts.
+        Analyze a batch of macro ecosystem targets concurrently using single-target micro-batching.
         """
         if not targets:
             return []
 
-        results = self._analyze_batch_type(targets, current_depth=0)
-        return results
+        logger.info("⚡ Starting concurrent analysis for %d targets (max concurrency: 5)...", len(targets))
 
-    def _analyze_batch_type(self, targets: list, current_depth: int = 0) -> List[AIVerdict]:
-        """Analyze a batch of MacroTargetData targets recursively."""
-        if not targets:
-            return []
+        verdicts: List[AIVerdict] = []
+        max_workers = min(5, len(targets))
 
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_target = {executor.submit(self._analyze_single, t): t for t in targets}
+            for future in concurrent.futures.as_completed(future_to_target):
+                t = future_to_target[future]
+                try:
+                    verdict = future.result()
+                    if verdict:
+                        verdicts.append(verdict)
+                except Exception as exc:
+                    logger.error("Thread execution failed for target %s: %s", t.repo_url, exc)
+                    fallback = _hard_reject_verdict(f"Concurrency thread failure: {exc}")
+                    fallback.target_url = t.repo_url
+                    fallback.ref_id = t.ref_id
+                    verdicts.append(fallback)
+
+        logger.info("✅ Concurrency run complete. Collected %d verdicts.", len(verdicts))
+        return verdicts
+
+    def _analyze_single(self, target: MacroTargetData) -> AIVerdict:
+        """Analyze a single target repository with isolated prompt and error boundary."""
         sys_prompt = SYSTEM_PROMPT
-
-        user_content_parts = []
-        for target in targets:
-            prompt_part = _build_target_prompt(target)
-            user_content_parts.append(f'<repository_id="{target.ref_id}">\n{prompt_part}\n</repository_id>')
-
-        user_prompt = "\n\n".join(user_content_parts)
-        batch_name = f"Batch-Ecosystem-Size-{len(targets)}"
+        user_prompt = _build_target_prompt(target)
+        target_name = f"Single-Target-{target.repo_name_with_owner}"
 
         try:
-            raw_content = self._call_openrouter(sys_prompt, user_prompt, batch_name)
-            verdicts = self._parse_batch_verdicts(raw_content)
-
-            logger.info("Successfully analyzed %d ecosystem targets.", len(targets))
-            return verdicts
-
-        except (OpenRouterNullChoicesError, OpenRouterAnalyzerError, httpx.TimeoutException) as exc:
-            if current_depth >= self._config.max_split_depth:
-                logger.critical(
-                    "MAX_SPLIT_DEPTH (%d) reached during batch processing! Failing %d targets.",
-                    self._config.max_split_depth, len(targets)
-                )
-                fallbacks = []
-                for t in targets:
-                    fallback = _hard_reject_verdict(f"FAILED_ANALYSIS: Max split depth reached (error: {exc})")
-                    fallback.target_url = t.repo_url
-                    fallbacks.append(fallback)
-                return fallbacks
-
-            if len(targets) > 1:
-                logger.warning(
-                    "Batch failed (%s). Initiating Binary Split on %d targets (Depth: %d).",
-                    exc, len(targets), current_depth + 1
-                )
-                mid = len(targets) // 2
-                left = self._analyze_batch_type(targets[:mid], current_depth + 1)
-                right = self._analyze_batch_type(targets[mid:], current_depth + 1)
-                return left + right
-            else:
-                target_url = targets[0].repo_url
-                logger.error("Single target failed: %s | Error: %s", target_url, exc)
-                fallback = _hard_reject_verdict(f"Analysis failed during split: {exc}")
-                fallback.target_url = target_url
-                return [fallback]
+            raw_content = self._call_openrouter(sys_prompt, user_prompt, target_name)
+            verdict = self._parse_single_verdict(raw_content, target)
+            return verdict
+        except Exception as exc:
+            logger.error("Failed single evaluation of %s: %s", target.repo_url, exc)
+            fallback = _hard_reject_verdict(f"Single target evaluation failure: {exc}")
+            fallback.target_url = target.repo_url
+            fallback.ref_id = target.ref_id
+            return fallback
 
     # ── API Call with Retry ───────────────────────────────────────────────
 
@@ -207,23 +215,22 @@ class OpenRouterAnalyzer:
                 "response_format": {"type": "json_object"}
             }
 
-            # Enforce minimum inter-call spacing
-            elapsed = time.time() - OpenRouterAnalyzer._last_api_call_time
-            if elapsed < OpenRouterAnalyzer._API_RATE_LIMIT_S:
-                sleep_time = OpenRouterAnalyzer._API_RATE_LIMIT_S - elapsed
-                time.sleep(sleep_time)
+            # Enforce minimum inter-call spacing in a thread-safe manner
+            with self._lock:
+                elapsed = time.time() - OpenRouterAnalyzer._last_api_call_time
+                if elapsed < OpenRouterAnalyzer._API_RATE_LIMIT_S:
+                    sleep_time = OpenRouterAnalyzer._API_RATE_LIMIT_S - elapsed
+                    logger.debug("Rate limit guard: thread sleeping for %.2fs.", sleep_time)
+                    time.sleep(sleep_time)
+                OpenRouterAnalyzer._last_api_call_time = time.time()
+                OpenRouterAnalyzer._session_requests += 1
+                session_reqs = OpenRouterAnalyzer._session_requests
 
-            OpenRouterAnalyzer._last_api_call_time = time.time()
-
-            logger.debug(
-                "[OpenRouter API] Request | Model: %s",
-                current_model
-            )
-
-            OpenRouterAnalyzer._session_requests += 1
-            if OpenRouterAnalyzer._session_requests >= 950:
-                logger.critical("CRITICAL: OpenRouter session requests reached 950. Forcing deep sleep to protect quota.")
-                time.sleep(86400) # Deep sleep
+            if session_reqs >= 950:
+                logger.warning("WARNING: OpenRouter session requests reached 950. Applying 60s throttle pause.")
+                time.sleep(60.0)
+                with self._lock:
+                    OpenRouterAnalyzer._session_requests = 0
 
             try:
                 response = self._client.post(
@@ -231,13 +238,13 @@ class OpenRouterAnalyzer:
                     content=json.dumps(payload),
                 )
 
-                # Check for rate limit or free limit hit
-                if response.status_code in (429, 402):
+                # Check for rate limit, free limit hit, or model retired/unavailable (404)
+                if response.status_code in (429, 402, 404):
                     models_tried_this_request += 1
                     next_model_index = (self._model_index + 1) % len(self._models)
                     next_model = self._models[next_model_index]
                     
-                    logger.info(f"🔄 [ROTATION] Model {current_model} exhausted. Rotating to {next_model}...")
+                    logger.info(f"🔄 [ROTATION] Model {current_model} returned {response.status_code}. Rotating to {next_model}...")
                     
                     if models_tried_this_request >= len(self._models):
                         logger.warning("All models in the fleet exhausted. Waiting 60 seconds before resetting.")
@@ -329,10 +336,10 @@ class OpenRouterAnalyzer:
 
     # ── Response Parsing ──────────────────────────────────────────────────
 
-    def _parse_batch_verdicts(self, raw_content: str) -> List[AIVerdict]:
+    def _parse_single_verdict(self, raw_content: str, target: MacroTargetData) -> AIVerdict:
         """
-        Parse and validate the AI response into a list of AIVerdicts.
-        Expects {"results": [{...}, {...}]}
+        Parse and validate the single AI response into an AIVerdict.
+        Expects a flat JSON object.
         """
         try:
             cleaned = raw_content.strip()
@@ -353,75 +360,72 @@ class OpenRouterAnalyzer:
 
             logger.debug("Raw AI Response length: %d | Content: %s...", len(cleaned), cleaned[:500])
             try:
-                parsed = json.loads(cleaned)
+                item = json.loads(cleaned)
             except json.JSONDecodeError as exc:
-                logger.warning("_parse_batch: JSON decode failed: %s", exc)
-                raise OpenRouterAnalyzerError("Batch JSON Decode Error") from exc
+                logger.warning("_parse_single: JSON decode failed: %s", exc)
+                raise OpenRouterAnalyzerError("Single JSON Decode Error") from exc
 
-            if not isinstance(parsed, dict) or "results" not in parsed:
-                logger.warning("_parse_batch: JSON missing 'results' array.")
-                raise OpenRouterAnalyzerError("Batch JSON missing results array")
+            if not isinstance(item, dict):
+                raise OpenRouterAnalyzerError("AI response is not a JSON object")
 
-            verdicts = []
-            for item in parsed.get("results", []):
-                try:
-                    target = str(item.get("target", "")).strip()
-                    ref_id = str(item.get("ref_id", "")).strip()
+            ref_id = str(item.get("ref_id", "")).strip()
+            if not ref_id or ref_id == "REF_XX" or ref_id.upper().startswith("REF_X"):
+                ref_id = target.ref_id
+            target_url = str(item.get("target", target.repo_url)).strip()
 
-                    verification_raw = str(item.get("verification_status", "SUSPECTED")).strip().upper()
-                    if verification_raw not in ("VERIFIED", "SUSPECTED"):
-                        verification_raw = "SUSPECTED"
+            verification_raw = str(item.get("verification_status", "SUSPECTED")).strip().upper()
+            if verification_raw not in ("VERIFIED", "SUSPECTED"):
+                verification_raw = "SUSPECTED"
 
-                    funding_scale = str(item.get("funding_scale", "unknown")).strip()
+            funding_scale = str(item.get("funding_scale", "unknown")).strip()
+            payout_platform = str(item.get("payout_platform", "unknown")).strip()
+            evidence_url = str(item.get("evidence_url", "")).strip()
 
-                    legitimacy_raw = item.get("legitimacy_score", 0)
-                    try:
-                        legitimacy_score = int(legitimacy_raw)
-                        legitimacy_score = max(0, min(10, legitimacy_score))
-                    except (ValueError, TypeError):
-                        legitimacy_score = 0
+            legitimacy_raw = item.get("legitimacy_score", 0)
+            try:
+                legitimacy_score = int(legitimacy_raw)
+                legitimacy_score = max(0, min(10, legitimacy_score))
+            except (ValueError, TypeError):
+                legitimacy_score = 0
 
-                    friendliness_raw = item.get("friendliness_score", 0)
-                    try:
-                        friendliness_score = int(friendliness_raw)
-                        friendliness_score = max(0, min(10, friendliness_score))
-                    except (ValueError, TypeError):
-                        friendliness_score = 0
+            friendliness_raw = item.get("friendliness_score", 0)
+            try:
+                friendliness_score = int(friendliness_raw)
+                friendliness_score = max(0, min(10, friendliness_score))
+            except (ValueError, TypeError):
+                friendliness_score = 0
 
-                    roi_summary = str(item.get("roi_summary", "")).strip()
-                    reasoning = str(item.get("reasoning", "")).strip()
+            roi_summary = str(item.get("roi_summary", "")).strip()
+            reasoning = str(item.get("reasoning", "")).strip()
 
-                    priority_score = str(item.get("priority_score", "")).strip()
-                    ai_policy = str(item.get("ai_policy", "")).strip()
-                    diamond_target = bool(item.get("diamond_target", False))
-                    suggested_rule = str(item.get("suggested_rule", "")).strip()
-                    repo_summary = str(item.get("repo_summary", "")).strip()
+            priority_score = str(item.get("priority_score", "Standard Recon")).strip()
+            ai_policy = str(item.get("ai_policy", "Neutral")).strip()
+            diamond_target = bool(item.get("diamond_target", False))
+            suggested_rule = str(item.get("suggested_rule", "")).strip()
+            repo_summary = str(item.get("repo_summary", "")).strip()
 
-                    verdicts.append(AIVerdict(
-                        ref_id=ref_id,
-                        target_url=target,
-                        entry_type="repo",
-                        verification_status=verification_raw,
-                        language="unknown",
-                        funding_scale=funding_scale,
-                        legitimacy_score=legitimacy_score,
-                        friendliness_score=friendliness_score,
-                        roi_summary=roi_summary,
-                        reasoning=reasoning,
-                        priority_score=priority_score,
-                        ai_policy=ai_policy,
-                        diamond_target=diamond_target,
-                        suggested_rule=suggested_rule,
-                        repo_summary=repo_summary,
-                    ))
-                except Exception as e:
-                    logger.error(f"Skipping malformed item: {e}")
-                    continue
-
-            return verdicts
+            return AIVerdict(
+                ref_id=ref_id,
+                target_url=target_url,
+                entry_type="repo",
+                verification_status=verification_raw,
+                language="unknown",
+                funding_scale=funding_scale,
+                payout_platform=payout_platform,
+                evidence_url=evidence_url,
+                legitimacy_score=legitimacy_score,
+                friendliness_score=friendliness_score,
+                roi_summary=roi_summary,
+                reasoning=reasoning,
+                priority_score=priority_score,
+                ai_policy=ai_policy,
+                diamond_target=diamond_target,
+                suggested_rule=suggested_rule,
+                repo_summary=repo_summary,
+            )
 
         except Exception as exc:
-            logger.warning("_parse_batch_verdicts error: %s", exc)
+            logger.warning("_parse_single_verdict error: %s", exc)
             raise OpenRouterAnalyzerError(f"Parse error: {exc}") from exc
 
     # ── Retry / Backoff Helpers ───────────────────────────────────────────

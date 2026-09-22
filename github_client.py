@@ -47,11 +47,11 @@ GRAPHQL_RATE_LIMIT_BUDGET = 5000
 
 # ── Keyword Chunks for GitHub Search (≤5 OR operators each) ─────────────────
 # GitHub Search API rejects queries with >5 OR operators; split accordingly.
+# Covers contributor bounties, paid open source, grants, and security bug bounties.
 KEYWORD_CHUNKS = [
-    'grant OR funding OR "ecosystem fund" OR "foundation grant" OR "grant program" OR "developer grants"',
-    '"monthly stipend" OR "contributor reward" OR incentivized OR retroPGF OR gitcoin OR algora',
-    'opencollective OR bounty OR sponsor OR "retroactive public goods"',
-    'topic:grant OR topic:funding',
+    'algora OR "polar.sh" OR "issue bounty" OR "bounty program" OR "paid contributor"',
+    '"contributor reward" OR gitcoin OR "opencollective.com" OR "developer grant" OR "contributor stipend"',
+    'immunefi OR bugcrowd OR hackerone OR "bug bounty" OR "security bounty"',
 ]
 
 # ── GraphQL Query: Macro Ecosystem Search ────────────────────────────────────
@@ -91,6 +91,18 @@ query SearchMacroRepos($queryString: String!, $first: Int!, $after: String) {
           ... on Blob { text }
         }
         funding_yml: object(expression: "HEAD:.github/FUNDING.yml") {
+          ... on Blob { text }
+        }
+        security_md: object(expression: "HEAD:SECURITY.md") {
+          ... on Blob { text }
+        }
+        security_github_md: object(expression: "HEAD:.github/SECURITY.md") {
+          ... on Blob { text }
+        }
+        bounty_md: object(expression: "HEAD:BOUNTY.md") {
+          ... on Blob { text }
+        }
+        bounty_github_md: object(expression: "HEAD:.github/BOUNTY.md") {
           ... on Blob { text }
         }
         contributing: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
@@ -426,6 +438,16 @@ class GitHubClient:
                     funding_yml_text = funding_yml_obj.get("text", "") if isinstance(funding_yml_obj, dict) else ""
                     has_funding_yml = bool(funding_yml_text and funding_yml_text.strip())
 
+                    # SECURITY.md: try security_md first, fall back to security_github_md
+                    security_obj = node.get("security_md") or node.get("security_github_md") or {}
+                    security_text = security_obj.get("text", "") if isinstance(security_obj, dict) else ""
+                    has_security_md = bool(security_text and security_text.strip())
+
+                    # BOUNTY.md: try bounty_md first, fall back to bounty_github_md
+                    bounty_obj = node.get("bounty_md") or node.get("bounty_github_md") or {}
+                    bounty_text = bounty_obj.get("text", "") if isinstance(bounty_obj, dict) else ""
+                    has_bounty_md = bool(bounty_text and bounty_text.strip())
+
                     lang_obj = node.get("primaryLanguage") or {}
 
                     funding = RepositoryFundingData(
@@ -446,6 +468,10 @@ class GitHubClient:
                         closed_prs=node.get("closed_prs", {}).get("totalCount", 0),
                         repo_funding=funding,
                         has_funding_yml=has_funding_yml,
+                        security_policy=security_text,
+                        has_security_md=has_security_md,
+                        bounty_policy=bounty_text,
+                        has_bounty_md=has_bounty_md,
                     )
                     if has_funding_yml:
                         logger.debug("Macro target %s has FUNDING.yml ✔", md.repo_name_with_owner)

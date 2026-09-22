@@ -125,12 +125,25 @@ def update_stats() -> None:
     if current_scanner and hasattr(current_scanner, "ai_orchestrator"):
         try:
             orch = current_scanner.ai_orchestrator
-            if time.time() < orch._minimax_cooldown_until:
+            preferred = getattr(orch.config, "llm_provider", "jev").lower()
+            if preferred == "jev" and orch.jev:
+                stats["ai_provider"] = "TypeSafe: Jev"
+                stats["ai_model"] = getattr(orch.config, "jev_model", "~typesafe/jev-latest")
+            elif preferred == "openrouter" and orch.openrouter:
+                stats["ai_provider"] = "OpenRouter"
+                stats["ai_model"] = orch.openrouter._models[orch.openrouter._model_index] + " (Free)"
+            elif orch.minimax and time.time() >= orch._minimax_cooldown_until:
+                stats["ai_provider"] = "MiniMax"
+                stats["ai_model"] = "MiniMax-M2.7"
+            elif orch.jev:
+                stats["ai_provider"] = "TypeSafe: Jev"
+                stats["ai_model"] = getattr(orch.config, "jev_model", "~typesafe/jev-latest")
+            elif orch.openrouter:
                 stats["ai_provider"] = "OpenRouter"
                 stats["ai_model"] = orch.openrouter._models[orch.openrouter._model_index] + " (Free)"
             else:
-                stats["ai_provider"] = "MiniMax"
-                stats["ai_model"] = "MiniMax-M2.7"
+                stats["ai_provider"] = "None"
+                stats["ai_model"] = "N/A"
         except Exception:
             pass
 

@@ -19,10 +19,10 @@ VERIFICATION_UNVERIFIED = "UNVERIFIED"    # Funding claimed but unconfirmed
 VERIFICATION_SUSPECTED = "SUSPECTED"      # Sketchy or unclear
 
 FREE_MODELS = [
-    "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
-    "qwen/qwen3-coder:free",
-    "openai/gpt-oss-120b:free"
+    "qwen/qwen-2.5-coder-32b-instruct:free",
+    "google/gemini-2.0-flash-exp:free",
+    "mistralai/mistral-small-24b-instruct-2501:free",
+    "meta-llama/llama-3.2-3b-instruct:free",
 ]
 
 
@@ -30,11 +30,12 @@ class ScanConfig(BaseModel):
     github_tokens: List[str] = Field(..., min_length=1)
     minimax_api_key: str = Field(default="", validate_default=False)
     openrouter_api_key: str = Field(default="", validate_default=False)
-    llm_provider: str = Field(default="openrouter")
+    llm_provider: str = Field(default="jev")
+    jev_model: str = Field(default="~typesafe/jev-latest")
     minimax_group_id: Optional[str] = Field(default=None)
-    stars_min: int = Field(default=50, ge=0)
+    stars_min: int = Field(default=30, ge=0)
     stars_max: int = Field(default=5000, ge=1)
-    star_range_min: int = Field(default=50, ge=0)
+    star_range_min: int = Field(default=30, ge=0)
     star_range_max: int = Field(default=5000, ge=1)
     target_languages: List[str] = Field(..., min_length=1)
     min_qualified_repos: int = Field(default=10, ge=1)
@@ -54,9 +55,11 @@ class ScanConfig(BaseModel):
     @field_validator("minimax_api_key", mode="before")
     @classmethod
     def _strip_minimax_api_key(cls, v: object) -> str:
+        if v is None:
+            return ""
         raw = str(v).strip().strip('"').strip("'")
-        if not raw:
-            raise ValueError("MINIMAX_API_KEY is empty or whitespace-only")
+        if not raw and os.getenv("LLM_PROVIDER", "openrouter") == "minimax":
+            raise ValueError("MINIMAX_API_KEY is empty or whitespace-only when LLM_PROVIDER is 'minimax'")
         return raw
 
     @field_validator("stars_max")
@@ -119,11 +122,12 @@ class ScanConfig(BaseModel):
             "github_tokens": tokens_list,
             "minimax_api_key": os.getenv("MINIMAX_API_KEY", ""),
             "openrouter_api_key": os.getenv("OPENROUTER_API_KEY", ""),
-            "llm_provider": os.getenv("LLM_PROVIDER", "openrouter"),
+            "llm_provider": os.getenv("LLM_PROVIDER", "jev"),
+            "jev_model": os.getenv("JEV_MODEL", "~typesafe/jev-latest"),
             "minimax_group_id": os.getenv("MINIMAX_GROUP_ID", None),
-            "stars_min": int(os.getenv("STARS_MIN", "50")),
+            "stars_min": int(os.getenv("STARS_MIN", "30")),
             "stars_max": int(os.getenv("STARS_MAX", "5000")),
-            "star_range_min": int(os.getenv("STAR_RANGE_MIN", os.getenv("STARS_MIN", "50"))),
+            "star_range_min": int(os.getenv("STAR_RANGE_MIN", os.getenv("STARS_MIN", "30"))),
             "star_range_max": int(os.getenv("STAR_RANGE_MAX", os.getenv("STARS_MAX", "5000"))),
             "target_languages": raw_languages,
             "min_qualified_repos": int(os.getenv("MIN_QUALIFIED_REPOS", "10")),
@@ -179,10 +183,26 @@ class MacroTargetData(BaseModel):
     closed_prs: int = 0
     repo_funding: RepositoryFundingData = Field(default_factory=RepositoryFundingData)
 
-    # Phase 2: FUNDING.yml presence
+    # Phase 2: Security & Funding signal presence
     has_funding_yml: bool = Field(
         default=False,
         description="True if .github/FUNDING.yml was found and is non-empty.",
+    )
+    security_policy: str = Field(
+        default="",
+        description="The contents of SECURITY.md or .github/SECURITY.md if present.",
+    )
+    has_security_md: bool = Field(
+        default=False,
+        description="True if SECURITY.md or .github/SECURITY.md was found and is non-empty.",
+    )
+    has_bounty_md: bool = Field(
+        default=False,
+        description="True if BOUNTY.md or .github/BOUNTY.md was found and is non-empty.",
+    )
+    bounty_policy: str = Field(
+        default="",
+        description="The contents of BOUNTY.md or .github/BOUNTY.md if present.",
     )
 
     @property
@@ -197,35 +217,62 @@ class MacroTargetData(BaseModel):
     @property
     def repo_value_score(self) -> int:
         """
-        1-10 Value Score. FUNDING.yml presence is a strong positive signal;
-        absence is a meaningful negative signal.
+        1-10 Value Score calibrated for contributor bounties and security grants.
         """
         score = 1
 
-        # Funding platform signals
+        # Explicit policy documents
+        if self.has_bounty_md:
+            score += 4  # Explicit contributor bounty policy
+        if self.has_security_md:
+            score += 3  # Explicit security disclosure policy
         if self.repo_funding.is_funded:
-            score += 3
+            score += 2
         if self.has_funding_yml:
-            score += 2  # Explicit, maintained funding commitment
-        else:
-            score -= 1  # Penalize missing FUNDING.yml
+            score += 1
 
         # Merge rate: proxy for maintainer responsiveness
         if self.merge_rate > 0.4:
-            score += 2
+            score += 1
         elif self.merge_rate > 0.2:
-            score += 1
+            score += 0
 
-        # README keyword signals
+        # Text keyword signals
         lower_readme = self.readme.lower()
-        if "grant" in lower_readme:
-            score += 2
-        if "bounty" in lower_readme:
-            score += 2
-        if "sponsor" in lower_readme:
-            score += 1
-        if "ecosystem fund" in lower_readme:
+        lower_security = self.security_policy.lower()
+        lower_bounty = self.bounty_policy.lower()
+        combined_text = f"{lower_readme} {lower_security} {lower_bounty}"
+
+        # Contributor bounty platforms
+        has_contributor_platform = (
+            "algora" in combined_text or
+            "polar.sh" in combined_text or
+            "gitcoin" in combined_text or
+            "opencollective" in combined_text or
+            "bountysource" in combined_text or
+            "opire" in combined_text
+        )
+        if has_contributor_platform:
+            score += 4
+
+        # Security bug bounty platforms
+        has_security_platform = (
+            "immunefi" in combined_text or
+            "hackerone" in combined_text or
+            "huntr" in combined_text or
+            "bugcrowd" in combined_text
+        )
+        if has_security_platform:
             score += 3
+
+        if "paid contributor" in combined_text or "developer grant" in combined_text or "contributor reward" in combined_text:
+            score += 2
+        if "bug bounty" in combined_text or "bounty program" in combined_text:
+            score += 2
+        elif "bounty" in combined_text:
+            score += 1
+        if "security vulnerability" in combined_text or "responsible disclosure" in combined_text:
+            score += 1
 
         return max(1, min(10, score))
 
@@ -237,9 +284,19 @@ class MacroTargetData(BaseModel):
             return False, f"Merge rate too low ({self.merge_rate:.1%})"
         return True, "passed"
 
+    def get_pruned_payload(self) -> dict[str, str]:
+        """Returns readme, description, bounty_policy, and security_policy pruned to prevent dilution."""
+        return {
+            "readme": self.readme[:4000],
+            "description": self.description[:4000],
+            "bounty_policy": self.bounty_policy[:3000],
+            "security_policy": self.security_policy[:3000]
+        }
+
     def estimate_tokens(self) -> int:
-        """Estimate tokens for batching (words * 1.3)"""
-        text = f"{self.description} {self.readme}"
+        """Estimate tokens for batching (words * 1.3) based on pruned text"""
+        pruned = self.get_pruned_payload()
+        text = f"{pruned['description']} {pruned['readme']} {pruned['bounty_policy']} {pruned['security_policy']}"
         return int(len(text.split()) * 1.3)
 
 
@@ -255,6 +312,8 @@ class AIVerdict(BaseModel):
     friendliness_score: int = 0       # 1-10: Based on community welcome and openness
     roi_summary: str = ""             # Brief analysis of effort vs. reward
     reasoning: str = ""              # Deep analysis citing specific proof
+    evidence_url: str = ""           # Concrete link to bounty program, issue, or policy
+    payout_platform: str = "unknown" # E.g. "Algora", "Polar", "Gitcoin", "Immunefi", "OpenCollective"
     # NEW COGNITIVE FIELDS FOR DOWNSTREAM:
     priority_score: str = "Standard Recon"
     ai_policy: str = "Neutral"
@@ -296,6 +355,8 @@ class TargetEntry(BaseModel):
     status: str = "PENDING"
     stars: int = 0
     bounty_amount: str = "unknown"
+    payout_platform: str = "unknown"
+    evidence_url: str = ""
     repo_fund_status: str = "unknown"
     priority_score: str = "Standard Recon"
     roi_summary: str = ""

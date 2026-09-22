@@ -44,20 +44,39 @@ MINIMAX_MODEL = "MiniMax-M2.7"
 def _build_target_prompt(target: MacroTargetData) -> str:
     """Construct the AI prompt from a macro ecosystem target. Returns user_content"""
     funding_yml_signal = "PRESENT" if target.has_funding_yml else "MISSING"
-    readme_preview = target.readme[:6000]
+    bounty_md_signal = "PRESENT" if target.has_bounty_md else "MISSING"
+    security_md_signal = "PRESENT" if target.has_security_md else "MISSING"
+    
+    pruned = target.get_pruned_payload()
+    readme_preview = pruned["readme"]
     if not readme_preview.strip():
         readme_preview = "(README not available or empty)"
-    elif len(target.readme) > 6000:
+    elif len(target.readme) > 4000:
         readme_preview += "\n[... truncated ...]"
 
+    bounty_preview = pruned["bounty_policy"]
+    if not bounty_preview.strip():
+        bounty_preview = "(BOUNTY.md not available or empty)"
+
+    security_preview = pruned["security_policy"]
+    if not security_preview.strip():
+        security_preview = "(SECURITY.md not available or empty)"
+
     parts = [
+        f"**Repository ID:** {target.ref_id}",
         f"## Ecosystem Repo: {target.repo_name_with_owner}",
-        f"**Description:** {target.description}",
+        f"**Description:** {pruned['description']}",
         f"**FUNDING_YML_SIGNAL:** {funding_yml_signal}",
+        f"**BOUNTY_MD_SIGNAL:** {bounty_md_signal}",
+        f"**SECURITY_MD_SIGNAL:** {security_md_signal}",
         f"**Funding Platforms:** {target.repo_funding.repo_fund_status}",
         f"**PR Merge Rate:** {target.merge_rate:.0%} ({target.merged_prs} merged / {target.closed_prs} closed)",
         "### README",
         readme_preview,
+        "### BOUNTY POLICY (BOUNTY.md)",
+        bounty_preview,
+        "### SECURITY POLICY (SECURITY.md)",
+        security_preview,
     ]
 
     return "\n".join(parts)
@@ -373,12 +392,22 @@ class MiniMaxAnalyzer:
                 logger.warning("_parse_batch: JSON decode failed: %s", exc)
                 raise MiniMaxAnalyzerError("Batch JSON Decode Error") from exc
 
-            if not isinstance(parsed, dict) or "results" not in parsed:
-                logger.warning("_parse_batch: JSON missing 'results' array.")
-                raise MiniMaxAnalyzerError("Batch JSON missing results array")
+            items_raw = []
+            if isinstance(parsed, dict):
+                if "results" in parsed and isinstance(parsed["results"], list):
+                    items_raw = parsed["results"]
+                else:
+                    items_raw = [parsed]
+            elif isinstance(parsed, list):
+                items_raw = parsed
+            else:
+                logger.warning("_parse_batch: parsed JSON is neither dict nor list.")
+                raise MiniMaxAnalyzerError("Invalid JSON structure")
 
             verdicts = []
-            for item in parsed.get("results", []):
+            for item in items_raw:
+                if not isinstance(item, dict):
+                    continue
                 try:
                     target = str(item.get("target", "")).strip()
                     ref_id = str(item.get("ref_id", "")).strip()
@@ -388,6 +417,8 @@ class MiniMaxAnalyzer:
                         verification_raw = "SUSPECTED"
 
                     funding_scale = str(item.get("funding_scale", "unknown")).strip()
+                    payout_platform = str(item.get("payout_platform", "unknown")).strip()
+                    evidence_url = str(item.get("evidence_url", "")).strip()
 
                     legitimacy_raw = item.get("legitimacy_score", 0)
                     try:
@@ -419,6 +450,8 @@ class MiniMaxAnalyzer:
                         verification_status=verification_raw,
                         language="unknown",
                         funding_scale=funding_scale,
+                        payout_platform=payout_platform,
+                        evidence_url=evidence_url,
                         legitimacy_score=legitimacy_score,
                         friendliness_score=friendliness_score,
                         roi_summary=roi_summary,
