@@ -82,6 +82,7 @@ def test_response_parser_verified():
             funding_links=[FundingLink(platform="polar", url="https://polar.sh/org/funded-repo")]
         ),
         readme="We pay contributors via Polar: https://polar.sh/org/funded-repo",
+        has_bounty_md=True,
         bounty_policy="bounties offered on all issues labeled bounty"
     )
 

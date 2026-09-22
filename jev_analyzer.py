@@ -26,8 +26,13 @@ from models import (
     OpportunityType,
     EvidenceType,
     Evidence,
+    EvidenceStrength,
+    PAID_EVIDENCE_ALLOWLIST,
     Candidate,
+    CandidateKind,
     VerificationResult,
+    is_monetary_security_policy,
+    verify_paid_evidence,
 )
 
 logger = logging.getLogger("gitscan.jev")
@@ -41,23 +46,36 @@ FALLBACK_JEV_MODEL = "typesafe/jev-1.13"
 
 @dataclass
 class DecisionProbability:
-    """Represents a native 'noul' probability result without premature boolean truncation."""
-    probability_yes: float
+    """
+    Represents a native 'noul' probability result without premature boolean truncation.
+    Distinguishes unknown/missing fields from explicit zero/negative answers (Task 2).
+    """
+    probability_yes: Optional[float] = None
     probability_no: Optional[float] = None
+    is_present: bool = True
 
     def __post_init__(self) -> None:
-        if self.probability_no is None:
-            self.probability_no = round(max(0.0, 1.0 - self.probability_yes), 4)
+        if self.probability_yes is not None:
+            if self.probability_no is None:
+                self.probability_no = round(max(0.0, 1.0 - self.probability_yes), 4)
+        else:
+            self.is_present = False
+            self.probability_no = None
+
+    @property
+    def prob_yes(self) -> float:
+        """Safe probability access (0.0 if not present)."""
+        return self.probability_yes if (self.is_present and self.probability_yes is not None) else 0.0
 
     @property
     def is_likely(self) -> bool:
-        """Threshold check: >= 0.60 probability of yes."""
-        return self.probability_yes >= 0.60
+        """Threshold check: >= 0.60 probability of yes (and present)."""
+        return self.is_present and (self.prob_yes >= 0.60)
 
     @property
     def is_high_confidence(self) -> bool:
-        """High confidence threshold: >= 0.80 probability of yes."""
-        return self.probability_yes >= 0.80
+        """High confidence threshold: >= 0.80 probability of yes (and present)."""
+        return self.is_present and (self.prob_yes >= 0.80)
 
 
 @dataclass
@@ -66,6 +84,7 @@ class ChoiceResult:
     selected: str
     confidence: float = 0.0
     probabilities: Dict[str, float] = field(default_factory=dict)
+    is_present: bool = True
 
 
 @dataclass
@@ -76,6 +95,7 @@ class ScoreResult:
     legend: Dict[str, str] = field(default_factory=dict)
     probabilities: Dict[str, float] = field(default_factory=dict)
     confidence: float = 0.0
+    is_present: bool = True
 
 
 @dataclass
@@ -102,6 +122,32 @@ class JevSignals:
     is_malformed: bool = False
     error_message: str = ""
 
+    @property
+    def critical_signals_present(self) -> bool:
+        """
+        Validates presence of all critical signals required for deterministic verification (Task 3).
+        Missing critical signals require SUSPECTED / deep review (fail-closed).
+        """
+        if self.is_malformed:
+            return False
+        if not self.financial_reward_signal.is_present:
+            return False
+        if not self.program_active.is_present:
+            return False
+        if not self.externally_claimable.is_present:
+            return False
+        if not (self.contributor_reward.is_present or self.security_reward.is_present):
+            return False
+        if not self.project_funding_only.is_present:
+            return False
+        if not self.reward_non_monetary.is_present:
+            return False
+        if not self.program_discontinued.is_present:
+            return False
+        if not self.evidence_strength.is_present:
+            return False
+        return True
+
 
 # ── Parsers for Native Jev Decisions Types ──────────────────────────────────────
 
@@ -110,37 +156,45 @@ def parse_noul(data: Any) -> DecisionProbability:
     Safely parses native OpenRouter Decisions 'noul' response.
     Expected native format: {"type": "noul", "noul": 0.85}
     Also supports legacy/fallback variations: {"true_prob": 0.85} or boolean.
+    Missing or malformed data yields is_present=False (Task 2).
     """
+    if data is None:
+        return DecisionProbability(probability_yes=None, is_present=False)
+
     if isinstance(data, dict):
+        if not data:
+            return DecisionProbability(probability_yes=None, is_present=False)
         # Native OpenRouter Jev format: {"type": "noul", "noul": 0.85}
-        if "noul" in data:
+        if "noul" in data and data["noul"] is not None:
             try:
                 p_yes = float(data["noul"])
-                return DecisionProbability(probability_yes=p_yes)
+                return DecisionProbability(probability_yes=p_yes, is_present=True)
             except (ValueError, TypeError):
                 pass
-        if "true_prob" in data:
+        if "true_prob" in data and data["true_prob"] is not None:
             try:
                 p_yes = float(data["true_prob"])
                 p_no = float(data.get("false_prob", 1.0 - p_yes))
-                return DecisionProbability(probability_yes=p_yes, probability_no=p_no)
+                return DecisionProbability(probability_yes=p_yes, probability_no=p_no, is_present=True)
             except (ValueError, TypeError):
                 pass
-        # If choice == "true"
-        choice_val = str(data.get("choice", "")).lower()
-        conf = float(data.get("confidence", 0.5))
-        if choice_val == "true":
-            return DecisionProbability(probability_yes=conf)
-        elif choice_val == "false":
-            return DecisionProbability(probability_yes=1.0 - conf)
+        # If choice == "true" / "false"
+        if "choice" in data and data["choice"] is not None:
+            choice_val = str(data.get("choice", "")).lower()
+            conf = float(data.get("confidence", 0.5))
+            if choice_val == "true":
+                return DecisionProbability(probability_yes=conf, is_present=True)
+            elif choice_val == "false":
+                return DecisionProbability(probability_yes=1.0 - conf, is_present=True)
+        return DecisionProbability(probability_yes=None, is_present=False)
     elif isinstance(data, (int, float)):
         p_yes = max(0.0, min(1.0, float(data)))
-        return DecisionProbability(probability_yes=p_yes)
+        return DecisionProbability(probability_yes=p_yes, is_present=True)
     elif isinstance(data, bool):
-        return DecisionProbability(probability_yes=1.0 if data else 0.0)
+        return DecisionProbability(probability_yes=1.0 if data else 0.0, is_present=True)
 
-    # Malformed or missing: fail closed (probability 0.0)
-    return DecisionProbability(probability_yes=0.0, probability_no=1.0)
+    # Malformed or missing: fail closed (probability None, is_present=False)
+    return DecisionProbability(probability_yes=None, is_present=False)
 
 
 def parse_choice(data: Any, default_choice: str = "None") -> ChoiceResult:
@@ -148,7 +202,12 @@ def parse_choice(data: Any, default_choice: str = "None") -> ChoiceResult:
     Safely parses native OpenRouter Decisions 'choice' response.
     Expected native format: {"type": "choice", "choice": "Polar", "confidence": 1.0, "probabilities": {...}}
     """
+    if data is None:
+        return ChoiceResult(selected=default_choice, confidence=0.0, is_present=False)
+
     if isinstance(data, dict):
+        if not data:
+            return ChoiceResult(selected=default_choice, confidence=0.0, is_present=False)
         selected = str(data.get("choice", data.get("selected", default_choice))).strip()
         conf = 0.0
         try:
@@ -163,11 +222,11 @@ def parse_choice(data: Any, default_choice: str = "None") -> ChoiceResult:
                     probs[str(k)] = float(v)
                 except (ValueError, TypeError):
                     pass
-        return ChoiceResult(selected=selected, confidence=conf, probabilities=probs)
+        return ChoiceResult(selected=selected, confidence=conf, probabilities=probs, is_present=True)
     elif isinstance(data, str):
-        return ChoiceResult(selected=data.strip(), confidence=1.0)
+        return ChoiceResult(selected=data.strip(), confidence=1.0, is_present=True)
 
-    return ChoiceResult(selected=default_choice, confidence=0.0)
+    return ChoiceResult(selected=default_choice, confidence=0.0, is_present=False)
 
 
 def parse_score(data: Any, default_label: str = "Unknown") -> ScoreResult:
@@ -175,12 +234,19 @@ def parse_score(data: Any, default_label: str = "Unknown") -> ScoreResult:
     Safely parses native OpenRouter Decisions 'score' response.
     Expected native format: {"type": "score", "score": 1.78, "legend": {"0": "None", "1": "Weak", ...}, "confidence": 0.5}
     """
+    if data is None:
+        return ScoreResult(score_value=0.0, category_label=default_label, is_present=False)
+
     if isinstance(data, dict):
+        if not data:
+            return ScoreResult(score_value=0.0, category_label=default_label, is_present=False)
         score_val = 0.0
-        try:
-            score_val = float(data.get("score", 0.0))
-        except (ValueError, TypeError):
-            pass
+        raw_score = data.get("score")
+        if raw_score is not None:
+            try:
+                score_val = float(raw_score)
+            except (ValueError, TypeError):
+                pass
 
         legend: Dict[str, str] = {}
         raw_legend = data.get("legend")
@@ -212,35 +278,37 @@ def parse_score(data: Any, default_label: str = "Unknown") -> ScoreResult:
             legend=legend,
             probabilities=probs,
             confidence=conf,
+            is_present=True,
         )
     elif isinstance(data, (int, float)):
         val = float(data)
-        return ScoreResult(score_value=val, category_label=str(val))
+        return ScoreResult(score_value=val, category_label=str(val), is_present=True)
 
-    return ScoreResult(score_value=0.0, category_label=default_label)
+    return ScoreResult(score_value=0.0, category_label=default_label, is_present=False)
 
 
 def parse_jev_signals(data: Dict[str, Any]) -> JevSignals:
     """
     Extracts all 14 atomic signals from an OpenRouter Decisions API response dictionary.
     Handles schema normalizations and fails closed gracefully on malformed responses.
+    Strictly forbids cross-signal semantic substitution (Task 2 & 3).
     """
     if not isinstance(data, dict):
         return JevSignals(
-            financial_reward_signal=DecisionProbability(0.0),
-            program_active=DecisionProbability(0.0),
-            externally_claimable=DecisionProbability(0.0),
-            external_contributors_allowed=DecisionProbability(0.0),
-            security_reward=DecisionProbability(0.0),
-            contributor_reward=DecisionProbability(0.0),
-            project_funding_only=DecisionProbability(1.0),
-            reward_non_monetary=DecisionProbability(0.0),
-            program_discontinued=DecisionProbability(0.0),
-            ai_contribution_policy=ChoiceResult("Neutral"),
-            evidence_strength=ScoreResult(0.0, "None"),
-            maintainer_friendliness=ScoreResult(1.0, "Reserved"),
-            payout_platform=ChoiceResult("None"),
-            funding_tier=ChoiceResult("Unknown"),
+            financial_reward_signal=parse_noul(None),
+            program_active=parse_noul(None),
+            externally_claimable=parse_noul(None),
+            external_contributors_allowed=parse_noul(None),
+            security_reward=parse_noul(None),
+            contributor_reward=parse_noul(None),
+            project_funding_only=parse_noul(None),
+            reward_non_monetary=parse_noul(None),
+            program_discontinued=parse_noul(None),
+            ai_contribution_policy=parse_choice(None, "Neutral"),
+            evidence_strength=parse_score(None, "None"),
+            maintainer_friendliness=parse_score(None, "Reserved"),
+            payout_platform=parse_choice(None, "None"),
+            funding_tier=parse_choice(None, "Unknown"),
             is_malformed=True,
             error_message="Root response is not a dictionary",
         )
@@ -253,63 +321,65 @@ def parse_jev_signals(data: Dict[str, Any]) -> JevSignals:
     # Check for empty answers
     if not answers:
         return JevSignals(
-            financial_reward_signal=DecisionProbability(0.0),
-            program_active=DecisionProbability(0.0),
-            externally_claimable=DecisionProbability(0.0),
-            external_contributors_allowed=DecisionProbability(0.0),
-            security_reward=DecisionProbability(0.0),
-            contributor_reward=DecisionProbability(0.0),
-            project_funding_only=DecisionProbability(0.0),
-            reward_non_monetary=DecisionProbability(0.0),
-            program_discontinued=DecisionProbability(0.0),
-            ai_contribution_policy=ChoiceResult("Neutral"),
-            evidence_strength=ScoreResult(0.0, "None"),
-            maintainer_friendliness=ScoreResult(1.0, "Reserved"),
-            payout_platform=ChoiceResult("None"),
-            funding_tier=ChoiceResult("Unknown"),
+            financial_reward_signal=parse_noul(None),
+            program_active=parse_noul(None),
+            externally_claimable=parse_noul(None),
+            external_contributors_allowed=parse_noul(None),
+            security_reward=parse_noul(None),
+            contributor_reward=parse_noul(None),
+            project_funding_only=parse_noul(None),
+            reward_non_monetary=parse_noul(None),
+            program_discontinued=parse_noul(None),
+            ai_contribution_policy=parse_choice(None, "Neutral"),
+            evidence_strength=parse_score(None, "None"),
+            maintainer_friendliness=parse_score(None, "Reserved"),
+            payout_platform=parse_choice(None, "None"),
+            funding_tier=parse_choice(None, "Unknown"),
             raw_answers={},
             is_malformed=True,
             error_message="Decisions response missing answers object",
         )
 
-    # Parse each atomic decision
-    # 1. financial_reward_signal (also fallback to legacy has_active_bounty)
-    fin_data = answers.get("financial_reward_signal", answers.get("has_active_bounty"))
+    # Parse each atomic decision strictly without cross-field substitution (Task 2)
+    # 1. financial_reward_signal (also fallback to legacy has_active_bounty key if present)
+    fin_data = answers.get("financial_reward_signal")
+    if fin_data is None:
+        fin_data = answers.get("has_active_bounty")
     fin_prob = parse_noul(fin_data)
 
-    # 2. program_active
-    act_data = answers.get("program_active", fin_data)
+    # 2. program_active (MUST NOT inherit fin_data!)
+    act_data = answers.get("program_active")
     act_prob = parse_noul(act_data)
 
-    # 3. externally_claimable
-    claim_data = answers.get("externally_claimable", fin_data)
+    # 3. externally_claimable (MUST NOT inherit fin_data!)
+    claim_data = answers.get("externally_claimable")
     claim_prob = parse_noul(claim_data)
 
-    # 4. external_contributors_allowed
-    ext_data = answers.get("external_contributors_allowed", True)
+    # 4. external_contributors_allowed (MUST NOT default to True!)
+    ext_data = answers.get("external_contributors_allowed")
     ext_prob = parse_noul(ext_data)
 
-    # 5. security_reward
-    sec_data = answers.get("security_reward", 0.0)
+    # 5. security_reward (MUST NOT default to 0.0 without is_present check!)
+    sec_data = answers.get("security_reward")
     sec_prob = parse_noul(sec_data)
 
-    # 6. contributor_reward
-    con_data = answers.get("contributor_reward", fin_data)
+    # 6. contributor_reward (MUST NOT inherit fin_data!)
+    con_data = answers.get("contributor_reward")
     con_prob = parse_noul(con_data)
 
     # 7. project_funding_only
-    fund_only_data = answers.get("project_funding_only", 0.0)
+    fund_only_data = answers.get("project_funding_only")
     fund_only_prob = parse_noul(fund_only_data)
 
     # 8. reward_non_monetary
-    non_mon_data = answers.get("reward_non_monetary", 0.0)
+    non_mon_data = answers.get("reward_non_monetary")
     non_mon_prob = parse_noul(non_mon_data)
 
     # 9. program_discontinued
-    disc_data = answers.get("program_discontinued", 0.0)
+    disc_data = answers.get("program_discontinued")
     disc_prob = parse_noul(disc_data)
 
-    # 10. ai_contribution_policy
+    # 10. ai_contribution_policy (non-critical, neutral default)
     ai_policy = parse_choice(answers.get("ai_policy", answers.get("ai_contribution_policy")), "Neutral")
 
     # 11. evidence_strength (ordered score: None=0, Weak=1, Moderate=2, Strong=3)
@@ -370,7 +440,28 @@ def evaluate_signals_to_verdict(
     evidence_url = _extract_evidence_url(extract_source, signals.payout_platform.selected)
 
     # ── 1. Fail-Closed Condition Checks ──────────────────────────────────────────
-    if signals.is_malformed:
+    if signals.is_malformed or not signals.critical_signals_present:
+        missing_reasons = []
+        if signals.is_malformed:
+            missing_reasons.append(signals.error_message or "malformed payload")
+        if not signals.financial_reward_signal.is_present:
+            missing_reasons.append("missing financial_reward_signal")
+        if not signals.program_active.is_present:
+            missing_reasons.append("missing program_active")
+        if not signals.externally_claimable.is_present:
+            missing_reasons.append("missing externally_claimable")
+        if not (signals.contributor_reward.is_present or signals.security_reward.is_present):
+            missing_reasons.append("missing contributor_reward and security_reward")
+        if not signals.project_funding_only.is_present:
+            missing_reasons.append("missing project_funding_only")
+        if not signals.reward_non_monetary.is_present:
+            missing_reasons.append("missing reward_non_monetary")
+        if not signals.program_discontinued.is_present:
+            missing_reasons.append("missing program_discontinued")
+        if not signals.evidence_strength.is_present:
+            missing_reasons.append("missing evidence_strength")
+
+        reason_str = ", ".join(missing_reasons)
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -382,8 +473,8 @@ def evaluate_signals_to_verdict(
             evidence_url="",
             legitimacy_score=1,
             friendliness_score=5,
-            roi_summary="Fail-Closed: Malformed Jev response",
-            reasoning=f"Fail-closed: Response schema malformed ({signals.error_message}). Preserved for deep analysis.",
+            roi_summary="Fail-Closed: Missing critical Jev signals",
+            reasoning=f"Fail-closed: Missing critical signals ({reason_str}). Preserved for deep analysis.",
             priority_score="Standard Recon",
             repo_summary=repo_summary,
             opportunity_types=[],
@@ -391,14 +482,17 @@ def evaluate_signals_to_verdict(
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
                     source_kind="api_response",
-                    extracted_claim=f"Malformed response schema: {signals.error_message}",
+                    extracted_claim=f"Incomplete Jev response: {reason_str}",
                     confidence=1.0,
+                    evidence_strength=EvidenceStrength.NONE,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=True,
         )
 
-    # Hard Disqualification 1: Discontinued / Dead program
-    if signals.program_discontinued.probability_yes >= 0.60:
+    # Hard Disqualification 1: Discontinued / Dead program (prob >= 0.60)
+    if signals.program_discontinued.prob_yes >= 0.60:
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -411,7 +505,7 @@ def evaluate_signals_to_verdict(
             legitimacy_score=1,
             friendliness_score=4,
             roi_summary="Zero ROI: Discontinued program",
-            reasoning=f"Discontinued: Reward program explicitly identified as retired/ended (prob: {signals.program_discontinued.probability_yes:.0%}).",
+            reasoning=f"Discontinued: Reward program explicitly identified as retired/ended (prob: {signals.program_discontinued.prob_yes:.0%}).",
             priority_score="Low Priority",
             repo_summary=repo_summary,
             opportunity_types=[OpportunityType.PROJECT_FUNDING] if target.repo_funding.is_funded else [],
@@ -420,13 +514,16 @@ def evaluate_signals_to_verdict(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
                     source_kind="readme",
                     extracted_claim="Reward program explicitly identified as retired or ended.",
-                    confidence=signals.program_discontinued.probability_yes,
+                    confidence=signals.program_discontinued.prob_yes,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=False,
         )
 
     # Hard Disqualification 2: Non-monetary rewards only (swag/stickers)
-    if signals.reward_non_monetary.probability_yes >= 0.70 and signals.financial_reward_signal.probability_yes < 0.50:
+    if signals.reward_non_monetary.prob_yes >= 0.70 and signals.financial_reward_signal.prob_yes < 0.50:
         opp_types = [OpportunityType.FRIENDLY_ONLY] if signals.maintainer_friendliness.score_value >= 2.0 else []
         return AIVerdict(
             ref_id=ref_id,
@@ -449,13 +546,16 @@ def evaluate_signals_to_verdict(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
                     source_kind="readme",
                     extracted_claim="Non-monetary swag or merchandise rewards only.",
-                    confidence=signals.reward_non_monetary.probability_yes,
+                    confidence=signals.reward_non_monetary.prob_yes,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=False,
         )
 
     # Hard Disqualification 3: Project funding/donations only (no contributor payouts)
-    if signals.project_funding_only.probability_yes >= 0.75 and signals.contributor_reward.probability_yes < 0.35 and signals.security_reward.probability_yes < 0.35:
+    if signals.project_funding_only.prob_yes >= 0.75 and signals.contributor_reward.prob_yes < 0.35 and signals.security_reward.prob_yes < 0.35:
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -477,13 +577,16 @@ def evaluate_signals_to_verdict(
                     evidence_type=EvidenceType.FUNDING_ONLY.value,
                     source_kind="funding_yml",
                     extracted_claim="Project donation only: Sponsorship links exist to fund core maintainers; no payouts offered to external contributors.",
-                    confidence=signals.project_funding_only.probability_yes,
+                    confidence=signals.project_funding_only.prob_yes,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=False,
         )
 
     # Hard Disqualification 4: External PRs strictly prohibited
-    if signals.external_contributors_allowed.probability_yes < 0.20:
+    if signals.external_contributors_allowed.is_present and signals.external_contributors_allowed.prob_yes < 0.20:
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -505,13 +608,16 @@ def evaluate_signals_to_verdict(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
                     source_kind="contributing_guide",
                     extracted_claim="External pull requests are explicitly not accepted or allowed.",
-                    confidence=1.0 - signals.external_contributors_allowed.probability_yes,
+                    confidence=1.0 - signals.external_contributors_allowed.prob_yes,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=False,
         )
 
     # Hard Disqualification 5: Reward exists but is internal/employee only
-    if signals.financial_reward_signal.probability_yes >= 0.50 and signals.externally_claimable.probability_yes < 0.20:
+    if signals.financial_reward_signal.prob_yes >= 0.50 and signals.externally_claimable.is_present and signals.externally_claimable.prob_yes < 0.20:
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -533,9 +639,12 @@ def evaluate_signals_to_verdict(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
                     source_kind="policy",
                     extracted_claim="Bounties/rewards are internal and cannot be claimed by external community contributors.",
-                    confidence=1.0 - signals.externally_claimable.probability_yes,
+                    confidence=1.0 - signals.externally_claimable.prob_yes,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
                 )
             ],
+            requires_deep_review=False,
         )
 
     # ── 2. Deterministic Score Calculation ───────────────────────────────────────
@@ -552,14 +661,14 @@ def evaluate_signals_to_verdict(
         legit_calc += 1  # Weak evidence
 
     # Financial reward probability
-    p_fin = signals.financial_reward_signal.probability_yes
+    p_fin = signals.financial_reward_signal.prob_yes
     if p_fin >= 0.85:
         legit_calc += 2
     elif p_fin >= 0.65:
         legit_calc += 1
 
     # Active program probability
-    if signals.program_active.probability_yes >= 0.70:
+    if signals.program_active.prob_yes >= 0.70:
         legit_calc += 1
 
     # Payout platform specificity (not "None")
@@ -600,30 +709,11 @@ def evaluate_signals_to_verdict(
 
     friendliness_score = max(1, min(10, friend_base))
 
-    # ── 3. Deterministic Verification Gate ───────────────────────────────────────
-    # Rule 4: An AI/Jev answer MUST NEVER itself count as proof of a bounty.
-    # Deterministic code MUST anchor the claim to at least one concrete evidence source.
-    has_deterministic_anchor = bool(evidence_url)
-
-    is_confirmed_paid = (
-        has_deterministic_anchor
-        and signals.financial_reward_signal.probability_yes >= 0.65
-        and signals.program_active.probability_yes >= 0.55
-        and signals.externally_claimable.probability_yes >= 0.45
-        and (signals.contributor_reward.probability_yes >= 0.45 or signals.security_reward.probability_yes >= 0.45)
-        and legitimacy_score >= 6
-    )
-
-    is_suspected_opportunity = (
-        signals.financial_reward_signal.probability_yes >= 0.40
-        or legitimacy_score >= 4
-    )
-
-    # ── 4. Structured Evidence & Opportunity Type Aggregation ─────────────────────
+    # ── 3. Structured Evidence & Opportunity Type Aggregation ─────────────────────
     evidences: List[Evidence] = []
     opportunity_types: List[OpportunityType] = []
 
-    # Concrete anchor evidence
+    # Concrete anchor evidence (Supporting signal: PLATFORM_LINK is not standalone proof, Task 5 & 6)
     if evidence_url:
         evidences.append(
             Evidence(
@@ -631,7 +721,9 @@ def evaluate_signals_to_verdict(
                 source_url=evidence_url,
                 source_kind="readme",
                 extracted_claim=f"Direct link to payout platform ({payout_platform}): {evidence_url}",
-                confidence=0.95 if is_confirmed_paid else 0.70,
+                confidence=0.85,
+                evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                supports_paid_claim=False,
             )
         )
 
@@ -642,22 +734,39 @@ def evaluate_signals_to_verdict(
                 source_kind="bounty_md",
                 extracted_claim=target.bounty_policy[:300],
                 confidence=0.95,
+                evidence_strength=EvidenceStrength.FIRST_PARTY,
+                supports_paid_claim=True,
             )
         )
         if OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
             opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
 
-    if target.has_security_md and (signals.security_reward.probability_yes >= 0.40 or "security" in target.security_policy.lower()):
-        evidences.append(
-            Evidence(
-                evidence_type=EvidenceType.SECURITY_BOUNTY_POLICY.value,
-                source_kind="security_md",
-                extracted_claim=target.security_policy[:300],
-                confidence=0.85,
+    # Task 7: SECURITY.md distinction: Monetary policy vs generic unpaid disclosure
+    if target.has_security_md:
+        if is_monetary_security_policy(target.security_policy):
+            evidences.append(
+                Evidence(
+                    evidence_type=EvidenceType.SECURITY_BOUNTY_POLICY.value,
+                    source_kind="security_md",
+                    extracted_claim=target.security_policy[:300],
+                    confidence=0.90,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=True,
+                )
             )
-        )
-        if OpportunityType.SECURITY_BOUNTY not in opportunity_types:
-            opportunity_types.append(OpportunityType.SECURITY_BOUNTY)
+            if OpportunityType.SECURITY_BOUNTY not in opportunity_types:
+                opportunity_types.append(OpportunityType.SECURITY_BOUNTY)
+        else:
+            evidences.append(
+                Evidence(
+                    evidence_type=EvidenceType.SECURITY_POLICY_PRESENT.value,
+                    source_kind="security_md",
+                    extracted_claim="Repository defines standard security disclosure policy (no explicit monetary payout).",
+                    confidence=0.85,
+                    evidence_strength=EvidenceStrength.FIRST_PARTY,
+                    supports_paid_claim=False,
+                )
+            )
 
     if target.merged_prs >= 15 and target.merge_rate >= 0.35:
         evidences.append(
@@ -666,6 +775,8 @@ def evaluate_signals_to_verdict(
                 source_kind="pr_metrics",
                 extracted_claim=f"{target.merged_prs} merged PRs ({target.merge_rate:.0%} merge rate)",
                 confidence=0.85,
+                evidence_strength=EvidenceStrength.WEAK,
+                supports_paid_claim=False,
             )
         )
 
@@ -674,19 +785,33 @@ def evaluate_signals_to_verdict(
         has_contrib_link = False
         for link in target.repo_funding.funding_links:
             p_lower = link.platform.lower()
-            if any(cp in p_lower for cp in ["algora", "polar", "gitcoin", "opire"]):
+            if "gitcoin" in p_lower:
+                evidences.append(
+                    Evidence(
+                        evidence_type=EvidenceType.GRANT_PROGRAM.value,
+                        source_url=link.url,
+                        source_kind="funding_links",
+                        extracted_claim=f"Ecosystem grant platform: {link.platform}",
+                        confidence=0.85,
+                        evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                        supports_paid_claim=False,
+                    )
+                )
+                if OpportunityType.DEVELOPER_GRANT not in opportunity_types:
+                    opportunity_types.append(OpportunityType.DEVELOPER_GRANT)
+            elif any(cp in p_lower for cp in ["algora", "polar", "opire"]):
                 has_contrib_link = True
                 evidences.append(
                     Evidence(
                         evidence_type=EvidenceType.PLATFORM_LINK.value,
                         source_url=link.url,
                         source_kind="funding_links",
-                        extracted_claim=f"Contributor bounty platform: {link.platform}",
-                        confidence=0.95,
+                        extracted_claim=f"Platform profile: {link.platform}",
+                        confidence=0.85,
+                        evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                        supports_paid_claim=False,
                     )
                 )
-                if OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
-                    opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
             else:
                 evidences.append(
                     Evidence(
@@ -695,51 +820,56 @@ def evaluate_signals_to_verdict(
                         source_kind="funding_links",
                         extracted_claim=f"Project sponsorship link: {link.platform}",
                         confidence=0.80,
+                        evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                        supports_paid_claim=False,
                     )
                 )
+                if OpportunityType.PROJECT_FUNDING not in opportunity_types:
+                    opportunity_types.append(OpportunityType.PROJECT_FUNDING)
         if not has_contrib_link and (target.has_funding_yml or target.repo_funding.has_sponsorships):
             if OpportunityType.PROJECT_FUNDING not in opportunity_types:
                 opportunity_types.append(OpportunityType.PROJECT_FUNDING)
 
+    # ── 4. Central Deterministic Paid Verification Policy (Task 8 & 9) ─────────────
+    is_confirmed_paid, paid_reason, confirmed_types = verify_paid_evidence(
+        signals=signals,
+        evidences=evidences,
+        legitimacy_score=legitimacy_score,
+    )
+
     if is_confirmed_paid:
         verification_status = "VERIFIED"
         priority_score = "High-Value Mission"
-        diamond_target = (legitimacy_score >= 8 and friendliness_score >= 8 and has_deterministic_anchor)
+        diamond_target = (legitimacy_score >= 8 and friendliness_score >= 8 and bool(evidence_url))
         roi_summary = f"High ROI: {signals.funding_tier.selected} via {payout_platform}"
         reasoning = (
-            f"Verified {payout_platform} bounty program (Reward prob: {p_fin:.0%}, "
-            f"Legitimacy: {legitimacy_score}/10, Evidence: {signals.evidence_strength.category_label}). "
+            f"Verified {payout_platform} bounty program ({paid_reason}). Reward prob: {p_fin:.0%}, "
+            f"Legitimacy: {legitimacy_score}/10, Evidence: {signals.evidence_strength.category_label}. "
             f"Community vitality: {target.merge_rate:.0%} across {target.merged_prs} merged PRs. "
             f"Proof anchor: {evidence_url}"
         )
-        if signals.contributor_reward.probability_yes >= 0.45 and OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
-            opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
-        if signals.security_reward.probability_yes >= 0.45 and OpportunityType.SECURITY_BOUNTY not in opportunity_types:
-            opportunity_types.append(OpportunityType.SECURITY_BOUNTY)
-        if payout_platform in ("Polar", "Algora") or signals.funding_tier.selected in ("Small", "Medium", "Large"):
-            if OpportunityType.ISSUE_BOUNTY not in opportunity_types:
-                opportunity_types.append(OpportunityType.ISSUE_BOUNTY)
-        if "grant" in target.readme.lower() or signals.payout_platform.selected == "Gitcoin":
-            if OpportunityType.DEVELOPER_GRANT not in opportunity_types:
-                opportunity_types.append(OpportunityType.DEVELOPER_GRANT)
-    elif is_suspected_opportunity:
+        opportunity_types = list(dict.fromkeys(opportunity_types + confirmed_types))
+        requires_deep_review = False
+    elif (signals.financial_reward_signal.prob_yes >= 0.40 or legitimacy_score >= 4):
         verification_status = "SUSPECTED"
         priority_score = "Standard Recon"
         diamond_target = False
         roi_summary = "Unconfirmed / Moderate ROI"
         reasoning = (
-            f"Suspected opportunity (Reward prob: {p_fin:.0%}, Legitimacy: {legitimacy_score}/10). "
-            f"Evidence: {signals.evidence_strength.category_label}. Lacks verified live anchor link."
+            f"Suspected opportunity ({paid_reason}). Reward prob: {p_fin:.0%}, Legitimacy: {legitimacy_score}/10. "
+            f"Evidence: {signals.evidence_strength.category_label}. Preserved for deep review."
         )
+        requires_deep_review = True
     else:
         verification_status = "NONE"
         priority_score = "Low Priority"
         diamond_target = False
         roi_summary = "Zero ROI: No verifiable reward detected"
-        reasoning = "Deterministic audit found no active contributor bounty or grant program."
+        reasoning = f"Deterministic audit found no active contributor bounty or grant program ({paid_reason})."
+        requires_deep_review = False
 
     # Friendly only check
-    if friendliness_score >= 8 and signals.external_contributors_allowed.probability_yes >= 0.70:
+    if friendliness_score >= 8 and signals.external_contributors_allowed.prob_yes >= 0.70:
         if OpportunityType.FRIENDLY_ONLY not in opportunity_types:
             opportunity_types.append(OpportunityType.FRIENDLY_ONLY)
 
@@ -769,6 +899,7 @@ def evaluate_signals_to_verdict(
         repo_summary=repo_summary,
         opportunity_types=opportunity_types,
         evidences=evidences,
+        requires_deep_review=requires_deep_review,
     )
 
 
@@ -778,11 +909,182 @@ def evaluate_candidate_signals(
     state_text: str = "",
 ) -> VerificationResult:
     """
-    Evaluates a normalized Candidate and JevSignals into a VerificationResult.
+    Evaluates a normalized Candidate domain object and JevSignals into a VerificationResult (Task 11).
+    Operates directly on Candidate and structured Evidence[] without lossy conversion to MacroTargetData.
     """
-    macro_target = candidate.to_macro_target()
-    verdict = evaluate_signals_to_verdict(macro_target, signals, state_text)
-    return VerificationResult.from_ai_verdict(verdict, candidate_id=candidate.candidate_id)
+    # Calculate legitimacy & friendliness scores
+    legit_calc = 1
+    ev_val = signals.evidence_strength.score_value
+    if ev_val >= 2.5:
+        legit_calc += 4
+    elif ev_val >= 1.5:
+        legit_calc += 2
+    elif ev_val >= 0.5:
+        legit_calc += 1
+
+    p_fin = signals.financial_reward_signal.prob_yes
+    if p_fin >= 0.85:
+        legit_calc += 2
+    elif p_fin >= 0.65:
+        legit_calc += 1
+
+    if signals.program_active.prob_yes >= 0.70:
+        legit_calc += 1
+
+    payout_platform = signals.payout_platform.selected
+    if payout_platform not in ("None", "None / Unspecified", "unknown"):
+        legit_calc += 1
+
+    has_anchor = any(bool(e.source_url) for e in candidate.evidences)
+    if has_anchor:
+        legit_calc += 1
+
+    activity = candidate.activity
+    merge_rate = 0.0
+    total_prs = activity.merged_prs + activity.closed_prs
+    if total_prs > 0:
+        merge_rate = activity.merged_prs / total_prs
+
+    if merge_rate >= 0.40 and activity.merged_prs >= 20:
+        legit_calc += 1
+    elif merge_rate < 0.15:
+        legit_calc = max(1, legit_calc - 2)
+
+    legitimacy_score = max(1, min(10, legit_calc))
+
+    friend_val = signals.maintainer_friendliness.score_value
+    if friend_val >= 2.5:
+        friend_base = 10
+    elif friend_val >= 1.5:
+        friend_base = 8
+    elif friend_val >= 0.5:
+        friend_base = 5
+    else:
+        friend_base = 2
+
+    ai_policy = signals.ai_contribution_policy.selected
+    if ai_policy == "Welcoming":
+        friend_base = min(10, friend_base + 1)
+    elif ai_policy == "Strict":
+        friend_base = max(1, friend_base - 2)
+    friendliness_score = max(1, min(10, friend_base))
+
+    evidences = list(candidate.evidences)
+    opp_types = list(candidate.opportunity_types)
+
+    is_confirmed_paid, paid_reason, confirmed_types = verify_paid_evidence(
+        signals=signals,
+        evidences=evidences,
+        legitimacy_score=legitimacy_score,
+    )
+
+    if signals.is_malformed or not signals.critical_signals_present:
+        return VerificationResult(
+            candidate_id=candidate.candidate_id,
+            target_url=candidate.target_url,
+            candidate_kind=candidate.candidate_kind,
+            verification_status="SUSPECTED",
+            opportunity_types=opp_types,
+            legitimacy_score=1,
+            friendliness_score=friendliness_score,
+            evidences=evidences,
+            primary_platform=payout_platform,
+            payout_platform=payout_platform,
+            funding_scale="unknown",
+            reasoning="Fail-closed: Missing critical signals. Preserved for deep analysis.",
+            roi_summary="Fail-Closed: Missing critical Jev signals",
+            priority_score="Standard Recon",
+            ai_policy=ai_policy,
+            diamond_target=False,
+            suggested_rule="general-security",
+            repo_summary=candidate.description,
+            requires_deep_review=True,
+        )
+
+    is_disqualified = False
+    disqualify_reason = ""
+    if any(e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60 for e in evidences):
+        is_disqualified = True
+        disqualify_reason = "Disqualified by negative policy"
+    elif signals.program_discontinued.prob_yes >= 0.60:
+        is_disqualified = True
+        disqualify_reason = "Disqualified: Reward program discontinued"
+    elif signals.reward_non_monetary.prob_yes >= 0.70 and signals.financial_reward_signal.prob_yes < 0.50:
+        is_disqualified = True
+        disqualify_reason = "Disqualified: Rewards are strictly non-monetary (swag/stickers)"
+    elif signals.project_funding_only.prob_yes >= 0.75 and signals.contributor_reward.prob_yes < 0.35 and signals.security_reward.prob_yes < 0.35:
+        is_disqualified = True
+        disqualify_reason = "Disqualified: Sponsorship links exist for creator only (no contributor payouts)"
+        if OpportunityType.PROJECT_FUNDING not in opp_types:
+            opp_types.append(OpportunityType.PROJECT_FUNDING)
+    elif signals.external_contributors_allowed.is_present and signals.external_contributors_allowed.prob_yes < 0.20:
+        is_disqualified = True
+        disqualify_reason = "Disqualified: External pull requests are not accepted"
+    elif signals.financial_reward_signal.prob_yes >= 0.50 and signals.externally_claimable.is_present and signals.externally_claimable.prob_yes < 0.20:
+        is_disqualified = True
+        disqualify_reason = "Disqualified: Internal core team payouts only"
+
+    if is_disqualified:
+        v_status = "NONE"
+        priority = "Low Priority"
+        diamond = False
+        roi = f"Zero ROI: {disqualify_reason}"
+        reason = f"Audit disqualified: {disqualify_reason}."
+        deep_rev = False
+    elif is_confirmed_paid:
+        v_status = "VERIFIED"
+        opp_types = list(dict.fromkeys(opp_types + confirmed_types))
+        if payout_platform in ("Polar", "Algora") or signals.funding_tier.selected in ("Micro", "Small", "Medium", "Large"):
+            if OpportunityType.ISSUE_BOUNTY not in opp_types:
+                opp_types.append(OpportunityType.ISSUE_BOUNTY)
+        if "grant" in candidate.body_content.lower() or payout_platform == "Gitcoin":
+            if OpportunityType.DEVELOPER_GRANT not in opp_types:
+                opp_types.append(OpportunityType.DEVELOPER_GRANT)
+        priority = "High-Value Mission"
+        diamond = (legitimacy_score >= 8 and friendliness_score >= 8 and has_anchor)
+        roi = f"High ROI: {signals.funding_tier.selected} via {payout_platform}"
+        reason = f"Verified {payout_platform} bounty opportunity ({paid_reason})."
+        deep_rev = False
+    elif (signals.financial_reward_signal.prob_yes >= 0.40 or legitimacy_score >= 4):
+        v_status = "SUSPECTED"
+        priority = "Standard Recon"
+        diamond = False
+        roi = "Unconfirmed / Moderate ROI"
+        reason = f"Suspected opportunity ({paid_reason}). Preserved for deep review."
+        deep_rev = True
+    else:
+        v_status = "NONE"
+        priority = "Low Priority"
+        diamond = False
+        roi = "Zero ROI: No verifiable reward detected"
+        reason = f"Audit found no active bounty or grant ({paid_reason})."
+        deep_rev = False
+
+    if friendliness_score >= 8 and signals.external_contributors_allowed.prob_yes >= 0.70:
+        if OpportunityType.FRIENDLY_ONLY not in opp_types:
+            opp_types.append(OpportunityType.FRIENDLY_ONLY)
+
+    return VerificationResult(
+        candidate_id=candidate.candidate_id,
+        target_url=candidate.target_url,
+        candidate_kind=candidate.candidate_kind,
+        verification_status=v_status,
+        opportunity_types=opp_types,
+        legitimacy_score=legitimacy_score,
+        friendliness_score=friendliness_score,
+        evidences=evidences,
+        primary_platform=payout_platform,
+        payout_platform=payout_platform,
+        funding_scale=signals.funding_tier.selected.lower(),
+        reasoning=reason,
+        roi_summary=roi,
+        priority_score=priority,
+        ai_policy=ai_policy,
+        diamond_target=diamond,
+        suggested_rule=f"{candidate.language.lower() if candidate.language else 'general'}-security",
+        repo_summary=candidate.description,
+        requires_deep_review=deep_rev,
+    )
 
 
 # ── Regex Evidence Extraction ──────────────────────────────────────────────────
@@ -1237,5 +1539,113 @@ class JevAnalyzer:
             priority_score="Low Priority",
         )
 
+    def analyze_candidates(self, candidates: List[Candidate]) -> List[VerificationResult]:
+        """
+        Analyze a batch of Candidate domain objects concurrently using Jev decisions (Task 11).
+        Supports both repository and issue candidates directly without downcasting.
+        """
+        if not candidates:
+            return []
+
+        logger.info("⚡ [JEV] Starting native decision audit for %d candidates...", len(candidates))
+        results: List[VerificationResult] = []
+        errors: List[Exception] = []
+        max_workers = min(5, len(candidates))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_cand = {executor.submit(self._analyze_single_candidate, c): c for c in candidates}
+            for future in concurrent.futures.as_completed(future_to_cand):
+                c = future_to_cand[future]
+                try:
+                    res = future.result()
+                    if res:
+                        results.append(res)
+                except Exception as exc:
+                    logger.error("Jev candidate decision failed for %s: %s", c.target_url, exc)
+                    errors.append(exc)
+                    results.append(self._fallback_candidate_result(c, str(exc)))
+
+        if errors and len(errors) == len(candidates):
+            raise errors[0]
+
+        logger.info("✅ [JEV] Candidate audit complete. Collected %d results.", len(results))
+        return results
+
+    def _analyze_single_candidate(self, candidate: Candidate) -> VerificationResult:
+        """Call TypeSafe Jev Decisions API for a single Candidate domain object."""
+        state_text = f"**Candidate ID:** {candidate.candidate_id}\n**Kind:** {candidate.candidate_kind.value}\n**Target:** {candidate.target_url}\n**Name:** {candidate.repo_name_with_owner}\n**Description:** {candidate.description}\n**Content:**\n{candidate.body_content[:4000]}"
+        questions = _get_decision_questions()
+
+        payload = {
+            "model": self._model,
+            "state": state_text,
+            "questions": questions,
+        }
+
+        attempt = 1
+        last_exc: Optional[Exception] = None
+        current_model = self._model
+
+        while attempt <= self.MAX_RETRIES:
+            with self._lock:
+                elapsed = time.time() - JevAnalyzer._last_api_call_time
+                if elapsed < JevAnalyzer._API_RATE_LIMIT_S:
+                    time.sleep(JevAnalyzer._API_RATE_LIMIT_S - elapsed)
+                JevAnalyzer._last_api_call_time = time.time()
+
+            try:
+                payload["model"] = current_model
+                resp = self._client.post(OPENROUTER_DECISIONS_URL, json=payload)
+
+                if resp.status_code == 404 and current_model != FALLBACK_JEV_MODEL:
+                    current_model = FALLBACK_JEV_MODEL
+                    continue
+
+                if resp.status_code == 402:
+                    raise JevAnalyzerError("Insufficient OpenRouter credits (HTTP 402) for Jev")
+
+                if resp.status_code in (429, 500, 502, 503):
+                    backoff = self._calculate_backoff(attempt)
+                    time.sleep(backoff)
+                    attempt += 1
+                    continue
+
+                if resp.status_code != 200:
+                    raise JevAnalyzerError(f"Jev API returned HTTP {resp.status_code}: {resp.text[:300]}")
+
+                data = resp.json()
+                signals = parse_jev_signals(data)
+                return evaluate_candidate_signals(candidate, signals, state_text)
+
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                backoff = self._calculate_backoff(attempt)
+                time.sleep(backoff)
+                attempt += 1
+            except JevAnalyzerError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                attempt += 1
+
+        return self._fallback_candidate_result(candidate, str(last_exc))
+
+    def _fallback_candidate_result(self, candidate: Candidate, err_msg: str) -> VerificationResult:
+        return VerificationResult(
+            candidate_id=candidate.candidate_id,
+            target_url=candidate.target_url,
+            candidate_kind=candidate.candidate_kind,
+            verification_status="SUSPECTED",
+            opportunity_types=list(candidate.opportunity_types),
+            legitimacy_score=1,
+            friendliness_score=5,
+            evidences=list(candidate.evidences),
+            reasoning=f"Jev candidate evaluation failed: {err_msg}",
+            roi_summary="Error",
+            priority_score="Low Priority",
+            requires_deep_review=True,
+        )
+
     def _calculate_backoff(self, attempt: int) -> float:
         return round(min(self.BASE_BACKOFF_S * (2 ** (attempt - 1)), self.MAX_BACKOFF_S), 2)
+

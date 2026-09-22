@@ -323,8 +323,13 @@ def test_fixture_malformed_response():
     ))
 
 
-def test_live_native_jev_call():
-    print("[TEST 8] Testing live OpenRouter Decisions API with 14 atomic questions...")
+def test_live_native_jev_api_wire_contract_on_synthetic_context():
+    """
+    Validates live OpenRouter Decisions API wire contract + JSON response parsing + policy execution.
+    NOTE (Task 13): This proves the live Jev API schema & deterministic policy execution on synthetic context.
+    It does NOT prove live GitHub repository fetching (which is tested separately in GitHub client tests).
+    """
+    print("[TEST 8] Testing live OpenRouter Decisions API wire contract on synthetic context...")
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
         print("  -> Skipping live test: OPENROUTER_API_KEY not set.")
@@ -385,5 +390,5 @@ if __name__ == "__main__":
     test_fixture_friendly_unpaid()
     test_fixture_ambiguous_repo()
     test_fixture_malformed_response()
-    test_live_native_jev_call()
+    test_live_native_jev_api_wire_contract_on_synthetic_context()
     print("\n🎉 ALL 8 JEV NATIVE CONTRACT TESTS PASSED SUCCESSFULLY!")

@@ -20,6 +20,7 @@ from models import (
     OpportunityType,
     EvidenceType,
     Evidence,
+    EvidenceStrength,
     CandidateKind,
     ActivityMetrics,
     OpportunitySignals,
@@ -339,11 +340,13 @@ def test_verification_result_ai_verdict_interop():
         opportunity_types=[OpportunityType.ISSUE_BOUNTY, OpportunityType.CONTRIBUTOR_BOUNTY],
         evidences=[
             Evidence(
-                evidence_type=EvidenceType.PLATFORM_LINK.value,
+                evidence_type=EvidenceType.BOUNTY_COMMAND.value,
                 source_url="https://console.algora.io/org/repo",
-                source_kind="readme",
-                extracted_claim="Algora console link",
+                source_kind="issue_comment",
+                extracted_claim="/bounty $250 awarded via Algora",
                 confidence=0.95,
+                evidence_strength=EvidenceStrength.AUTHORIZED,
+                supports_paid_claim=True,
             )
         ],
     )

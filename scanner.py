@@ -283,6 +283,7 @@ class Scanner:
         self._minimax: MiniMaxAnalyzer
 
         self._target_results: List[TargetEntry] = []
+        self._suspected_review: List[TargetEntry] = []
 
         # Scanned history dict — simplified for ecosystem-only:
         # { "repo_url": { "updated_at": "..." } }
@@ -551,6 +552,7 @@ class Scanner:
             analyzed_by_ai=stats["analyzed"],
             qualified_count=len(qualified_entries),
             gatekept_count=0,
+            suspected_review=self._suspected_review,
         )
 
     def _flush_ai_queue(self, qualified_entries: List[TargetEntry], stats: dict, force: bool = False) -> None:
@@ -606,8 +608,7 @@ class Scanner:
 
                     entry = self._create_target_entry(macro, verdict)
 
-                    # Verified Gold Mine Gate:
-                    # Only save repos with VERIFIED status and legitimacy_score >= 6
+                    # Verified Gold Mine Gate vs Suspected Review Queue (Task 10)
                     is_gold_mine = (
                         verdict.verification_status == VERIFICATION_VERIFIED
                         and verdict.legitimacy_score >= 6
@@ -625,9 +626,18 @@ class Scanner:
                             verdict.funding_scale,
                             verdict.evidence_url or "N/A",
                         )
+                    elif verdict.verification_status == VERIFICATION_SUSPECTED or verdict.requires_deep_review:
+                        self._suspected_review.append(entry)
+                        logger.info(
+                            "🔍 [REQUIRES REVIEW PRESERVED]: %s (%s) | Status: %s | Reason: %s",
+                            url,
+                            macro.ref_id,
+                            verdict.verification_status,
+                            verdict.reasoning or verdict.roi_summary,
+                        )
                     else:
                         logger.warning(
-                            "🗑️ [JUNK DISCARDED]: %s | Status: %s | Legit: %d | Platform: %s | Reason: %s",
+                            "🗑️ [DISCARDED]: %s | Status: %s | Legit: %d | Platform: %s | Reason: %s",
                             url,
                             verdict.verification_status,
                             verdict.legitimacy_score,
@@ -662,6 +672,9 @@ class Scanner:
             diamond_target=verdict.diamond_target,
             legitimacy_score=verdict.legitimacy_score,
             reasoning=verdict.reasoning,
+            opportunity_types=verdict.opportunity_types,
+            evidences=verdict.evidences,
+            requires_deep_review=verdict.requires_deep_review,
             scanned_at=datetime.now(timezone.utc).isoformat()
         )
 
