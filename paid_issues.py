@@ -21,6 +21,7 @@ from models import (
     EvidenceType,
     OpportunityType,
     PAID_EVIDENCE_SCOPES,
+    PaymentSignal,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
     VERIFICATION_NONE,
@@ -66,7 +67,7 @@ _NEGATIVE_RES = [
         r"no\s+longer\s+paid",
         r"no\s+longer\s+offer",
         r"program\s+discontinued",
-        r"bount(?:y|ies)\s+(?:is\s+|are\s+)?(?:invalid|discontinued|ended|paused|removed|withdrawn)",
+        r"bount(?:y|ies)\s+(?:is\s+|are\s+)?(?:invalid|discontinued|ended|paused|removed|withdrawn|cancell?ed|revoked)",
         r"closed\s+as\s+not\s+planned",
         r"not\s+planned",
         r"no\s+bounty",
@@ -118,8 +119,21 @@ def money_is_plausible(token: str) -> bool:
     return 0 < v <= MAX_PLAUSIBLE_ISSUE_BOUNTY
 
 
+def _iter_money_tokens(text: str):
+    """Credible money tokens: plausible value, not immediately an exponent."""
+    for m in _MONEY_RE.finditer(text or ""):
+        if re.match(r"\s*\^\s*\d", (text or "")[m.end():]):
+            continue
+        yield m.group(0)
+
+
 def has_plausible_money(text: str) -> bool:
-    return any(money_is_plausible(m.group(0)) for m in _MONEY_RE.finditer(text or ""))
+    """True if the text contains a credible monetary amount.
+
+    Phase 8: an amount immediately followed by an exponent ("$10^80") is not a
+    credible bounty — the digits are part of a satirical magnitude, not a price.
+    """
+    return any(money_is_plausible(tok) for tok in _iter_money_tokens(text))
 
 
 def is_trusted_bounty_bot(actor: Optional[str]) -> bool:
@@ -137,11 +151,46 @@ def _local_paid_sentence(text: str) -> Optional[str]:
 
     Phase 3B.1: money in one paragraph + 'reward' elsewhere must NOT produce a
     claim, and zero / implausible magnitudes are not credible payment evidence.
+    Phase 8: additionally accept ONE tightly-bounded adjacent-line form
+    ("Reward:" then a single non-empty money line) — never across paragraphs.
     """
     for sentence in _SENTENCE_SPLIT_RE.split(text):
         s = sentence.strip()
         if s and has_plausible_money(s) and _REWARD_RE.search(s):
             return s[:240]
+    return _structured_adjacent_claim(text)
+
+
+# Phase 8: field-only lines. The amount must be on the immediately following
+# non-empty line (maximum distance: one non-empty line).
+_REWARD_FIELD_WORDS = frozenset({
+    "reward", "rewards", "bounty", "bounties", "bounty amount", "bounties amount",
+    "solver reward", "prize", "prizes", "payout", "payouts", "compensation",
+    "bounty reward", "reward amount",
+})
+
+
+def _normalize_field_line(line: str) -> str:
+    s = (line or "").strip()
+    for ch in ("*", "_", "`", "#", ">", "-", "+"):
+        if s.startswith(ch):
+            s = s.lstrip(ch).strip()
+    s = s.rstrip("*_`").strip()
+    return s.rstrip(":=—–-").strip().strip("*_`").strip().lower()
+
+
+def _structured_adjacent_claim(text: str) -> Optional[str]:
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        if _normalize_field_line(line) not in _REWARD_FIELD_WORDS:
+            continue
+        for nxt in lines[i + 1:]:
+            nxt_s = nxt.strip()
+            if not nxt_s:
+                continue
+            if has_plausible_money(nxt_s):
+                return f"{line.strip()} {nxt_s}"[:240]
+            break
     return None
 
 
@@ -420,7 +469,7 @@ def extract_claimability_signals(candidate: Candidate) -> List[ClaimabilitySigna
 
     body_text = candidate.issue_body_full or candidate.body_content or ""
     add(body_text, "issue_body", None, candidate.issue_author_association,
-        candidate.issue_updated_at, candidate.issue_url)
+        candidate.issue_body_effective_at or candidate.issue_updated_at, candidate.issue_url)
     for c in candidate.issue_comments:
         add(c.body, "issue_comment", c.author, c.author_association,
             c.effective_at or c.created_at, c.url)
@@ -517,9 +566,9 @@ def detect_platform(texts: List[str]) -> Optional[str]:
 
 def detect_bounty_amount(texts: List[str]) -> Optional[str]:
     for t in texts:
-        for m in _MONEY_RE.finditer(t or ""):
-            if money_is_plausible(m.group(0)):
-                return m.group(0).strip()
+        for tok in _iter_money_tokens(t):
+            if money_is_plausible(tok):
+                return tok.strip()
     for t in texts:
         m = _MONEY_RE.search(t or "")
         if m:
@@ -537,6 +586,8 @@ def _result(
     claimability: ClaimabilityStatus = ClaimabilityStatus.UNKNOWN,
     claim_reason: str = "",
     payment_verified: bool = False,
+    payment_state: str = "",
+    payment_source: str = "",
 ) -> VerificationResult:
     texts = [candidate.body_content] + [e.extracted_claim for e in candidate.evidences]
     return VerificationResult(
@@ -558,14 +609,122 @@ def _result(
         claimability_status=claimability.value,
         claimability_reason=claim_reason,
         payment_verified=payment_verified,
+        payment_state=payment_state,
+        payment_source=payment_source,
     )
 
 
-def verify_paid_issue_payment(candidate: Candidate) -> tuple:
-    """Phase 6: PAYMENT question only -> (status, reason, deep_review, opportunity_types).
+PAYMENT_POSITIVE = "positive"
+PAYMENT_NEGATIVE = "negative"
+PAYMENT_CONFLICTED = "conflicted"
+PAYMENT_UNKNOWN = "unknown"
 
-    Unchanged Phase 3B authority rules (authorized actor, money anchor, locality,
-    plausibility, negative authority, issue-specific evidence).
+# Deterministic primary-source order for the metric breakdown.
+_PAYMENT_SOURCE_RANK = {"trusted_bot": 0, "issue_title": 1, "issue_body": 2, "issue_comment": 3}
+
+
+def extract_payment_signals(candidate: Candidate) -> List[PaymentSignal]:
+    """Phase 8: dated positive/negative payment statements from current evidence.
+
+    Positive = issue-specific paid evidence that supports a paid claim.
+    Negative = paid-domain negative policy evidence.
+    Neither labels nor platform links alone are payment evidence.
+    """
+    signals: List[PaymentSignal] = []
+    for e in candidate.evidences:
+        if (e.evidence_type in ISSUE_SPECIFIC_PAID_TYPES and e.supports_paid_claim
+                and e.confidence >= 0.70):
+            state = PAYMENT_POSITIVE
+        elif (e.evidence_type == EvidenceType.NEGATIVE_POLICY.value
+                and e.confidence >= 0.60 and e.scope in PAID_EVIDENCE_SCOPES):
+            state = PAYMENT_NEGATIVE
+        else:
+            continue
+        authority = _strength(is_authorized_issue_evidence(e))
+        if e.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED:
+            authority = EvidenceStrength.PLATFORM_CONFIRMED
+        signals.append(PaymentSignal(
+            state=state,
+            authority=authority,
+            timestamp=e.timestamp or "",
+            source_kind=e.source_kind or "",
+            source_url=e.source_url or "",
+            actor=e.actor or "",
+            actor_association=e.actor_association or "",
+            evidence=e,
+        ))
+    return signals
+
+
+def resolve_current_payment_state(signals: List[PaymentSignal]) -> tuple:
+    """Phase 8: (state, reason, winning_signals). Latest authoritative state wins.
+
+    Only authoritative signals participate. Equal-time authoritative conflict is
+    CONFLICTED (never list order). Undated authoritative signals cannot be
+    ordered, so an opposing undated state also fails to CONFLICTED.
+    """
+    authoritative = [s for s in signals if s.is_authoritative]
+    if not authoritative:
+        return PAYMENT_UNKNOWN, "No authoritative payment statement", []
+
+    dated = [s for s in authoritative if s.timestamp]
+    undated = [s for s in authoritative if not s.timestamp]
+
+    if not dated:
+        # No timestamps at all: opposing authoritative states are equal-time
+        # conflict (never resolved by list order).
+        states = {s.state for s in authoritative}
+        if len(states) > 1:
+            return (PAYMENT_CONFLICTED,
+                    "Conflicting authoritative payment statements without timestamps",
+                    authoritative)
+        if authoritative[0].state == PAYMENT_NEGATIVE:
+            return (PAYMENT_NEGATIVE,
+                    f"Undated authoritative negative: "
+                    f"{authoritative[0].evidence.extracted_claim[:100]}", authoritative)
+        return PAYMENT_POSITIVE, "Authoritative positive (no timestamp)", authoritative
+
+    latest_ts = max(s.timestamp for s in dated)
+    at_latest = [s for s in dated if s.timestamp == latest_ts]
+    states = {s.state for s in at_latest}
+    if len(states) > 1:
+        return (PAYMENT_CONFLICTED,
+                f"Conflicting authoritative payment statements at {latest_ts}", at_latest)
+
+    state = at_latest[0].state
+    opposite = [s for s in undated if s.state != state]
+    if opposite:
+        return (PAYMENT_CONFLICTED,
+                f"Undated authoritative {opposite[0].state} cannot be ordered against "
+                f"latest {state} at {latest_ts}", at_latest + opposite)
+
+    ordered = sorted(at_latest, key=lambda s: (_PAYMENT_SOURCE_RANK.get(s.source_kind, 9),
+                                              s.source_kind, s.actor or ""))
+    who = ordered[0]
+    return state, (
+        f"latest authoritative {who.state} payment statement from "
+        f"{who.actor or 'issue author'} ({who.actor_association or 'OWNER'}) "
+        f"{who.source_kind} at {latest_ts}: {who.evidence.extracted_claim[:120]}"
+    ), ordered
+
+
+def _primary_payment_source(winning: List[PaymentSignal]) -> str:
+    if not winning:
+        return ""
+    if any(s.evidence.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED for s in winning):
+        return "trusted_bot"
+    best = min(winning, key=lambda s: (_PAYMENT_SOURCE_RANK.get(s.source_kind, 9), s.source_kind))
+    return best.source_kind or ""
+
+
+def verify_paid_issue_payment(candidate: Candidate) -> tuple:
+    """Phase 6/8: PAYMENT question only.
+
+    Returns (status, opportunities, deep_review, reason, score, payment_state,
+    payment_source). Unchanged Phase 3B authority rules (authorized actor, money
+    anchor, locality, plausibility, negative authority, issue-specific
+    evidence); Phase 8 adds temporal precedence so the LATEST authoritative
+    payment state wins.
     """
     specific = [
         e for e in candidate.evidences
@@ -575,29 +734,37 @@ def verify_paid_issue_payment(candidate: Candidate) -> tuple:
     ]
     stripped = [t for t in candidate.opportunity_types if t != OpportunityType.ISSUE_BOUNTY]
     authorized_pos = [e for e in specific if is_authorized_issue_evidence(e)]
-    authorized_neg = authorized_negative_evidence(candidate)
 
-    if authorized_neg:
-        if authorized_pos:
-            return (VERIFICATION_SUSPECTED, stripped, True,
-                    "Conflicting authorized evidence: authorized negative vs authorized positive; requires review", 2)
+    # Phase 8: the latest authoritative payment state outranks historical state.
+    state, pay_reason, winning = resolve_current_payment_state(extract_payment_signals(candidate))
+    source = _primary_payment_source(winning)
+
+    if state == PAYMENT_CONFLICTED:
+        return (VERIFICATION_SUSPECTED, stripped, True,
+                f"Conflicting authorized payment evidence; requires review ({pay_reason})",
+                2, state, source)
+    if state == PAYMENT_NEGATIVE:
         return (VERIFICATION_NONE, [], False,
-                "Authorized negative/discontinued bounty evidence; failing closed", 1)
+                f"Authorized negative/discontinued bounty evidence; failing closed ({pay_reason})",
+                1, state, source)
 
     if not specific:
         return (VERIFICATION_SUSPECTED, stripped, True,
-                "No issue-specific paid evidence; discovery signal only", 3)
+                "No issue-specific paid evidence; discovery signal only", 3, state, source)
 
     if not authorized_pos:
         return (VERIFICATION_SUSPECTED, stripped, True,
-                "Issue-specific evidence exists but actor is unauthorized", 4)
+                "Issue-specific evidence exists but actor is unauthorized", 4, state, source)
 
     score = min(8, 6 + (1 if len(authorized_pos) > 1 else 0)
                 + (1 if any(e.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED for e in authorized_pos) else 0))
     first = authorized_pos[0]
     return (VERIFICATION_VERIFIED, stripped, False,
             f"Authorized issue bounty confirmed by {first.actor or 'maintainer'} "
-            f"({first.actor_association}): {first.extracted_claim[:120]}", score)
+            f"({first.actor_association}) via {first.source_kind} "
+            f"at {first.timestamp or 'unknown time'}: {first.extracted_claim[:120]} "
+            f"[{pay_reason}]",
+            score, state, source)
 
 
 def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
@@ -622,7 +789,8 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
     # Phase 7: payment and claimability are independent domains. Payment is
     # evaluated first so the funnel's payment_verified population is honest even
     # when an issue is ruled unavailable. Claimability still owns the final sink.
-    status, opp_stripped, deep_review, reason, score = verify_paid_issue_payment(candidate)
+    status, opp_stripped, deep_review, reason, score, pay_state, pay_source = \
+        verify_paid_issue_payment(candidate)
     payment_ok = status == VERIFICATION_VERIFIED
     claimability, claim_reason = evaluate_issue_claimability(candidate)
 
@@ -630,12 +798,14 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
         return _result(candidate, VERIFICATION_NONE, [], 1,
                         f"Not claimable: {claim_reason}", False,
                         claimability=claimability, claim_reason=claim_reason,
-                        payment_verified=payment_ok)
+                        payment_verified=payment_ok, payment_state=pay_state,
+                        payment_source=pay_source)
 
     if status != VERIFICATION_VERIFIED:
         return _result(candidate, status, opp_stripped, score, reason, deep_review,
                        claimability=claimability, claim_reason=claim_reason,
-                       payment_verified=payment_ok)
+                       payment_verified=payment_ok, payment_state=pay_state,
+                       payment_source=pay_source)
 
     if claimability == ClaimabilityStatus.CLAIMABLE:
         opp = opp_stripped + ([OpportunityType.ISSUE_BOUNTY]
@@ -643,10 +813,12 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
         return _result(candidate, VERIFICATION_VERIFIED, opp, score,
                        f"{reason} | Claimable: {claim_reason}", False,
                        claimability=claimability, claim_reason=claim_reason,
-                       payment_verified=payment_ok)
+                       payment_verified=payment_ok, payment_state=pay_state,
+                       payment_source=pay_source)
 
     # CONFLICTED or UNKNOWN: payment is proven but work availability is not.
     return _result(candidate, VERIFICATION_SUSPECTED, opp_stripped, score,
-                   f"Payment verified but claimability is {claimability.value}: {claim_reason}",
+                   f"Payment verified but claimability is {claimability.value}: {claim_reason} | {reason}",
                    True, claimability=claimability, claim_reason=claim_reason,
-                   payment_verified=payment_ok)
+                   payment_verified=payment_ok, payment_state=pay_state,
+                   payment_source=pay_source)

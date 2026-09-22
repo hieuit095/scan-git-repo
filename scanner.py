@@ -47,6 +47,7 @@ from discovery import (
 from models import (
     Candidate,
     CandidateKind,
+    ClaimabilityStatus,
     MacroTargetData,
     AIVerdict,
     ScanConfig,
@@ -748,6 +749,13 @@ class Scanner:
                     m["claimable_per_payment_verified"], m["qualified_per_payment_verified"],
                 )
                 logger.info(
+                    "[PAYMENT] paid_issue sources: title=%d body=%d comment=%d trusted_bot=%d "
+                    "conflicted=%d negative=%d claimable_all=%d claimable_and_payment_verified=%d",
+                    m["payment_from_title"], m["payment_from_body"], m["payment_from_comment"],
+                    m["payment_from_trusted_bot"], m["payment_conflicted"], m["payment_negative"],
+                    m["claimable_all"], m["claimable_and_payment_verified"],
+                )
+                logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
                     "max_verified_from_single_repo=%d verified_dominant_repo_share=%.3f "
                     "qualified=%d qualified_unique_repos=%d",
@@ -1036,6 +1044,35 @@ class Scanner:
                 for key in ("payment_verified", "claimable", "unavailable", "conflicted",
                             "unknown", "qualified"):
                     entry_metrics[key] = funnel[key]
+                # Phase 8: current payment state + deterministic primary source.
+                # Negative/conflicted states are counted over ALL targets (they
+                # are by definition not payment-verified); source breakdown is
+                # scoped to payment-verified targets. One target counted once.
+                pay_state = Counter()
+                pay_source = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    outcome = entry.track_outcomes.get(track) if entry else None
+                    if outcome is None:
+                        continue
+                    if outcome.payment_state in ("negative", "conflicted"):
+                        pay_state[outcome.payment_state] += 1
+                    if not outcome.payment_verified:
+                        continue
+                    pay_source[outcome.payment_source or "unknown"] += 1
+                entry_metrics["payment_from_title"] = pay_source["issue_title"]
+                entry_metrics["payment_from_body"] = pay_source["issue_body"]
+                entry_metrics["payment_from_comment"] = pay_source["issue_comment"]
+                entry_metrics["payment_from_trusted_bot"] = pay_source["trusted_bot"]
+                entry_metrics["payment_conflicted"] = pay_state["conflicted"]
+                entry_metrics["payment_negative"] = pay_state["negative"]
+                entry_metrics["claimable_all"] = sum(
+                    1 for cid in targets
+                    if (self._canonical_entries.get(cid) is not None)
+                    and self._canonical_entries[cid].track_outcomes.get(track) is not None
+                    and self._canonical_entries[cid].track_outcomes[track].claimability_status
+                    == ClaimabilityStatus.CLAIMABLE)
+                entry_metrics["claimable_and_payment_verified"] = funnel["claimable"]
                 # Counts/ratios below are scoped to the payment-verified population.
                 entry_metrics["claimable_per_payment_verified"] = (
                     round(funnel["claimable"] / pay, 3) if pay else 0.0)
@@ -1383,6 +1420,8 @@ class Scanner:
             claimability_status=result.claimability_status,
             claimability_reason=result.claimability_reason,
             payment_verified=result.payment_verified,
+            payment_state=result.payment_state,
+            payment_source=result.payment_source,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

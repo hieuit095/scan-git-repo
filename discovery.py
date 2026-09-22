@@ -414,8 +414,13 @@ class CandidateUnion:
                 ex_rank = EVIDENCE_AUTHORITY_RANK.get(
                     existing_e.evidence_strength.value if hasattr(existing_e.evidence_strength, "value") else str(existing_e.evidence_strength), 0
                 )
-                e_score = (e_rank, 1 if e.supports_paid_claim else 0, e.confidence)
-                ex_score = (ex_rank, 1 if existing_e.supports_paid_claim else 0, existing_e.confidence)
+                # Phase 8: on an otherwise equal collision prefer the NEWER
+                # timestamp so current payment state is never replaced by a
+                # stale duplicate from another query variant (ISO-8601 sorts).
+                e_score = (e_rank, 1 if e.supports_paid_claim else 0, e.confidence,
+                           e.timestamp or "")
+                ex_score = (ex_rank, 1 if existing_e.supports_paid_claim else 0, existing_e.confidence,
+                            existing_e.timestamp or "")
                 if e_score > ex_score:
                     evidence_map[ekey] = e
 
@@ -476,8 +481,18 @@ class CandidateUnion:
 
         # Phase 6/7: issue verification inputs (claimability + authority) must
         # survive the merge — production sees one issue via many query variants.
-        issue_body_full = (c1.issue_body_full
-                           if len(c1.issue_body_full) >= len(c2.issue_body_full) else c2.issue_body_full)
+        # Phase 8: body text and its effective timestamp stay paired — identical
+        # bodies take the newest timestamp, different bodies keep their own.
+        if c1.issue_body_full == c2.issue_body_full:
+            issue_body_full = c1.issue_body_full
+            issue_body_effective_at = select_newest_iso_timestamp(
+                c1.issue_body_effective_at, c2.issue_body_effective_at)
+        elif len(c1.issue_body_full) >= len(c2.issue_body_full):
+            issue_body_full, issue_body_effective_at = (
+                c1.issue_body_full, c1.issue_body_effective_at)
+        else:
+            issue_body_full, issue_body_effective_at = (
+                c2.issue_body_full, c2.issue_body_effective_at)
         issue_comments = list(c1.issue_comments)
         known_comments = {(cm.url or cm.body[:80]) for cm in issue_comments}
         for cm in c2.issue_comments:
@@ -499,6 +514,7 @@ class CandidateUnion:
             issue_state=issue_state,
             issue_updated_at=select_newest_iso_timestamp(c1.issue_updated_at, c2.issue_updated_at),
             issue_body_full=issue_body_full,
+            issue_body_effective_at=issue_body_effective_at,
             issue_author_association=c1.issue_author_association or c2.issue_author_association,
             issue_assignees=issue_assignees,
             issue_labels=issue_labels,
@@ -681,11 +697,18 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
     assoc = node.get("authorAssociation")
     created = node.get("createdAt")
     updated = node.get("updatedAt")
+    # Phase 8: body edit time (updatedAt is scan freshness only).
+    body_effective = node.get("lastEditedAt") or created
 
     evidences: List[Evidence] = []
+    # Phase 8: the title is first-party issue text — same strict money rules apply.
+    evidences.extend(extract_issue_evidence(
+        title, source_kind="issue_title", source_url=url or None,
+        actor=author, actor_association=assoc, timestamp=body_effective,
+    ))
     evidences.extend(extract_issue_evidence(
         body, source_kind="issue_body", source_url=url or None,
-        actor=author, actor_association=assoc, timestamp=created,
+        actor=author, actor_association=assoc, timestamp=body_effective,
     ))
 
     # Phase 7: bounded dual window (earliest + latest), deduped by url/body.
@@ -740,6 +763,7 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         issue_number=number,
         issue_state=state,
         issue_updated_at=updated,
+        issue_body_effective_at=body_effective,
         issue_body_full=body,
         issue_author_association=assoc,
         issue_assignees=assignees,

@@ -795,6 +795,26 @@ class DiscoveryProvenance(BaseModel):
     source_ref: Optional[str] = Field(default=None, description="External or batch identifier if present")
 
 
+class PaymentSignal(BaseModel):
+    """Phase 8: one dated payment statement (temporal view over existing Evidence).
+
+    Does not replace Evidence — it only orders payment claims by their authority
+    and time so the LATEST authoritative state wins.
+    """
+    state: str  # "positive" | "negative"
+    authority: EvidenceStrength = EvidenceStrength.WEAK
+    timestamp: str = ""
+    source_kind: str = ""
+    source_url: str = ""
+    actor: str = ""
+    actor_association: str = ""
+    evidence: Evidence
+
+    @property
+    def is_authoritative(self) -> bool:
+        return self.authority in (EvidenceStrength.AUTHORIZED, EvidenceStrength.PLATFORM_CONFIRMED)
+
+
 class ClaimabilitySignal(BaseModel):
     """Phase 7: one piece of claimability state with its authority and time.
 
@@ -883,7 +903,10 @@ class Candidate(BaseModel):
     issue_url: Optional[str] = None
     issue_state: Optional[str] = Field(default=None, description="GitHub issue state: OPEN or CLOSED")
     issue_updated_at: Optional[str] = Field(
-        default=None, description="Phase 7: issue updatedAt — best available timestamp for the body")
+        default=None, description="Phase 7: issue updatedAt — scan freshness/history metadata")
+    issue_body_effective_at: Optional[str] = Field(
+        default=None,
+        description="Phase 8: when the current body text became current (lastEditedAt or createdAt)")
     issue_body_full: str = Field(
         default="", description="Phase 7: full (untruncated) issue body, verification input only")
     issue_author_association: Optional[str] = Field(
@@ -1408,6 +1431,9 @@ class TrackOutcome(BaseModel):
     claimability_reason: str = ""
     # Phase 7: payment state recorded independently so the claimability funnel is exact.
     payment_verified: bool = False
+    # Phase 8: current payment state + deterministic primary evidence source.
+    payment_state: str = ""      # positive | negative | conflicted | unknown
+    payment_source: str = ""     # issue_title | issue_body | issue_comment | trusted_bot
 
 
 def _known(value: str) -> int:
@@ -1785,6 +1811,9 @@ class VerificationResult(BaseModel):
     claimability_reason: str = ""
     # Phase 7: payment-verification flag, independent of claimability.
     payment_verified: bool = False
+    # Phase 8: current payment state + deterministic primary evidence source.
+    payment_state: str = ""
+    payment_source: str = ""
 
     @property
     def is_confirmed_paid(self) -> bool:

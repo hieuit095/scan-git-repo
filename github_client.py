@@ -139,6 +139,8 @@ query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
         state
         createdAt
         updatedAt
+        # Phase 8: body edit time. updatedAt stays scan-freshness metadata only.
+        lastEditedAt
         closedAt
         author { login }
         authorAssociation
