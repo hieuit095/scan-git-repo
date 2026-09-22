@@ -1,0 +1,456 @@
+"""
+Discovery Foundation Module (Phase 3A)
+
+Architectural foundation for multi-channel discovery.
+Provides:
+  - DiscoveryChannel (Protocol)
+  - DiscoveryContext
+  - DiscoveryCoverageState
+  - CandidateUnion (deterministic deduplication, evidence/provenance merge)
+  - MacroRepositoryDiscoveryChannel (transitional adapter wrapping legacy macro search)
+  - NullIssueDiscoveryChannel (fixture/test issue channel)
+  - HistoryPolicy / should_skip_candidate
+  - Candidate prefiltering (isolating repo hard filters from issue candidates)
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple, runtime_checkable
+
+from pydantic import BaseModel, Field
+
+from models import (
+    Candidate,
+    CandidateKind,
+    DiscoveryProvenance,
+    Evidence,
+    MacroTargetData,
+    OpportunityType,
+    OpportunitySignals,
+    ActivityMetrics,
+    VERIFICATION_SUSPECTED,
+)
+from github_client import GitHubClient
+
+logger = logging.getLogger("gitscan.discovery")
+
+
+# ── Task 2: Discovery Context Model ───────────────────────────────────────────
+
+class DiscoveryContext(BaseModel):
+    """
+    Compact typed representation of one discovery scan slice or slice parameters.
+    """
+    channel_name: str = Field(..., description="Target channel name, e.g. 'macro_repository'")
+    query_family: str = Field(default="ecosystem_shards", description="Query family or category")
+    language: Optional[str] = Field(default=None, description="Target programming language")
+    star_min: Optional[int] = Field(default=None, description="Lower star bound")
+    star_max: Optional[int] = Field(default=None, description="Upper star bound")
+    date_start: Optional[str] = Field(default=None, description="Pushed after date (YYYY-MM-DD)")
+    date_end: Optional[str] = Field(default=None, description="Pushed before date (YYYY-MM-DD)")
+    cursor: Optional[str] = Field(default=None, description="Pagination cursor")
+    page: int = Field(default=1, description="Page number")
+
+
+# ── Task 1: Discovery Channel Contract ────────────────────────────────────────
+
+@runtime_checkable
+class DiscoveryChannel(Protocol):
+    """
+    Standard contract for all candidate discovery sources.
+    Every channel produces Candidate objects, never legacy MacroTargetData.
+    """
+    name: str
+
+    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+        ...
+
+
+# ── Task 11: Discovery Coverage State Model ───────────────────────────────────
+
+class DiscoveryCoverageState(BaseModel):
+    """
+    Structured coverage tracking across channels, query families, languages, and slices.
+    Complements and wraps SearchSpaceSharder for multi-channel scalability.
+    """
+    coverage_shards: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+
+    @staticmethod
+    def make_shard_key(context: DiscoveryContext) -> str:
+        s_min = context.star_min if context.star_min is not None else "*"
+        s_max = context.star_max if context.star_max is not None else "*"
+        d_start = context.date_start or "*"
+        d_end = context.date_end or "*"
+        lang = context.language or "all"
+        return f"{context.channel_name}|{context.query_family}|{lang}|{s_min}-{s_max}|{d_start}..{d_end}"
+
+    def record_progress(
+        self,
+        context: DiscoveryContext,
+        total_found: int,
+        end_cursor: Optional[str] = None,
+    ) -> None:
+        key = self.make_shard_key(context)
+        self.coverage_shards[key] = {
+            "channel": context.channel_name,
+            "query_family": context.query_family,
+            "language": context.language,
+            "star_min": context.star_min,
+            "star_max": context.star_max,
+            "date_start": context.date_start,
+            "date_end": context.date_end,
+            "total_found": total_found,
+            "end_cursor": end_cursor,
+            "last_scanned_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def is_covered(self, context: DiscoveryContext) -> bool:
+        key = self.make_shard_key(context)
+        return key in self.coverage_shards
+
+
+# ── Task 5: Candidate Union & Deterministic Merge Logic ────────────────────────
+
+class CandidateUnion:
+    """
+    Deterministic candidate collector and deduplicator.
+    Merges candidates based on canonical_id (Task 3 & 5) while preserving:
+      - Discovery provenance union (all unique sources)
+      - Evidence preservation (stronger confidence/authority on collision, both on conflict)
+      - Opportunity type union
+      - Best-known metadata and activity metrics
+    """
+    def __init__(self) -> None:
+        self._candidates: Dict[str, Candidate] = {}
+
+    def add(self, candidate: Candidate) -> None:
+        cid = candidate.canonical_id
+        if cid not in self._candidates:
+            self._candidates[cid] = candidate
+            return
+
+        existing = self._candidates[cid]
+        merged = self._merge_candidates(existing, candidate)
+        self._candidates[cid] = merged
+
+    def extend(self, candidates: Iterable[Candidate]) -> None:
+        for c in candidates:
+            self.add(c)
+
+    def values(self) -> List[Candidate]:
+        return list(self._candidates.values())
+
+    def __len__(self) -> int:
+        return len(self._candidates)
+
+    def __getitem__(self, key: str) -> Candidate:
+        return self._candidates[key]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._candidates
+
+    @classmethod
+    def _merge_candidates(cls, c1: Candidate, c2: Candidate) -> Candidate:
+        """
+        Merge two Candidate objects representing the same entity into one.
+        Ensures no loss of evidence, provenance, or opportunity hints.
+        """
+        # 1. Merge Provenance: unique by (channel, query_family, query, source_ref)
+        provenance_map: Dict[Tuple[str, str, Optional[str], Optional[str]], DiscoveryProvenance] = {}
+        for p in c1.discovery_provenance + c2.discovery_provenance:
+            pkey = (p.channel, p.query_family, p.query, p.source_ref)
+            if pkey not in provenance_map:
+                provenance_map[pkey] = p
+
+        merged_provenance = list(provenance_map.values())
+
+        # 2. Merge Evidences: unique by (evidence_type, source_kind, source_url, extracted_claim)
+        # If identical source+claim, preserve the one with higher confidence/authority.
+        # If claims differ, preserve both.
+        evidence_map: Dict[Tuple[str, str, Optional[str], str], Evidence] = {}
+        for e in c1.evidences + c2.evidences:
+            ekey = (e.evidence_type, e.source_kind, e.source_url, e.extracted_claim)
+            if ekey not in evidence_map:
+                evidence_map[ekey] = e
+            else:
+                existing_e = evidence_map[ekey]
+                # Compare strength and confidence
+                if (e.confidence, e.supports_paid_claim) > (existing_e.confidence, existing_e.supports_paid_claim):
+                    evidence_map[ekey] = e
+
+        merged_evidences = list(evidence_map.values())
+
+        # 3. Merge Opportunity Types: set union
+        merged_opp_types = list(dict.fromkeys(c1.opportunity_types + c2.opportunity_types))
+
+        # 4. Merge Opportunity Signals: logical OR / richest values
+        s1 = c1.signals
+        s2 = c2.signals
+        merged_signals = OpportunitySignals(
+            has_contributor_reward=s1.has_contributor_reward or s2.has_contributor_reward,
+            has_project_funding_only=s1.has_project_funding_only or s2.has_project_funding_only,
+            has_security_bounty=s1.has_security_bounty or s2.has_security_bounty,
+            has_active_issue_bounty=s1.has_active_issue_bounty or s2.has_active_issue_bounty,
+            has_developer_grant=s1.has_developer_grant or s2.has_developer_grant,
+            is_friendly_only=s1.is_friendly_only or s2.is_friendly_only,
+            is_discontinued=s1.is_discontinued and s2.is_discontinued,
+            is_closed_prs=s1.is_closed_prs and s2.is_closed_prs,
+            payout_platform=s1.payout_platform or s2.payout_platform,
+            bounty_amount=s1.bounty_amount or s2.bounty_amount,
+            ai_policy=s1.ai_policy if s1.ai_policy != "Neutral" else s2.ai_policy,
+        )
+
+        # 5. Merge Activity Metrics: highest counts, most recent updated_at
+        a1 = c1.activity
+        a2 = c2.activity
+        merged_activity = ActivityMetrics(
+            stars=max(a1.stars, a2.stars),
+            forks=max(a1.forks, a2.forks),
+            merged_prs=max(a1.merged_prs, a2.merged_prs),
+            closed_prs=max(a1.closed_prs, a2.closed_prs),
+            open_issues=max(a1.open_issues, a2.open_issues),
+            closed_issues=max(a1.closed_issues, a2.closed_issues),
+            comments_count=max(a1.comments_count, a2.comments_count),
+            updated_at=a1.updated_at or a2.updated_at,
+        )
+
+        # 6. Preserve Node IDs and Metadata
+        repo_node_id = c1.repo_node_id or c2.repo_node_id
+        issue_node_id = c1.issue_node_id or c2.issue_node_id
+        issue_num = c1.issue_number if c1.issue_number is not None else c2.issue_number
+        issue_title = c1.issue_title or c2.issue_title
+        issue_url = c1.issue_url or c2.issue_url
+        description = c1.description if len(c1.description) >= len(c2.description) else c2.description
+        body_content = c1.body_content if len(c1.body_content) >= len(c2.body_content) else c2.body_content
+        language = c1.language or c2.language
+        funding_data = c1.funding_data or c2.funding_data
+
+        return Candidate(
+            candidate_id=c1.candidate_id or c2.candidate_id,
+            candidate_kind=c1.candidate_kind,
+            repo_name_with_owner=c1.repo_name_with_owner or c2.repo_name_with_owner,
+            repo_url=c1.repo_url or c2.repo_url,
+            repo_node_id=repo_node_id,
+            issue_node_id=issue_node_id,
+            issue_number=issue_num,
+            issue_title=issue_title,
+            issue_url=issue_url,
+            language=language,
+            description=description,
+            body_content=body_content,
+            activity=merged_activity,
+            evidences=merged_evidences,
+            opportunity_types=merged_opp_types,
+            signals=merged_signals,
+            funding_data=funding_data,
+            discovery_provenance=merged_provenance,
+        )
+
+
+# ── Task 6: Macro Repository Discovery Channel ────────────────────────────────
+
+class MacroRepositoryDiscoveryChannel:
+    """
+    Transitional discovery channel wrapping legacy GitHubClient.search_macro_ecosystems.
+    Converts MacroTargetData into canonical Candidate domain objects with provenance.
+    """
+    name: str = "macro_repository"
+
+    def __init__(self, github_client: GitHubClient) -> None:
+        self.github_client = github_client
+
+    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+        lang = context.language or ""
+        star_min = context.star_min if context.star_min is not None else 0
+        star_max = context.star_max if context.star_max is not None else 5000
+        date_start = context.date_start or ""
+        date_end = context.date_end or ""
+
+        macro_targets = self.github_client.search_macro_ecosystems(
+            language=lang,
+            star_min=star_min,
+            star_max=star_max,
+            pushed_after=date_start,
+            pushed_before=date_end,
+        )
+
+        now_str = datetime.now(timezone.utc).isoformat()
+        candidates: List[Candidate] = []
+        for mt in macro_targets:
+            cand = Candidate.from_macro_target(mt)
+            cand.discovery_provenance.append(
+                DiscoveryProvenance(
+                    channel=self.name,
+                    query_family=context.query_family,
+                    query=f"lang:{lang} stars:{star_min}..{star_max}",
+                    discovered_at=now_str,
+                    source_ref=mt.ref_id or None,
+                )
+            )
+            candidates.append(cand)
+
+        return candidates
+
+
+# ── Task 7: Test / Fixture Issue Channel ──────────────────────────────────────
+
+class NullIssueDiscoveryChannel:
+    """
+    Fixture / test discovery channel demonstrating issue-native discovery.
+    Returns CandidateKind.ISSUE objects that flow directly through CandidateUnion
+    and evaluation without ever passing through MacroTargetData.
+    """
+    name: str = "test_issue_channel"
+
+    def __init__(self, sample_candidates: Optional[List[Candidate]] = None) -> None:
+        self.sample_candidates = sample_candidates or []
+
+    def discover(self, context: DiscoveryContext) -> List[Candidate]:
+        now_str = datetime.now(timezone.utc).isoformat()
+        results: List[Candidate] = []
+        for cand in self.sample_candidates:
+            c_copy = cand.model_copy(deep=True)
+            c_copy.discovery_provenance.append(
+                DiscoveryProvenance(
+                    channel=self.name,
+                    query_family=context.query_family,
+                    query="test_issue_query",
+                    discovered_at=now_str,
+                    source_ref=cand.issue_node_id or f"ISSUE_{cand.issue_number}",
+                )
+            )
+            results.append(c_copy)
+        return results
+
+
+# ── Task 10: Extracted History Skip Decision Helper ───────────────────────────
+
+def should_skip_candidate(
+    candidate: Candidate | str,
+    history: Dict[str, Any],
+    review_retry_ttl_seconds: int = 3600,
+    normal_skip_days: int = 30,
+) -> bool:
+    """
+    Deterministic history retry & skip policy (Task 10).
+    Shared by production scanner and all unit tests.
+
+    Returns:
+      True: candidate should be SKIPPED (already processed recently)
+      False: candidate should be PROCESSED (never seen or eligible for re-scan)
+    """
+    # Resolve lookup key: canonical_id or repo_url or raw string
+    if isinstance(candidate, Candidate):
+        # Check canonical_id first, fallback to repo_url / target_url
+        key = candidate.canonical_id
+        entry = history.get(key)
+        if not entry and candidate.target_url in history:
+            entry = history.get(candidate.target_url)
+        item_updated = candidate.activity.updated_at or ""
+    else:
+        key = str(candidate)
+        entry = history.get(key)
+        item_updated = ""
+
+    if not entry:
+        # Never-seen candidate -> do not skip
+        return False
+
+    h_status = entry.get("verification_status", "")
+    h_review = entry.get("requires_deep_review", False)
+
+    # 1. SUSPECTED or requires_deep_review targets: short retry TTL
+    if h_status == VERIFICATION_SUSPECTED or h_review:
+        last_scanned = entry.get("last_scanned_at", "")
+        if last_scanned and review_retry_ttl_seconds > 0:
+            try:
+                s_dt = datetime.fromisoformat(last_scanned.replace("Z", "+00:00"))
+                now_dt = datetime.now(timezone.utc)
+                if (now_dt - s_dt).total_seconds() < review_retry_ttl_seconds:
+                    return True  # Within TTL -> skip
+            except ValueError:
+                pass
+        # Past review TTL (or review_retry_ttl_seconds == 0) -> do NOT skip
+        return False
+
+    # 2. Normal scanned targets: 30-day skip unless new updates pushed
+    history_updated = entry.get("updated_at", "")
+    if item_updated and history_updated:
+        try:
+            h_dt = datetime.fromisoformat(history_updated.replace("Z", "+00:00"))
+            i_dt = datetime.fromisoformat(item_updated.replace("Z", "+00:00"))
+            if (i_dt - h_dt).total_seconds() < normal_skip_days * 86400:
+                return True  # No meaningful update within 30 days -> skip
+            return False  # Updated since last scan -> do not skip
+        except ValueError:
+            if item_updated <= history_updated:
+                return True
+            return False
+    elif item_updated and history_updated and item_updated <= history_updated:
+        return True
+
+    # If entry exists without timestamp comparisons, default to skipping
+    return True
+
+
+# ── Task 12: Candidate Prefiltering (Repo vs Issue Isolation) ──────────────────
+
+def _prefilter_repository_candidate(candidate: Candidate) -> Tuple[bool, str]:
+    """
+    Repo-specific structural hard filters.
+    Requires merged PR thresholds and merge rate.
+    """
+    # Dynamic PR thresholding
+    pr_threshold = 100
+    lower_desc = (candidate.description or "").lower()
+    lower_body = (candidate.body_content or "").lower()
+    combined_text = f"{lower_desc} {lower_body}"
+
+    has_bounty_signals = (
+        any(
+            e.supports_paid_claim
+            or e.evidence_type in ("payout_policy", "security_bounty_policy", "grant_program")
+            for e in candidate.evidences
+        )
+        or any(
+            t in (OpportunityType.CONTRIBUTOR_BOUNTY, OpportunityType.SECURITY_BOUNTY, OpportunityType.DEVELOPER_GRANT)
+            for t in candidate.opportunity_types
+        )
+        or any(
+            w in combined_text
+            for w in [
+                "algora", "polar.sh", "gitcoin", "opencollective", "bountysource",
+                "opire", "paid contributor", "contributor bounty", "developer grant",
+                "bug bounty", "immunefi", "hackerone", "huntr", "bugcrowd",
+            ]
+        )
+    )
+
+    if has_bounty_signals:
+        pr_threshold = 15
+
+    if candidate.activity.merged_prs <= pr_threshold:
+        return False, f"Low community activity: {candidate.activity.merged_prs} merged PRs (threshold: >{pr_threshold})"
+
+    if candidate.activity.merge_rate < 0.15:
+        return False, f"Low merge rate: {candidate.activity.merge_rate:.2f} (threshold: >=0.15)"
+
+    return True, "Passed repository structural filters"
+
+
+def prefilter_candidate(candidate: Candidate) -> Tuple[bool, str]:
+    """
+    Phase 3A Task 12: Central candidate prefilter.
+    Isolates repository-only conditions (such as 100 merged PR minimum)
+    so ISSUE candidates are NEVER rejected by repository metrics.
+    """
+    if candidate.candidate_kind == CandidateKind.ISSUE:
+        # Issue-specific prefilters
+        if not candidate.issue_url and candidate.issue_number is None:
+            return False, "Issue candidate missing issue URL or number"
+        return True, "Passed issue prefilter"
+
+    # Repository candidates run through isolated repo filters
+    return _prefilter_repository_candidate(candidate)

@@ -83,7 +83,7 @@ def test_response_parser_verified():
         ),
         readme="We pay contributors via Polar: https://polar.sh/org/funded-repo",
         has_bounty_md=True,
-        bounty_policy="bounties offered on all issues labeled bounty"
+        bounty_policy="Paid bounties offered on all issues labeled bounty via Polar: $50-$500 per issue."
     )
 
     mock_jev_resp = {

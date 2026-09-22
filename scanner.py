@@ -23,7 +23,17 @@ from typing import List, Dict, Any
 
 from github_client import GitHubClient, GitHubClientError
 from ai_orchestrator import AIOrchestrator
+from discovery import (
+    DiscoveryChannel,
+    DiscoveryContext,
+    CandidateUnion,
+    MacroRepositoryDiscoveryChannel,
+    should_skip_candidate,
+    prefilter_candidate,
+)
 from models import (
+    Candidate,
+    CandidateKind,
     MacroTargetData,
     AIVerdict,
     ScanConfig,
@@ -280,8 +290,13 @@ class Scanner:
 
     def __init__(self, config: ScanConfig) -> None:
         self._config = config
-        self._github: GitHubClient
-        self._minimax: MiniMaxAnalyzer
+        self._github: GitHubClient = GitHubClient(self._config)
+        self.ai_orchestrator: AIOrchestrator = AIOrchestrator(self._config)
+
+        # Phase 3A Task 8: Discovery channel registry
+        self.discovery_channels: List[DiscoveryChannel] = [
+            MacroRepositoryDiscoveryChannel(self._github)
+        ]
 
         self._target_results: List[TargetEntry] = []
         self._suspected_review: List[TargetEntry] = []
@@ -404,132 +419,87 @@ class Scanner:
                     lang, star_min, star_max,
                 )
 
-                # ── Phase 1: Macro Ecosystem Search Only ─────────────────────
-                try:
-                    macros = self._github.search_macro_ecosystems(
-                        lang, star_min, star_max, date_start, date_end
-                    )
-                    total_found = len(macros)
-                except GitHubClientError as exc:
-                    logger.error("Search failed: %s", exc)
-                    if iteration == 1:
-                        raise ScannerError(f"Search failed: {exc}") from exc
-                    else:
-                        break
+                # ── Phase 1: Candidate-Native Multi-Channel Discovery (Task 1 & 8) ───
+                context = DiscoveryContext(
+                    channel_name="macro_repository",
+                    query_family="ecosystem_shards",
+                    language=lang,
+                    star_min=star_min,
+                    star_max=star_max,
+                    date_start=date_start,
+                    date_end=date_end,
+                )
+                discovered_candidates: List[Candidate] = []
+                for channel in self.discovery_channels:
+                    try:
+                        cands = channel.discover(context)
+                        discovered_candidates.extend(cands)
+                    except GitHubClientError as exc:
+                        logger.error("Discovery channel '%s' failed: %s", getattr(channel, "name", "unknown"), exc)
+                        if iteration == 1:
+                            raise ScannerError(f"Search failed: {exc}") from exc
+                        else:
+                            break
 
+                total_found = len(discovered_candidates)
                 # Commit progress
                 self.sharder.commit_and_advance(total_found)
 
-                # ── Deduplication + Re-process logic ─────────────────────────
-                targets_to_process: List[MacroTargetData] = []
+                # ── Deduplication + Provenance Merge (Task 3, 5 & 10) ──────────
+                candidate_union = CandidateUnion()
+                candidate_union.extend(discovered_candidates)
 
-                for item in macros:
-                    url = item.repo_url
-                    if url in seen_urls:
+                candidates_to_process: List[Candidate] = []
+                review_ttl = getattr(self._config, "review_retry_ttl_seconds", 3600)
+
+                for cand in candidate_union.values():
+                    cid = cand.canonical_id
+                    target_url = cand.target_url
+                    if cid in seen_urls or target_url in seen_urls:
                         continue
-                    seen_urls.add(url)
+                    seen_urls.add(cid)
+                    seen_urls.add(target_url)
 
-                    if url in self._scanned_history:
-                        hist_entry = self._scanned_history[url]
-                        h_status = hist_entry.get("verification_status", "")
-                        h_review = hist_entry.get("requires_deep_review", False)
+                    # Task 10: Extracted history skip decision helper
+                    if should_skip_candidate(cand, self._scanned_history, review_retry_ttl_seconds=review_ttl):
+                        continue
 
-                        # Phase 2.6 Task 1: SUSPECTED or requires_deep_review targets must NOT receive long 30-day skip!
-                        if h_status == VERIFICATION_SUSPECTED or h_review:
-                            last_scanned = hist_entry.get("last_scanned_at", "")
-                            review_ttl = getattr(self._config, "review_retry_ttl_seconds", 3600)
-                            if last_scanned and review_ttl > 0:
-                                try:
-                                    s_dt = datetime.fromisoformat(last_scanned.replace("Z", "+00:00"))
-                                    now_dt = datetime.now(timezone.utc)
-                                    if (now_dt - s_dt).total_seconds() < review_ttl:
-                                        continue
-                                except ValueError:
-                                    pass
-                            # Beyond review_ttl (or if review_ttl == 0), do NOT skip! Eligible for review/re-scan.
-                        else:
-                            history_updated = hist_entry.get("updated_at", "")
-                            item_updated = item.updated_at or ""
-                            
-                            if item_updated and history_updated:
-                                try:
-                                    h_dt = datetime.fromisoformat(history_updated.replace("Z", "+00:00"))
-                                    i_dt = datetime.fromisoformat(item_updated.replace("Z", "+00:00"))
-                                    if (i_dt - h_dt).total_seconds() < 30 * 86400:
-                                        continue
-                                except ValueError:
-                                    if item_updated <= history_updated:
-                                        continue
-                            elif item_updated <= history_updated:
-                                continue
-                    targets_to_process.append(item)
+                    candidates_to_process.append(cand)
 
-                stats["candidates"] += len(targets_to_process)
+                stats["candidates"] += len(candidates_to_process)
 
-                if not targets_to_process:
+                if not candidates_to_process:
                     logger.warning("No new/updated targets found in this iteration.")
                     continue
 
-                # ── Phase 2: Structural Hard Filters ─────────────────────────
-                filtered_targets: List[MacroTargetData] = []
-                for t in targets_to_process:
-                    # Dynamic PR thresholding:
-                    # Default: 100 merged PRs required.
-                    # Lower to 15 if contributor bounty or security signals are present.
-                    pr_threshold = 100
-                    lower_readme = t.readme.lower()
-                    lower_security = t.security_policy.lower()
-                    lower_bounty = t.bounty_policy.lower()
-                    combined_text = f"{lower_readme} {lower_security} {lower_bounty}"
-
-                    has_bounty_signals = (
-                        t.has_bounty_md
-                        or t.has_security_md
-                        or t.has_funding_yml
-                        or "algora" in combined_text
-                        or "polar.sh" in combined_text
-                        or "gitcoin" in combined_text
-                        or "opencollective" in combined_text
-                        or "bountysource" in combined_text
-                        or "opire" in combined_text
-                        or "paid contributor" in combined_text
-                        or "contributor bounty" in combined_text
-                        or "developer grant" in combined_text
-                        or "bug bounty" in combined_text
-                        or "immunefi" in combined_text
-                        or "hackerone" in combined_text
-                        or "huntr" in combined_text
-                        or "bugcrowd" in combined_text
-                    )
-                    if has_bounty_signals:
-                        pr_threshold = 15
-
-                    if t.merged_prs <= pr_threshold:
-                        logger.info(f"| [FILTERED] {t.repo_url} | Merged PRs: {t.merged_prs} (Threshold: >{pr_threshold}) | Reason: Low community activity")
-                        continue
-
-                    passed, reason = t.passes_hard_filters()
+                # ── Phase 2: Candidate Prefilters (Task 12) ───────────────────
+                filtered_candidates: List[Candidate] = []
+                for cand in candidates_to_process:
+                    passed, reason = prefilter_candidate(cand)
                     if passed:
-                        pushed_date = t.updated_at[:10] if t.updated_at else "Unknown"
-                        logger.info(f"[PROCEEDING] Repo: {t.repo_name_with_owner} | Stars: {t.stars} | Merged PRs: {t.merged_prs} | Pushed: {pushed_date}")
-                        filtered_targets.append(t)
+                        pushed_date = cand.activity.updated_at[:10] if cand.activity.updated_at else "Unknown"
+                        logger.info(f"[PROCEEDING] Candidate: {cand.canonical_id} | Stars: {cand.activity.stars} | Merged PRs: {cand.activity.merged_prs} | Pushed: {pushed_date}")
+                        filtered_candidates.append(cand)
                     else:
                         logger.info(
-                            "Dropped: Hard filter rejected [%s]: %s",
-                            t.repo_name_with_owner,
+                            "Dropped: Prefilter rejected [%s]: %s",
+                            cand.canonical_id,
                             reason,
                         )
 
-                stats["hard_filtered"] += len(filtered_targets)
+                stats["hard_filtered"] += len(filtered_candidates)
 
-                if not filtered_targets:
+                if not filtered_candidates:
                     logger.info("All candidates rejected by hard filters. Next iteration.")
                     continue
 
-                # ── Phase 3: Token-Aware Batching & AI Due Diligence ─────────
-                for t in filtered_targets:
-                    tokens = t.estimate_tokens()
-                    self._ai_pending_queue.append(t)
+                # ── Phase 3: Token-Aware Batching & AI Due Diligence (Task 9 Adapter) ───
+                for cand in filtered_candidates:
+                    # Transitional adapter: Convert repository Candidate to MacroTargetData for batch AI
+                    # Note: Issue candidates are not routed to MacroTargetData (Task 12)
+                    macro = cand.to_macro_target()
+                    tokens = macro.estimate_tokens()
+                    self._ai_pending_queue.append(macro)
                     self._ai_pending_tokens += tokens
 
                 # SAFETY CATCH #3: Prevent AI Queue Stagnation

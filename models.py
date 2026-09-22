@@ -177,6 +177,7 @@ class MacroTargetData(BaseModel):
     """Data for Ecosystem Macro-Targets finding grant programs & sponsorships."""
     repo_url: str
     repo_name_with_owner: str
+    repo_node_id: Optional[str] = None
     ref_id: str = ""
     description: str = ""
     readme: str = ""
@@ -356,7 +357,9 @@ PAID_EVIDENCE_ALLOWLIST = {
 
 def classify_bounty_policy(text: str) -> tuple[str, bool, float, str]:
     """
-    Phase 2.6 Task 3: Deterministic semantic classifier for BOUNTY.md content.
+    Phase 2.6 Task 3 & Phase 3A Pre-Flight 1: Deterministic semantic classifier for BOUNTY.md content.
+    Rule: supports_paid_claim=True requires BOTH contributor/reward context AND explicit monetary context.
+    Negative context (volunteer-only, reputation points, non-cash, etc.) decisively overrides.
     Returns: (evidence_type, supports_paid_claim, confidence, explanation)
     """
     if not text or not text.strip():
@@ -379,33 +382,53 @@ def classify_bounty_policy(text: str) -> tuple[str, bool, float, str]:
         "we do not offer bounties", "no bounty", "no bounties", "no monetary",
         "handled elsewhere", "reported elsewhere", "may consider rewards in the future",
         "may consider bounties in the future",
+        # Phase 3A Pre-Flight 1: Non-cash / volunteer / reputation reward negatives
+        "volunteer-only", "volunteer only", "volunteer-based", "volunteer based",
+        "community points", "reputation badges", "reputation badge", "reputation points",
+        "non-cash", "non-cash rewards", "non-monetary", "non-monetary rewards",
+        "no cash", "no cash payouts", "no cash payout",
+        "recognize contributors who", "recognizes contributors who",
+        "swag only", "recognition only", "badge only", "badges only",
     ]
     if any(p in lower for p in negative_patterns):
         return (
             EvidenceType.NEGATIVE_POLICY.value,
             False,
             0.95,
-            "Bounty policy states bounties are discontinued, unpaid, or handled elsewhere",
+            "Bounty policy states bounties are discontinued, unpaid, volunteer-only, non-cash, or handled elsewhere",
         )
 
     # 2. Non-monetary rewards only (swag/stickers without cash)
-    has_swag = any(s in lower for s in ["swag", "t-shirt", "stickers", "hall of fame", "shoutout", "badge"])
+    has_swag = any(s in lower for s in ["swag", "t-shirt", "stickers", "hall of fame", "shoutout", "badge", "badges", "points", "reputation", "recognition"])
     has_currency_amount = bool(re.search(r"(\$|€|£)\s*\d+|\d+\s*(?:usd|eur|usdc|usdt|dollars)", lower))
-    has_cash_indicator = any(c in lower for c in ["$", "usd", "eur", "usdt", "usdc", "cash", "crypto", "dollars", "payment", "paid per", "payout", "payouts", "per merged pr", "per accepted"])
+    has_cash_indicator = any(c in lower for c in [
+        "$", "€", "£", "usd", "eur", "usdt", "usdc", "cash", "crypto", "dollars",
+        "payment", "paid", "pay", "payout", "payouts", "compensation", "compensat",
+        "crypto payment", "financial compensation", "monetary reward", "monetary compensation",
+        "polar", "algora", "opire",
+        "per merged pr", "per accepted",
+    ])
 
     if has_swag and not (has_cash_indicator or has_currency_amount):
         return (
             EvidenceType.NEGATIVE_POLICY.value,
             False,
             0.90,
-            "Bounty policy offers non-monetary rewards only (swag/recognition)",
+            "Bounty policy offers non-monetary rewards only (swag/recognition/points)",
         )
 
     # 3. Active monetary bounty
+    # Rule: supports_paid_claim=True requires BOTH:
+    #   contributor/reward context AND explicit monetary context
+    has_monetary_context = has_currency_amount or has_cash_indicator
     has_bounty_word = any(b in lower for b in ["bounty", "bounties", "reward", "rewards", "compensat", "payout", "payouts"])
-    has_contributor_context = any(w in lower for w in ["contributor", "issue", "issues", "pr", "pull request", "merged", "accepted", "offered", "polar", "algora", "opire", "fixing"])
+    has_contributor_context = any(w in lower for w in [
+        "contributor", "contributors", "issue", "issues", "pr", "pull request",
+        "merged", "accepted", "offered", "polar", "algora", "opire", "fixing",
+        "developer", "developers",
+    ])
 
-    if has_currency_amount or (has_bounty_word and (has_cash_indicator or has_contributor_context)):
+    if has_monetary_context and (has_contributor_context or has_bounty_word):
         return (
             EvidenceType.PAYOUT_POLICY.value,
             True,
@@ -413,7 +436,7 @@ def classify_bounty_policy(text: str) -> tuple[str, bool, float, str]:
             "Explicit monetary compensation terms for contributors",
         )
 
-    # 4. Ambiguous / generic mention without concrete payout terms
+    # 4. Ambiguous / generic mention without concrete monetary payout terms
     return (
         EvidenceType.PAYOUT_POLICY.value,
         False,
@@ -424,21 +447,45 @@ def classify_bounty_policy(text: str) -> tuple[str, bool, float, str]:
 
 def is_monetary_security_policy(text: str) -> bool:
     """
-    Phase 2.6 Task 4: Distinguishes genuine monetary security bounties from
+    Phase 2.6 Task 4 & Phase 3A Pre-Flight 2: Distinguishes genuine monetary security bounties from
     unpaid disclosure policies, explicit platform negations, and discontinued programs.
+    Evaluates global negative statements BEFORE positive platform URLs or platform names.
+    Precedence:
+      explicit negative / discontinued > platform-specific negative > positive monetary terms > platform URL
+    A platform URL alone is supporting evidence, NOT sufficient proof.
     """
     if not text:
         return False
     lower = text.lower()
 
-    # 1. Platform negation / unpaid statement checks
+    # 1. Global explicit negative / discontinued / unpaid statements (evaluated FIRST)
+    global_negative_patterns = [
+        "no monetary", "no monetary reward", "no monetary rewards", "not monetary",
+        "reports are unpaid", "reports are not paid", "unpaid", "not paid",
+        "volunteer-based", "volunteer based", "volunteer-only", "volunteer only",
+        "no bounty", "no bounties", "no active bounty", "no active bounties",
+        "no reward", "no rewards", "we do not offer bounties", "does not offer bounties",
+        "we do not pay", "does not pay", "pays nothing", "no cash", "no cash payouts",
+        "bounty payments ended", "bounties ended", "program ended", "bounty ended",
+        "ended the bounty", "ended in", "rewards are no longer",
+        "previously used", "reference only", "for reference only",
+        "for historical information", "historical reference", "historical information",
+        "migrated away", "discontinued", "paused",
+        "swag only", "hall of fame only", "recognition only", "badges only",
+    ]
+    if any(neg in lower for neg in global_negative_patterns):
+        return False
+
+    # 2. Platform-specific negative checks
     platforms = ["immunefi", "hackerone", "bugcrowd", "huntr"]
     found_platforms = [p for p in platforms if p in lower]
-
     if found_platforms:
-        # Check for direct negation on the platform
         for p in found_platforms:
-            for neg in ["do not use", "don't use", "does not use", "not using", "has no", "have no", "not paid", "unpaid", "migrated away", "ended"]:
+            for neg in [
+                "do not use", "don't use", "does not use", "not using",
+                "has no", "have no", "not participating", "left", "inactive",
+                "retired", "ended", "unpaid", "not paid",
+            ]:
                 if (
                     f"{neg} {p}" in lower
                     or f"{neg} a {p}" in lower
@@ -447,25 +494,35 @@ def is_monetary_security_policy(text: str) -> bool:
                     or f"{p} bounty is not" in lower
                     or f"{p} has no" in lower
                     or f"{p} and ended" in lower
+                    or f"{p} is unpaid" in lower
                 ):
                     return False
 
-        if any(neg in lower for neg in ["not paid", "unpaid", "no bounty", "no bounties", "ended the bounty"]):
+    # 3. Positive monetary terms & context
+    has_currency_amount = bool(re.search(r"(\$|€|£)\s*\d+|\d+\s*(?:usd|eur|usdc|usdt|dollars)", lower))
+    has_cash_indicator = any(c in lower for c in [
+        "$", "€", "£", "usd", "eur", "usdt", "usdc", "cash", "crypto",
+        "bounty payout", "payouts", "monetary reward", "paid bounty", "reward pool",
+        "payouts up to", "bounties up to", "eligible for payout", "eligible for bounty",
+        "eligible for reward",
+    ])
+    has_positive_monetary = has_currency_amount or has_cash_indicator
+
+    # 4. Platform URL check (supporting evidence, requires positive monetary terms)
+    if found_platforms:
+        has_platform_url = any(f"{p}.com" in lower or f"{p}.dev" in lower for p in found_platforms)
+        # Platform URL alone is supporting evidence, not sufficient proof
+        if has_platform_url and has_positive_monetary:
+            return True
+        if has_platform_url and not has_positive_monetary:
             return False
 
-        # If platform is found and not negated, check for positive bounty context
-        has_platform_url = any(f"{p}.com" in lower or f"{p}.dev" in lower for p in found_platforms)
-        has_reward_context = any(w in lower for w in ["bounty", "reward", "payout", "vulnerability reward", "$", "usd", "cash", "eligible"])
-        if has_platform_url or has_reward_context:
+        if has_positive_monetary:
             return True
 
-    # 2. General non-platform monetary check
-    if any(neg in lower for neg in ["not paid", "unpaid", "no bounty", "no reward", "we do not pay", "no monetary"]):
-        return False
-
-    has_bounty_word = any(w in lower for w in ["bounty", "reward", "payout", "vulnerability reward", "hall of fame with reward"])
-    has_cash_indicator = any(c in lower for c in ["$", "usd", "eur", "usdt", "usdc", "cash", "crypto", "paid"])
-    return has_bounty_word and has_cash_indicator
+    # 5. General non-platform monetary check
+    has_bounty_word = any(w in lower for w in ["bounty", "reward", "payout", "vulnerability reward"])
+    return has_bounty_word and has_positive_monetary
 
 
 def is_open_developer_grant(text: str) -> bool:
@@ -558,6 +615,17 @@ class CandidateKind(str, Enum):
     ISSUE = "issue"
 
 
+class DiscoveryProvenance(BaseModel):
+    """
+    Phase 3A Task 4: Preserves discovery channel history for multi-channel attribution.
+    """
+    channel: str = Field(..., description="Discovery channel identifier, e.g. 'macro_repository'")
+    query_family: str = Field(..., description="Query family category, e.g. 'ecosystem_shards'")
+    query: Optional[str] = Field(default=None, description="Specific query string or filter parameters")
+    discovered_at: str = Field(..., description="ISO 8601 timestamp when candidate was discovered")
+    source_ref: Optional[str] = Field(default=None, description="External or batch identifier if present")
+
+
 class ActivityMetrics(BaseModel):
     stars: int = 0
     forks: int = 0
@@ -601,6 +669,8 @@ class Candidate(BaseModel):
     candidate_kind: CandidateKind = CandidateKind.REPO
     repo_name_with_owner: str
     repo_url: str
+    repo_node_id: Optional[str] = None
+    issue_node_id: Optional[str] = None
     issue_number: Optional[int] = None
     issue_title: Optional[str] = None
     issue_url: Optional[str] = None
@@ -612,6 +682,31 @@ class Candidate(BaseModel):
     opportunity_types: List[OpportunityType] = Field(default_factory=list)
     signals: OpportunitySignals = Field(default_factory=OpportunitySignals)
     funding_data: Optional[RepositoryFundingData] = None
+    discovery_provenance: List[DiscoveryProvenance] = Field(default_factory=list)
+
+    @property
+    def canonical_id(self) -> str:
+        """
+        Phase 3A Task 3: Stable canonical identity.
+        Format:
+          issue:
+            github:issue:<issue_node_id>
+            or issue:<owner>/<repo>#<issue_number>
+          repo:
+            github:repo:<repo_node_id>
+            or repo:<owner>/<repo>
+        """
+        if self.candidate_kind == CandidateKind.ISSUE:
+            if self.issue_node_id:
+                return f"github:issue:{self.issue_node_id}"
+            repo_part = self.repo_name_with_owner or "unknown"
+            num = self.issue_number if self.issue_number is not None else 0
+            return f"issue:{repo_part}#{num}"
+        else:
+            if self.repo_node_id:
+                return f"github:repo:{self.repo_node_id}"
+            repo_part = self.repo_name_with_owner or "unknown"
+            return f"repo:{repo_part}"
 
     @property
     def target_url(self) -> str:
@@ -762,6 +857,7 @@ class Candidate(BaseModel):
             candidate_kind=CandidateKind.REPO,
             repo_name_with_owner=target.repo_name_with_owner,
             repo_url=target.repo_url,
+            repo_node_id=target.repo_node_id,
             language=target.language,
             description=target.description,
             body_content=target.readme,
@@ -799,6 +895,7 @@ class Candidate(BaseModel):
         return MacroTargetData(
             repo_url=self.repo_url,
             repo_name_with_owner=self.repo_name_with_owner,
+            repo_node_id=self.repo_node_id,
             ref_id=self.candidate_id,
             description=self.description,
             readme=self.body_content,

@@ -86,7 +86,24 @@ class AIOrchestrator:
                     if target_obj:
                         finalized_results.append(finalize_verdict(target_obj, verdict))
                     else:
-                        finalized_results.append(verdict)
+                        # Phase 3A Pre-Flight 3: Fail-closed on unmatched provider verdicts.
+                        # Never return an unfinalized VERIFIED verdict.
+                        logger.warning(
+                            "⚠️ Unmatched AI verdict (ref_id=%s, target_url=%s) could not be mapped to any input target. "
+                            "Failing closed: converting to safe SUSPECTED record.",
+                            verdict.ref_id, verdict.target_url,
+                        )
+                        safe_verdict = verdict.model_copy()
+                        safe_verdict.verification_status = "SUSPECTED"
+                        safe_verdict.is_confirmed_paid = False
+                        safe_verdict.requires_deep_review = True
+                        safe_verdict.priority_score = "Review Required"
+                        safe_verdict.funding_scale = "Unmatched Target"
+                        safe_verdict.reasoning = (
+                            f"[UNMATCHED TARGET] Provider verdict could not be matched to input targets. "
+                            f"Failing closed to safe SUSPECTED. Original reasoning: {verdict.reasoning}"
+                        )
+                        finalized_results.append(safe_verdict)
                 return finalized_results
             except Exception as exc:
                 last_exc = exc
