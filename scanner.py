@@ -33,6 +33,8 @@ from discovery import (
     MacroRepositoryDiscoveryChannel,
     PaidIssueDiscoveryChannel,
     FriendlyRepositoryDiscoveryChannel,
+    SecurityBountyDiscoveryChannel,
+    DeveloperGrantDiscoveryChannel,
     FRIENDLY_TRACK,
     PAID_TRACKS,
     _coerce_batch,
@@ -49,7 +51,12 @@ from models import (
     ScanResult,
     TargetEntry,
     TrackOutcome,
+    TRACK_PAID_REPO,
+    TRACK_PAID_ISSUE,
+    TRACK_SECURITY,
+    TRACK_GRANT,
     aggregate_track_outcomes,
+    is_qualifying_track_outcome,
     merge_track_outcome_maps,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
@@ -60,6 +67,8 @@ from models import (
 )
 from paid_issues import verify_paid_issue_candidate
 from friendly_repos import verify_friendly_repository
+from security_bounties import verify_security_bounty
+from grants import verify_developer_grant
 
 logger = logging.getLogger("gitscan.scanner")
 
@@ -377,11 +386,14 @@ class Scanner:
         self._github: GitHubClient = GitHubClient(self._config)
         self.ai_orchestrator: AIOrchestrator = AIOrchestrator(self._config)
 
-        # Phase 3A Task 8: Discovery channel registry (3B: + paid issues, 3C: + friendly repos)
+        # Phase 3A Task 8: Discovery channel registry
+        # (3B: paid issues, 3C: friendly repos, 3D: security + grant)
         self.discovery_channels: List[DiscoveryChannel] = [
             MacroRepositoryDiscoveryChannel(self._github),
             PaidIssueDiscoveryChannel(self._github),
             FriendlyRepositoryDiscoveryChannel(self._github),
+            SecurityBountyDiscoveryChannel(self._github),
+            DeveloperGrantDiscoveryChannel(self._github),
         ]
 
         self._target_results: List[TargetEntry] = []
@@ -642,13 +654,17 @@ class Scanner:
                 for cand, plan in candidates_to_process:
                     outcomes: Dict[str, TrackOutcome] = {}
                     for item in plan:
-                        if item.track == "paid_repo":
+                        if item.track == TRACK_PAID_REPO:
                             # Async: AI queue produces the paid_repo outcome on flush.
                             self._route_repository_candidate(cand)
                         elif item.track == FRIENDLY_TRACK:
                             outcomes[FRIENDLY_TRACK] = self._route_friendly_repository_candidate(cand, stats=stats)
-                        elif item.track == "paid_issue":
-                            outcomes["paid_issue"] = self._route_issue_candidate(cand, stats=stats)
+                        elif item.track == TRACK_SECURITY:
+                            outcomes[TRACK_SECURITY] = self._route_security_candidate(cand, stats=stats)
+                        elif item.track == TRACK_GRANT:
+                            outcomes[TRACK_GRANT] = self._route_grant_candidate(cand, stats=stats)
+                        elif item.track == TRACK_PAID_ISSUE:
+                            outcomes[TRACK_PAID_ISSUE] = self._route_issue_candidate(cand, stats=stats)
                     if outcomes:
                         entry = self._apply_track_outcomes(cand, outcomes)
                         if entry is not None and not self._config.dry_run and entry.verification_status == VERIFICATION_VERIFIED:
@@ -766,19 +782,12 @@ class Scanner:
                         verdict.is_confirmed_paid
                         and verdict.legitimacy_score >= 6
                     )
-                    if not is_gold_mine and not (
-                        verdict.verification_status == VERIFICATION_SUSPECTED
-                        or verdict.requires_deep_review
-                    ):
-                        logger.warning(
-                            "🗑️ [DISCARDED]: %s | Status: %s | Legit: %d | Platform: %s | Reason: %s",
-                            url, verdict.verification_status, verdict.legitimacy_score,
-                            verdict.payout_platform, verdict.reasoning or verdict.roi_summary,
-                        )
-                        continue
 
+                    # Phase 3D pre-flight 1: EVERY evaluated track produces a
+                    # TrackOutcome (including NONE). Qualification is decided later
+                    # by the canonical aggregation, not by dropping the outcome.
                     outcome = TrackOutcome(
-                        track="paid_repo",
+                        track=TRACK_PAID_REPO,
                         verification_status=verdict.verification_status,
                         opportunity_types=verdict.opportunity_types,
                         is_confirmed_paid=bool(getattr(verdict, "is_confirmed_paid", False)),
@@ -789,7 +798,7 @@ class Scanner:
                         evidences=verdict.evidences,
                         evaluated_at=datetime.now(timezone.utc).isoformat(),
                     )
-                    entry = self._apply_track_outcomes(source_candidate, {"paid_repo": outcome})
+                    self._apply_track_outcomes(source_candidate, {TRACK_PAID_REPO: outcome})
 
                     if is_gold_mine:
                         logger.info(
@@ -801,7 +810,7 @@ class Scanner:
                             verdict.funding_scale,
                             verdict.evidence_url or "N/A",
                         )
-                    else:
+                    elif verdict.verification_status == VERIFICATION_SUSPECTED or verdict.requires_deep_review:
                         logger.info(
                             "🔍 [REQUIRES REVIEW PRESERVED]: %s (%s) | Status: %s | Reason: %s",
                             url,
@@ -809,7 +818,12 @@ class Scanner:
                             verdict.verification_status,
                             verdict.reasoning or verdict.roi_summary,
                         )
-                    _ = entry
+                    else:
+                        logger.info(
+                            "🗑️ [PAID TRACK NOT QUALIFYING]: %s | Status: %s | Legit: %d | Reason: %s",
+                            url, verdict.verification_status, verdict.legitimacy_score,
+                            verdict.reasoning or verdict.roi_summary,
+                        )
 
                 if not self._config.dry_run:
                     self._safe_write_sink()
@@ -834,11 +848,15 @@ class Scanner:
 
         specs: List[tuple] = []
         if MacroRepositoryDiscoveryChannel.name in channels:
-            specs.append(("paid_repo", MacroRepositoryDiscoveryChannel.name))
+            specs.append((TRACK_PAID_REPO, MacroRepositoryDiscoveryChannel.name))
         if FriendlyRepositoryDiscoveryChannel.name in channels:
             specs.append((FRIENDLY_TRACK, FriendlyRepositoryDiscoveryChannel.name))
+        if SecurityBountyDiscoveryChannel.name in channels:
+            specs.append((TRACK_SECURITY, SecurityBountyDiscoveryChannel.name))
+        if DeveloperGrantDiscoveryChannel.name in channels:
+            specs.append((TRACK_GRANT, DeveloperGrantDiscoveryChannel.name))
         if candidate.candidate_kind == CandidateKind.ISSUE:
-            specs.append(("paid_issue", PaidIssueDiscoveryChannel.name))
+            specs.append((TRACK_PAID_ISSUE, PaidIssueDiscoveryChannel.name))
 
         plan: List[TrackPlanItem] = []
         for track, channel in specs:
@@ -889,14 +907,21 @@ class Scanner:
     def _refresh_output_lists(self) -> None:
         """Rebuild qualified/suspected/sink lists from canonical entries.
 
-        `qualified` therefore holds UNIQUE canonical targets, never track
-        executions, so `min_qualified_repos` counts targets not tracks.
+        `qualified` holds UNIQUE canonical targets whose aggregated track outcomes
+        satisfy the per-goal qualification rule (money tracks still need the paid
+        gold-mine rule; reputation tracks qualify on VERIFIED). A non-qualifying
+        evaluated track keeps its TrackOutcome but does not place the target.
         """
         entries = list(self._canonical_entries.values())
-        qualified = [e for e in entries if e.verification_status == VERIFICATION_VERIFIED]
+        qualified = [
+            e for e in entries
+            if e.verification_status == VERIFICATION_VERIFIED
+            and any(is_qualifying_track_outcome(o) for o in e.track_outcomes.values())
+        ]
+        qualified_ids = {id(e) for e in qualified}
         suspected = [
             e for e in entries
-            if e.verification_status != VERIFICATION_VERIFIED
+            if id(e) not in qualified_ids
             and (e.verification_status == VERIFICATION_SUSPECTED or e.requires_deep_review)
         ]
         self._qualified_entries[:] = qualified
@@ -954,6 +979,86 @@ class Scanner:
 
         if qualified_entries is not None:
             self._apply_track_outcomes(candidate, {FRIENDLY_TRACK: outcome})
+        return outcome
+
+    def _route_security_candidate(
+        self,
+        candidate: Candidate,
+        qualified_entries: Optional[List[TargetEntry]] = None,
+        stats: Optional[dict] = None,
+    ) -> TrackOutcome:
+        """Phase 3D: security-bounty (MONEY) route -> TrackOutcome."""
+        if candidate.candidate_kind != CandidateKind.REPO:
+            raise ValueError(f"Expected CandidateKind.REPO, got {candidate.candidate_kind}")
+
+        if stats is not None:
+            stats["analyzed"] = stats.get("analyzed", 0) + 1
+
+        result = verify_security_bounty(candidate)
+        canonical = self._entry_identity(candidate)
+        self._record_scanned_target(
+            candidate.repo_url,
+            candidate.activity.updated_at or "",
+            verification_status=result.verification_status,
+            requires_deep_review=result.requires_deep_review,
+            canonical_id=canonical,
+            track=TRACK_SECURITY,
+        )
+        outcome = TrackOutcome(
+            track=TRACK_SECURITY,
+            verification_status=result.verification_status,
+            opportunity_types=result.opportunity_types,
+            is_confirmed_paid=result.is_confirmed_paid,
+            friendliness_score=0,
+            legitimacy_score=result.legitimacy_score,
+            requires_deep_review=result.requires_deep_review,
+            reasoning=result.reasoning,
+            evidences=result.evidences,
+            evaluated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._log_track_outcome("security", canonical, outcome)
+        if qualified_entries is not None:
+            self._apply_track_outcomes(candidate, {TRACK_SECURITY: outcome})
+        return outcome
+
+    def _route_grant_candidate(
+        self,
+        candidate: Candidate,
+        qualified_entries: Optional[List[TargetEntry]] = None,
+        stats: Optional[dict] = None,
+    ) -> TrackOutcome:
+        """Phase 3D: developer-grant (MONEY) route -> TrackOutcome."""
+        if candidate.candidate_kind != CandidateKind.REPO:
+            raise ValueError(f"Expected CandidateKind.REPO, got {candidate.candidate_kind}")
+
+        if stats is not None:
+            stats["analyzed"] = stats.get("analyzed", 0) + 1
+
+        result = verify_developer_grant(candidate)
+        canonical = self._entry_identity(candidate)
+        self._record_scanned_target(
+            candidate.repo_url,
+            candidate.activity.updated_at or "",
+            verification_status=result.verification_status,
+            requires_deep_review=result.requires_deep_review,
+            canonical_id=canonical,
+            track=TRACK_GRANT,
+        )
+        outcome = TrackOutcome(
+            track=TRACK_GRANT,
+            verification_status=result.verification_status,
+            opportunity_types=result.opportunity_types,
+            is_confirmed_paid=result.is_confirmed_paid,
+            friendliness_score=0,
+            legitimacy_score=result.legitimacy_score,
+            requires_deep_review=result.requires_deep_review,
+            reasoning=result.reasoning,
+            evidences=result.evidences,
+            evaluated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._log_track_outcome("grant", canonical, outcome)
+        if qualified_entries is not None:
+            self._apply_track_outcomes(candidate, {TRACK_GRANT: outcome})
         return outcome
 
     def _create_repo_target_entry(self, candidate: Candidate) -> TargetEntry:

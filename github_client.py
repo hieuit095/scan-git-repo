@@ -208,6 +208,82 @@ query SearchFriendlyRepos($queryString: String!, $first: Int!, $after: String) {
 """
 
 
+SEARCH_SECURITY_REPOS_QUERY = """
+query SearchSecurityRepos($queryString: String!, $first: Int!, $after: String) {
+  rateLimit {
+    remaining
+    resetAt
+    cost
+    limit
+  }
+  search(query: $queryString, type: REPOSITORY, first: $first, after: $after) {
+    repositoryCount
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on Repository {
+        id
+        url
+        nameWithOwner
+        description
+        homepageUrl
+        stargazerCount
+        forkCount
+        updatedAt
+        isArchived
+        isDisabled
+        primaryLanguage { name }
+        readme_md: object(expression: "HEAD:README.md") { ... on Blob { text } }
+        readme_rst: object(expression: "HEAD:README.rst") { ... on Blob { text } }
+        security_md: object(expression: "HEAD:SECURITY.md") { ... on Blob { text } }
+        security_github_md: object(expression: "HEAD:.github/SECURITY.md") { ... on Blob { text } }
+      }
+    }
+  }
+}
+"""
+
+SEARCH_GRANT_REPOS_QUERY = """
+query SearchGrantRepos($queryString: String!, $first: Int!, $after: String) {
+  rateLimit {
+    remaining
+    resetAt
+    cost
+    limit
+  }
+  search(query: $queryString, type: REPOSITORY, first: $first, after: $after) {
+    repositoryCount
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on Repository {
+        id
+        url
+        nameWithOwner
+        description
+        homepageUrl
+        stargazerCount
+        forkCount
+        updatedAt
+        isArchived
+        isDisabled
+        primaryLanguage { name }
+        readme_md: object(expression: "HEAD:README.md") { ... on Blob { text } }
+        readme_rst: object(expression: "HEAD:README.rst") { ... on Blob { text } }
+        contributing: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
+        governance: object(expression: "HEAD:GOVERNANCE.md") { ... on Blob { text } }
+        grants_md: object(expression: "HEAD:docs/GRANTS.md") { ... on Blob { text } }
+      }
+    }
+  }
+}
+"""
+
+
 class GitHubClientError(Exception):
     """Base exception for GitHub client errors."""
     pass
@@ -597,16 +673,19 @@ class GitHubClient:
         )
         return deduplicated
 
-    def search_paid_issues(
+    def _paged_search(
         self,
+        gql_query: str,
         query_string: str,
-        cursor: Optional[str] = None,
-        max_pages: Optional[int] = None,
+        cursor: Optional[str],
+        max_pages: Optional[int],
+        count_key: str,
+        delay_label: str,
     ) -> Dict[str, Any]:
-        """Phase 3B: bounded GraphQL search(type: ISSUE).
+        """Shared bounded GraphQL search pager (Phase 3B/3C/3D).
 
-        Returns {"nodes": [...], "end_cursor": str|None, "has_next_page": bool,
-        "total_found": int} so the discovery channel can persist real cursor state.
+        Returns {"nodes", "end_cursor", "has_next_page", "total_found", "pages_fetched"}
+        so channels can persist per-variant cursor state.
         """
         pages_to_fetch = max(1, max_pages if max_pages is not None else self._config.max_search_pages)
         nodes: List[Dict[str, Any]] = []
@@ -618,13 +697,13 @@ class GitHubClient:
         while pages_fetched < pages_to_fetch:
             self._proactive_rate_limit_pause()
             variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": end_cursor}
-            data = self._execute_graphql(SEARCH_PAID_ISSUES_QUERY, variables)
+            data = self._execute_graphql(gql_query, variables)
             search_data = data.get("search")
             if not search_data:
                 break
             self._update_rate_limit_state(data)
             if pages_fetched == 0:
-                total_found = search_data.get("issueCount", 0) or 0
+                total_found = search_data.get(count_key, 0) or 0
             for node in search_data.get("nodes", []):
                 if node:
                     nodes.append(node)
@@ -634,7 +713,7 @@ class GitHubClient:
             pages_fetched += 1
             if not has_next or not end_cursor:
                 break
-            self._humanized_delay("issue-search")
+            self._humanized_delay(delay_label)
 
         return {
             "nodes": nodes,
@@ -643,6 +722,18 @@ class GitHubClient:
             "total_found": total_found,
             "pages_fetched": pages_fetched,
         }
+
+    def search_paid_issues(
+        self,
+        query_string: str,
+        cursor: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Phase 3B: bounded GraphQL search(type: ISSUE)."""
+        return self._paged_search(
+            SEARCH_PAID_ISSUES_QUERY, query_string, cursor, max_pages,
+            count_key="issueCount", delay_label="issue-search",
+        )
 
     def search_friendly_repositories(
         self,
@@ -650,45 +741,35 @@ class GitHubClient:
         cursor: Optional[str] = None,
         max_pages: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Phase 3C: bounded GraphQL repository search for contributor-friendly repos.
+        """Phase 3C: bounded GraphQL repository search for contributor-friendly repos."""
+        return self._paged_search(
+            SEARCH_FRIENDLY_REPOS_QUERY, query_string, cursor, max_pages,
+            count_key="repositoryCount", delay_label="friendly-search",
+        )
 
-        Same return contract as search_paid_issues so the channel can persist cursors.
-        """
-        pages_to_fetch = max(1, max_pages if max_pages is not None else self._config.max_search_pages)
-        nodes: List[Dict[str, Any]] = []
-        total_found = 0
-        end_cursor: Optional[str] = cursor
-        has_next = False
-        pages_fetched = 0
+    def search_security_repositories(
+        self,
+        query_string: str,
+        cursor: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Phase 3D: bounded GraphQL repository search for security-bounty programs."""
+        return self._paged_search(
+            SEARCH_SECURITY_REPOS_QUERY, query_string, cursor, max_pages,
+            count_key="repositoryCount", delay_label="security-search",
+        )
 
-        while pages_fetched < pages_to_fetch:
-            self._proactive_rate_limit_pause()
-            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": end_cursor}
-            data = self._execute_graphql(SEARCH_FRIENDLY_REPOS_QUERY, variables)
-            search_data = data.get("search")
-            if not search_data:
-                break
-            self._update_rate_limit_state(data)
-            if pages_fetched == 0:
-                total_found = search_data.get("repositoryCount", 0) or 0
-            for node in search_data.get("nodes", []):
-                if node:
-                    nodes.append(node)
-            page_info = search_data.get("pageInfo", {})
-            end_cursor = page_info.get("endCursor")
-            has_next = bool(page_info.get("hasNextPage"))
-            pages_fetched += 1
-            if not has_next or not end_cursor:
-                break
-            self._humanized_delay("friendly-search")
-
-        return {
-            "nodes": nodes,
-            "end_cursor": end_cursor,
-            "has_next_page": has_next,
-            "total_found": total_found,
-            "pages_fetched": pages_fetched,
-        }
+    def search_grant_repositories(
+        self,
+        query_string: str,
+        cursor: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Phase 3D: bounded GraphQL repository search for developer-grant programs."""
+        return self._paged_search(
+            SEARCH_GRANT_REPOS_QUERY, query_string, cursor, max_pages,
+            count_key="repositoryCount", delay_label="grant-search",
+        )
 
     # ── Humanization ───────────────────────────────────────────────────────
 

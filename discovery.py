@@ -30,6 +30,7 @@ from models import (
     CandidateKind,
     DiscoveryProvenance,
     Evidence,
+    EvidenceScope,
     EvidenceStrength,
     EvidenceType,
     EVIDENCE_AUTHORITY_RANK,
@@ -52,6 +53,16 @@ from friendly_repos import (
     FRIENDLY_STALE_DAYS,
     extract_friendly_evidence,
     friendly_score as friendly_repo_score,
+)
+from security_bounties import (
+    SECURITY_QUERY_FAMILIES,
+    build_security_repo_queries,
+    extract_security_evidence,
+)
+from grants import (
+    GRANT_QUERY_FAMILIES,
+    build_grant_repo_queries,
+    extract_grant_evidence,
 )
 
 logger = logging.getLogger("gitscan.discovery")
@@ -803,6 +814,114 @@ def candidate_from_repo_node(node: Dict[str, Any], query_family: str, query: str
     return cand
 
 
+def _repo_doc_text(node: Dict[str, Any], *keys: str) -> str:
+    """First non-empty blob text among the given GraphQL keys."""
+    for key in keys:
+        obj = node.get(key) or {}
+        text = obj.get("text", "") if isinstance(obj, dict) else ""
+        if text and text.strip():
+            return text
+    return ""
+
+
+def _base_repo_candidate(
+    node: Dict[str, Any], *, channel: str, query_family: str, query: str,
+    evidences: List[Evidence], body: str, candidate_prefix: str,
+) -> Candidate:
+    """Shared repo-candidate construction for the security/grant channels."""
+    repo_id = node.get("id")
+    repo_url = node.get("url") or ""
+    lang_obj = node.get("primaryLanguage") or {}
+    now_str = datetime.now(timezone.utc).isoformat()
+    return Candidate(
+        candidate_id=f"{candidate_prefix}_{repo_id or node.get('nameWithOwner') or 'unknown'}",
+        candidate_kind=CandidateKind.REPO,
+        repo_name_with_owner=node.get("nameWithOwner") or "unknown",
+        repo_url=repo_url,
+        repo_node_id=repo_id,
+        language=lang_obj.get("name") if lang_obj else None,
+        description=node.get("description") or "",
+        body_content=(body or "")[:4000],
+        activity=ActivityMetrics(
+            stars=node.get("stargazerCount", 0) or 0,
+            forks=node.get("forkCount", 0) or 0,
+            updated_at=node.get("updatedAt"),
+            is_archived=bool(node.get("isArchived")),
+            is_disabled=bool(node.get("isDisabled")),
+        ),
+        evidences=evidences,
+        discovery_provenance=[
+            DiscoveryProvenance(
+                channel=channel, query_family=query_family, query=query,
+                discovered_at=now_str, source_ref=repo_id or repo_url,
+            )
+        ],
+    )
+
+
+def candidate_from_security_node(node: Dict[str, Any], query_family: str, query: str) -> Candidate:
+    """Phase 3D: GraphQL Repository node -> security CandidateKind.REPO.
+
+    SECURITY.md presence alone is discovery input, never proof of payment.
+    """
+    repo_url = node.get("url") or ""
+    readme = _repo_doc_text(node, "readme_md", "readme_rst")
+    security = _repo_doc_text(node, "security_md", "security_github_md")
+    repo_hint = f"{node.get('nameWithOwner') or ''} {node.get('description') or ''}"
+
+    evidences: List[Evidence] = []
+    for text, kind in ((readme, "readme"), (security, "security_md")):
+        if text:
+            evidences.extend(extract_security_evidence(
+                text, source_kind=kind, source_url=repo_url or None, repo_hint=repo_hint))
+    if node.get("homepageUrl"):
+        evidences.append(Evidence(
+            evidence_type=EvidenceType.PLATFORM_LINK.value,
+            source_url=node.get("homepageUrl"),
+            source_kind="homepage",
+            extracted_claim=f"Repository homepage: {node.get('homepageUrl')}",
+            confidence=0.60,
+            evidence_strength=EvidenceStrength.WEAK,
+            supports_paid_claim=False,
+            scope=EvidenceScope.SECURITY,
+        ))
+
+    cand = _base_repo_candidate(
+        node, channel="security_bounty", query_family=query_family, query=query,
+        evidences=evidences, body=security or readme, candidate_prefix="SEC",
+    )
+    cand.signals.has_security_bounty = any(
+        e.evidence_type == EvidenceType.SECURITY_BOUNTY_POLICY.value and e.supports_paid_claim
+        for e in evidences
+    )
+    return cand
+
+
+def candidate_from_grant_node(node: Dict[str, Any], query_family: str, query: str) -> Candidate:
+    """Phase 3D: GraphQL Repository node -> developer-grant CandidateKind.REPO."""
+    repo_url = node.get("url") or ""
+    readme = _repo_doc_text(node, "readme_md", "readme_rst")
+    contributing = _repo_doc_text(node, "contributing")
+    governance = _repo_doc_text(node, "governance")
+    grants_md = _repo_doc_text(node, "grants_md")
+
+    evidences: List[Evidence] = []
+    for text, kind in ((readme, "readme"), (contributing, "contributing_md"),
+                       (governance, "governance_md"), (grants_md, "grants_md")):
+        if text:
+            evidences.extend(extract_grant_evidence(text, source_kind=kind, source_url=repo_url or None))
+
+    cand = _base_repo_candidate(
+        node, channel="developer_grant", query_family=query_family, query=query,
+        evidences=evidences, body=readme, candidate_prefix="GRANT",
+    )
+    cand.signals.has_developer_grant = any(
+        e.evidence_type == EvidenceType.GRANT_PROGRAM.value and e.supports_paid_claim
+        for e in evidences
+    )
+    return cand
+
+
 class _VariantScheduledChannel:
     """Shared restart-safe per-variant scheduling for multi-query search channels.
 
@@ -994,6 +1113,46 @@ class FriendlyRepositoryDiscoveryChannel(_VariantScheduledChannel):
     def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
         return candidate_from_repo_node(node, family, query)
 
+
+class SecurityBountyDiscoveryChannel(_VariantScheduledChannel):
+    """Phase 3D: real GitHub repository search -> security-bounty CandidateKind.REPO."""
+    name: str = "security_bounty"
+    query_family: str = "security_bounty_search"
+
+    def _query_families(self) -> Dict[str, List[str]]:
+        return SECURITY_QUERY_FAMILIES
+
+    def _queries(self, date_start: str) -> List[tuple]:
+        return build_security_repo_queries(date_start=date_start)
+
+    def _search(self, query: str, cursor: Optional[str]) -> Dict[str, Any]:
+        return self.github_client.search_security_repositories(
+            query, cursor=cursor, max_pages=self.max_pages_per_variant,
+        )
+
+    def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
+        return candidate_from_security_node(node, family, query)
+
+
+class DeveloperGrantDiscoveryChannel(_VariantScheduledChannel):
+    """Phase 3D: real GitHub repository search -> developer-grant CandidateKind.REPO."""
+    name: str = "developer_grant"
+    query_family: str = "developer_grant_search"
+
+    def _query_families(self) -> Dict[str, List[str]]:
+        return GRANT_QUERY_FAMILIES
+
+    def _queries(self, date_start: str) -> List[tuple]:
+        return build_grant_repo_queries(date_start=date_start)
+
+    def _search(self, query: str, cursor: Optional[str]) -> Dict[str, Any]:
+        return self.github_client.search_grant_repositories(
+            query, cursor=cursor, max_pages=self.max_pages_per_variant,
+        )
+
+    def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
+        return candidate_from_grant_node(node, family, query)
+
 # ── Track-aware history (Phase 3C: money and reputation are separate goals) ────
 
 PAID_TRACKS = frozenset({"paid_repo", "paid_issue"})
@@ -1125,14 +1284,14 @@ def _prefilter_repository_candidate(candidate: Candidate) -> Tuple[bool, str]:
     return True, "Passed repository structural filters"
 
 
-def _prefilter_friendly_repository_candidate(candidate: Candidate) -> Tuple[bool, str]:
-    """Phase 3C friendly prefilter: reject only clearly unusable repositories.
+def _prefilter_light_repository_candidate(candidate: Candidate, label: str) -> Tuple[bool, str]:
+    """Conservative prefilter for the reputation/security/grant tracks.
 
-    Deliberately does NOT apply the macro paid thresholds (merged PRs >100,
-    merge rate >= 0.15) — a small, welcoming project is a valid reputation target.
+    Deliberately does NOT apply the paid-repo structural thresholds (merged PRs,
+    merge rate) — those belong to the contributor-bounty route only.
     """
     if not (candidate.repo_node_id or candidate.repo_url or candidate.repo_name_with_owner):
-        return False, "Friendly repo candidate missing repository identity"
+        return False, f"{label} candidate missing repository identity"
     if candidate.activity.is_archived or candidate.activity.is_disabled:
         return False, "Repository is archived/disabled"
     updated = candidate.activity.updated_at
@@ -1145,15 +1304,22 @@ def _prefilter_friendly_repository_candidate(candidate: Candidate) -> Tuple[bool
                 return False, f"Repository stale: no updates within {FRIENDLY_STALE_DAYS} days"
         except ValueError:
             pass
-    return True, "Passed friendly repository prefilter"
+    return True, f"Passed {label} prefilter"
+
+
+# Channels whose tracks use the conservative prefilter instead of the paid
+# structural thresholds (Phase 3D: independent per-track prefilters).
+LIGHT_PREFILTER_CHANNELS = frozenset({
+    "friendly_repository", "security_bounty", "developer_grant",
+})
 
 
 def prefilter_candidate(candidate: Candidate, channel: str = "") -> Tuple[bool, str]:
     """
-    Phase 3A Task 12 + Phase 3C: Central candidate prefilter.
-    Isolates repository-only conditions (such as 100 merged PR minimum)
-    so ISSUE candidates are NEVER rejected by repository metrics, and friendly
-    candidates are never rejected by the paid structural thresholds.
+    Phase 3A Task 12 + 3C + 3D: Central candidate prefilter.
+    Isolates repository-only conditions (such as 100 merged PR minimum) so ISSUE
+    candidates are never rejected by repository metrics, and so the
+    friendly/security/grant tracks never inherit the paid structural thresholds.
     """
     if candidate.candidate_kind == CandidateKind.ISSUE:
         # Issue-specific prefilters
@@ -1161,8 +1327,8 @@ def prefilter_candidate(candidate: Candidate, channel: str = "") -> Tuple[bool, 
             return False, "Issue candidate missing issue URL or number"
         return True, "Passed issue prefilter"
 
-    if channel == FriendlyRepositoryDiscoveryChannel.name:
-        return _prefilter_friendly_repository_candidate(candidate)
+    if channel in LIGHT_PREFILTER_CHANNELS:
+        return _prefilter_light_repository_candidate(candidate, channel.replace("_", " "))
 
     # Repository candidates run through isolated repo filters
     return _prefilter_repository_candidate(candidate)

@@ -648,6 +648,74 @@ def is_paid_disqualifying_negative(evidence: Evidence) -> bool:
     )
 
 
+# Shared monetary anchor (Phase 3D: used by the security/grant verifiers).
+MONEY_AMOUNT_RE = re.compile(
+    r"(?:\$\s*\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*\s*(?:USD|USDC|USDT|EUR|dollars?)\b)",
+    re.IGNORECASE,
+)
+
+
+def has_money_amount(text: str) -> bool:
+    return bool(MONEY_AMOUNT_RE.search(text or ""))
+
+
+# Phase 3D: shared deterministic claim-locality filters. A reward claim must be
+# local (money + program language in one sentence) and must not be a search
+# dork, a listing/write-up, a template, or an exclusion clause.
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\r?\n+")
+
+
+def split_sentences(text: str) -> List[str]:
+    """Sentence/line split that also handles CRLF blob content."""
+    return [s.strip() for s in SENTENCE_SPLIT_RE.split(text or "") if s and s.strip()]
+
+
+DORK_OR_LISTING_RE = re.compile(
+    r"site:|\bintext:|\bintitle:|write[- ]?ups?\b|\blist\s+of\b|awesome-|\bdork\b|"
+    r"\btemplates?\b|\bskeletons?\b|response\s+writer",
+    re.IGNORECASE,
+)
+INELIGIBLE_RE = re.compile(
+    r"\bnot\s+eligible\b|\bineligible\b|\bexcluded\s+from\b|\bnot\s+accepted\b|\bnot\s+qualify\b",
+    re.IGNORECASE,
+)
+
+
+def is_valid_claim_sentence(sentence: str) -> bool:
+    """Reject dork/listing/template genres and exclusion clauses as claim sources."""
+    if not sentence or not sentence.strip():
+        return False
+    if DORK_OR_LISTING_RE.search(sentence):
+        return False
+    if INELIGIBLE_RE.search(sentence):
+        return False
+    return True
+
+
+def find_local_claim(
+    text: str,
+    phrase_patterns: List[Any],
+    require_money: bool = True,
+    reject_patterns: Optional[List[Any]] = None,
+) -> Optional[str]:
+    """First sentence holding a positive phrase (and money, by default) locally.
+
+    `reject_patterns` skips sentences that look like receipts/records rather than
+    an offer (e.g. a project documenting its own submitted grant application).
+    """
+    for s in split_sentences(text):
+        if require_money and not has_money_amount(s):
+            continue
+        if not any(p.search(s) for p in phrase_patterns):
+            continue
+        if reject_patterns and any(p.search(s) for p in reject_patterns):
+            continue
+        if not is_valid_claim_sentence(s):
+            continue
+        return s[:240]
+    return None
+
+
 class AIVerdict(BaseModel):
     """AI verdict for a single ecosystem target."""
     ref_id: str = ""
@@ -1206,10 +1274,44 @@ def finalize_verdict(
     return verdict
 
 
-# ── Phase 3C.1: Multi-track outcomes & canonical aggregation ──────────────────
+# ── Phase 3C.1 / 3D: Multi-track outcomes & canonical aggregation ─────────────
 
-PAID_TRACK_NAMES = frozenset({"paid_repo", "paid_issue"})
-FRIENDLY_TRACK_NAME = "friendly_repo"
+# Phase 3D: centralized track names (no scattered string literals).
+TRACK_PAID_REPO = "paid_repo"
+TRACK_PAID_ISSUE = "paid_issue"
+TRACK_FRIENDLY_REPO = "friendly_repo"
+TRACK_SECURITY = "security"
+TRACK_GRANT = "grant"
+
+
+class TrackGoal(str, Enum):
+    """What business goal a track serves. Drives aggregate monetary semantics."""
+    MONEY = "money"
+    REPUTATION = "reputation"
+
+
+TRACK_GOALS: Dict[str, TrackGoal] = {
+    TRACK_PAID_REPO: TrackGoal.MONEY,
+    TRACK_PAID_ISSUE: TrackGoal.MONEY,
+    TRACK_SECURITY: TrackGoal.MONEY,
+    TRACK_GRANT: TrackGoal.MONEY,
+    TRACK_FRIENDLY_REPO: TrackGoal.REPUTATION,
+}
+
+# Tracks that can confirm payment (derived — never hardcoded per track elsewhere).
+MONEY_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.MONEY)
+REPUTATION_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.REPUTATION)
+
+# Backwards-compatible aliases (Phase 3C.1 names).
+PAID_TRACK_NAMES = frozenset({TRACK_PAID_REPO, TRACK_PAID_ISSUE})
+FRIENDLY_TRACK_NAME = TRACK_FRIENDLY_REPO
+
+# Status ordering used for deterministic same-track merge tie-breaks.
+STATUS_RANK: Dict[str, int] = {
+    VERIFICATION_NONE: 0,
+    VERIFICATION_SUSPECTED: 1,
+    VERIFICATION_VERIFIED: 2,
+}
 
 
 class TrackOutcome(BaseModel):
@@ -1226,25 +1328,60 @@ class TrackOutcome(BaseModel):
     evaluated_at: str = ""
 
 
+def _outcome_merge_key(outcome: TrackOutcome) -> tuple:
+    """Total order for same-track merging, so merge(A,B) == merge(B,A).
+
+    Newest evaluation wins; equal timestamps fall back to status rank, then to a
+    deterministic serialization as the final tie-break (never insertion order).
+    """
+    return (
+        outcome.evaluated_at or "",
+        STATUS_RANK.get(outcome.verification_status, -1),
+        1 if outcome.is_confirmed_paid else 0,
+        outcome.legitimacy_score,
+        outcome.friendliness_score,
+        len(outcome.evidences),
+        outcome.model_dump_json(),
+    )
+
+
 def merge_track_outcome_maps(
     first: Dict[str, TrackOutcome],
     second: Dict[str, TrackOutcome],
 ) -> Dict[str, TrackOutcome]:
-    """Order-independent merge: same track keeps the newest evaluation."""
+    """Order-independent merge: same track keeps the newest (then strongest) evaluation."""
     merged: Dict[str, TrackOutcome] = dict(first)
     for track, outcome in second.items():
         current = merged.get(track)
-        if current is None or (outcome.evaluated_at or "") >= (current.evaluated_at or ""):
+        if current is None:
             merged[track] = outcome
+            continue
+        merged[track] = max(current, outcome, key=_outcome_merge_key)
     return merged
 
 
-def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any]:
-    """Canonical aggregate of independent track outcomes (Phase 3C.1).
+def is_qualifying_track_outcome(outcome: TrackOutcome) -> bool:
+    """Phase 3D: what counts as a qualified opportunity for one track.
 
-    Order-independent by construction. Notable rule: overall status can be
-    VERIFIED while requires_deep_review is True — that means one track is
-    verified and a DIFFERENT independent track still needs review.
+    REPUTATION tracks qualify on VERIFIED alone. MONEY tracks require the
+    established paid qualification rule (confirmed payment + legitimacy >= 6).
+    """
+    if outcome.verification_status != VERIFICATION_VERIFIED:
+        return False
+    if TRACK_GOALS.get(outcome.track) == TrackGoal.REPUTATION:
+        return True
+    return outcome.is_confirmed_paid and outcome.legitimacy_score >= 6
+
+
+def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any]:
+    """Canonical aggregate of independent track outcomes (Phase 3C.1 / 3D).
+
+    Order-independent by construction. Monetary confirmation comes from the
+    centralized TRACK_GOALS mapping, so new MONEY tracks (security, grant) are
+    handled without touching this function.
+
+    Notable rule: overall status can be VERIFIED while requires_deep_review is
+    True — one track is verified and a DIFFERENT independent track needs review.
     """
     if not outcomes:
         return {}
@@ -1273,13 +1410,15 @@ def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any
                 seen.add(key)
                 evidences.append(e)
 
-    # Friendliness can never be produced or erased by a paid track.
+    # Friendliness can never be produced or erased by a money track.
     friendliness = max(
-        [o.friendliness_score for o in values if o.track == FRIENDLY_TRACK_NAME] or [0]
+        [o.friendliness_score for o in values
+         if TRACK_GOALS.get(o.track) == TrackGoal.REPUTATION] or [0]
     )
     legitimacy = max([o.legitimacy_score for o in values] or [0])
     is_confirmed_paid = any(
-        o.is_confirmed_paid and o.track in PAID_TRACK_NAMES for o in values
+        o.is_confirmed_paid and TRACK_GOALS.get(o.track) == TrackGoal.MONEY
+        for o in values
     )
     requires_deep_review = any(
         o.requires_deep_review or o.verification_status == VERIFICATION_SUSPECTED
