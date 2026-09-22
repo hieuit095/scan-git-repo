@@ -16,6 +16,7 @@ from models import (
     Candidate,
     CandidateKind,
     Evidence,
+    EvidenceScope,
     EvidenceStrength,
     EvidenceType,
     OpportunityType,
@@ -170,18 +171,43 @@ def extract_friendly_evidence(
                 confidence=0.90,
                 evidence_strength=EvidenceStrength.FIRST_PARTY,
                 supports_paid_claim=False,
+                scope=EvidenceScope.FRIENDLY_REPO,
             ))
             break
 
     return evs
 
 
+# Source kinds that can legitimately carry an external-contribution policy
+# (used only for legacy, unscoped records).
+FRIENDLY_POLICY_SOURCE_KINDS = frozenset({
+    "readme", "readme_rst", "contributing_md", "contributing_github",
+    "governance_md", "code_of_conduct_md", "code_of_conduct_github",
+})
+
+
+def is_friendly_rejection(evidence: Evidence) -> bool:
+    """Phase 3C.1: a negative may only disqualify friendliness when it is
+    friendly-scoped, or (legacy, unscoped) when its deterministic source and
+    claim text prove an external-contribution rejection.
+
+    A paid negative such as "we no longer offer monetary bounties" must never
+    be read as a rejection of external PRs.
+    """
+    if evidence.evidence_type != EvidenceType.NEGATIVE_POLICY.value or evidence.confidence < 0.60:
+        return False
+    if evidence.scope == EvidenceScope.FRIENDLY_REPO:
+        return True
+    if evidence.scope != EvidenceScope.GENERAL:
+        return False        # explicitly another track's policy
+    if evidence.source_kind not in FRIENDLY_POLICY_SOURCE_KINDS:
+        return False
+    return any(p.search(evidence.extracted_claim or "") for p in _EXTERNAL_REJECT_RES)
+
+
 def has_external_reject_policy(candidate: Candidate) -> bool:
     """An explicit 'we do not accept external contributions' policy disqualifies."""
-    return any(
-        e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
-        for e in candidate.evidences
-    )
+    return any(is_friendly_rejection(e) for e in candidate.evidences)
 
 
 def _evidence_types(candidate: Candidate) -> set:

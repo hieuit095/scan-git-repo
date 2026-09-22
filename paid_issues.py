@@ -13,9 +13,11 @@ from models import (
     Candidate,
     CandidateKind,
     Evidence,
+    EvidenceScope,
     EvidenceStrength,
     EvidenceType,
     OpportunityType,
+    PAID_EVIDENCE_SCOPES,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
     VERIFICATION_NONE,
@@ -245,6 +247,7 @@ def extract_issue_evidence(
                 confidence=0.90,
                 evidence_strength=EvidenceStrength.FIRST_PARTY if authorized else EvidenceStrength.WEAK,
                 supports_paid_claim=False,
+                scope=EvidenceScope.PAID_ISSUE,
             ))
             break
 
@@ -252,11 +255,13 @@ def extract_issue_evidence(
 
 
 def authorized_negative_evidence(candidate: Candidate) -> List[Evidence]:
-    """Phase 3B.1: only authorized actors may disqualify a paid issue."""
+    """Phase 3B.1 + 3C.1: only authorized actors may disqualify a paid issue,
+    and only with negatives from a paid domain (legacy GENERAL data included)."""
     return [
         e for e in candidate.evidences
         if e.evidence_type == EvidenceType.NEGATIVE_POLICY.value
         and e.confidence >= 0.60
+        and e.scope in PAID_EVIDENCE_SCOPES
         and is_authorized_issue_evidence(e)
     ]
 

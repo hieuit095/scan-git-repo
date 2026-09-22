@@ -35,6 +35,8 @@ from models import (
     classify_bounty_policy,
     is_open_developer_grant,
     verify_paid_evidence,
+    is_paid_disqualifying_negative,
+    EvidenceScope,
 )
 
 logger = logging.getLogger("gitscan.jev")
@@ -483,6 +485,7 @@ def evaluate_signals_to_verdict(
             evidences=[
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    scope=EvidenceScope.PAID_REPO,
                     source_kind="api_response",
                     extracted_claim=f"Incomplete Jev response: {reason_str}",
                     confidence=1.0,
@@ -514,6 +517,7 @@ def evaluate_signals_to_verdict(
             evidences=[
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    scope=EvidenceScope.PAID_REPO,
                     source_kind="readme",
                     extracted_claim="Reward program explicitly identified as retired or ended.",
                     confidence=signals.program_discontinued.prob_yes,
@@ -546,6 +550,7 @@ def evaluate_signals_to_verdict(
             evidences=[
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    scope=EvidenceScope.PAID_REPO,
                     source_kind="readme",
                     extracted_claim="Non-monetary swag or merchandise rewards only.",
                     confidence=signals.reward_non_monetary.prob_yes,
@@ -608,6 +613,7 @@ def evaluate_signals_to_verdict(
             evidences=[
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    scope=EvidenceScope.PAID_REPO,
                     source_kind="contributing_guide",
                     extracted_claim="External pull requests are explicitly not accepted or allowed.",
                     confidence=1.0 - signals.external_contributors_allowed.prob_yes,
@@ -639,6 +645,7 @@ def evaluate_signals_to_verdict(
             evidences=[
                 Evidence(
                     evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    scope=EvidenceScope.PAID_REPO,
                     source_kind="policy",
                     extracted_claim="Bounties/rewards are internal and cannot be claimed by external community contributors.",
                     confidence=1.0 - signals.externally_claimable.prob_yes,
@@ -1023,7 +1030,7 @@ def evaluate_candidate_signals(
 
     is_disqualified = False
     disqualify_reason = ""
-    if any(e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60 for e in evidences):
+    if any(is_paid_disqualifying_negative(e) for e in evidences):
         is_disqualified = True
         disqualify_reason = "Disqualified by negative policy"
     elif signals.program_discontinued.prob_yes >= 0.60:

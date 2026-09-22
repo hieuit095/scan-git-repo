@@ -388,9 +388,9 @@ class CandidateUnion:
         # 2. supports_paid_claim flag
         # 3. Confidence score
         # Prevents WEAK / 0.99 from replacing AUTHORIZED / 0.90 on collision.
-        evidence_map: Dict[Tuple[str, str, Optional[str], str], Evidence] = {}
+        evidence_map: Dict[Tuple[str, str, Optional[str], str, str], Evidence] = {}
         for e in c1.evidences + c2.evidences:
-            ekey = (e.evidence_type, e.source_kind, e.source_url, e.extracted_claim)
+            ekey = (e.evidence_type, e.source_kind, e.source_url, e.extracted_claim, str(e.scope))
             if ekey not in evidence_map:
                 evidence_map[ekey] = e
             else:

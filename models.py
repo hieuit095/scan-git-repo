@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import ClassVar, List, Optional, Dict, Any, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ── Verification Status Constants ─────────────────────────────────────────────
 VERIFICATION_VERIFIED = "VERIFIED"        # Legitimate funding confirmed
@@ -354,6 +354,50 @@ class EvidenceStrength(str, Enum):
     PLATFORM_CONFIRMED = "platform_confirmed"
 
 
+class EvidenceScope(str, Enum):
+    """Phase 3C.1: which evaluation track an evidence item belongs to.
+
+    Prevents cross-track contamination: a paid-repo negative ("bounties
+    discontinued") must never disqualify friendliness, and a friendly negative
+    ("no external PRs") must never disqualify a paid bounty.
+    """
+    GENERAL = "general"
+    PAID_REPO = "paid_repo"
+    PAID_ISSUE = "paid_issue"
+    FRIENDLY_REPO = "friendly_repo"
+    SECURITY = "security"
+    GRANT = "grant"
+
+
+# Unambiguous evidence types carry their own scope. Ambiguous ones (NEGATIVE_POLICY)
+# must be scoped explicitly by their producer.
+EVIDENCE_TYPE_SCOPE: Dict[str, "EvidenceScope"] = {
+    EvidenceType.BOUNTY_COMMAND.value: EvidenceScope.PAID_ISSUE,
+    EvidenceType.EXPLICIT_REWARD.value: EvidenceScope.PAID_ISSUE,
+    EvidenceType.PLATFORM_BOT_CONFIRMATION.value: EvidenceScope.PAID_ISSUE,
+    EvidenceType.PAYOUT_POLICY.value: EvidenceScope.PAID_REPO,
+    EvidenceType.PLATFORM_LINK.value: EvidenceScope.PAID_REPO,
+    EvidenceType.FUNDING_ONLY.value: EvidenceScope.PAID_REPO,
+    EvidenceType.CONTRIBUTOR_ACTIVITY.value: EvidenceScope.PAID_REPO,
+    EvidenceType.SECURITY_BOUNTY_POLICY.value: EvidenceScope.SECURITY,
+    EvidenceType.SECURITY_POLICY_PRESENT.value: EvidenceScope.SECURITY,
+    EvidenceType.GRANT_PROGRAM.value: EvidenceScope.GRANT,
+    EvidenceType.CONTRIBUTIONS_WELCOME.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.CONTRIBUTING_GUIDE.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.GOOD_FIRST_ISSUE_SIGNAL.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.HELP_WANTED_SIGNAL.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.NEWCOMER_GUIDANCE.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.CODE_OF_CONDUCT.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.EXTERNAL_PR_POLICY.value: EvidenceScope.FRIENDLY_REPO,
+    EvidenceType.AI_CONTRIBUTION_POLICY.value: EvidenceScope.FRIENDLY_REPO,
+}
+
+# Scopes whose negatives may disqualify a paid opportunity (GENERAL = legacy data).
+PAID_EVIDENCE_SCOPES = frozenset({
+    EvidenceScope.GENERAL, EvidenceScope.PAID_REPO, EvidenceScope.PAID_ISSUE,
+})
+
+
 EVIDENCE_AUTHORITY_RANK: Dict[str, int] = {
     EvidenceStrength.NONE.value: 0,
     EvidenceStrength.WEAK.value: 1,
@@ -580,6 +624,28 @@ class Evidence(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Verification confidence score (0.0 - 1.0)")
     evidence_strength: EvidenceStrength = Field(default=EvidenceStrength.WEAK, description="Authority tier of source")
     supports_paid_claim: bool = Field(default=False, description="True ONLY if this evidence explicitly proves external contributor payout")
+    scope: EvidenceScope = Field(
+        default=EvidenceScope.GENERAL,
+        description="Evaluation track this evidence belongs to (Phase 3C.1); legacy records load as GENERAL",
+    )
+
+    @model_validator(mode="after")
+    def _default_scope_from_type(self) -> "Evidence":
+        """Fill scope from unambiguous evidence types; ambiguous types stay GENERAL."""
+        if self.scope == EvidenceScope.GENERAL:
+            mapped = EVIDENCE_TYPE_SCOPE.get(self.evidence_type)
+            if mapped is not None:
+                self.scope = mapped
+        return self
+
+
+def is_paid_disqualifying_negative(evidence: Evidence) -> bool:
+    """Paid tracks accept paid-scoped (and legacy GENERAL) negatives only."""
+    return (
+        evidence.evidence_type == EvidenceType.NEGATIVE_POLICY.value
+        and evidence.confidence >= 0.60
+        and evidence.scope in PAID_EVIDENCE_SCOPES
+    )
 
 
 class AIVerdict(BaseModel):
@@ -771,6 +837,9 @@ class Candidate(BaseModel):
                     confidence=conf,
                     evidence_strength=EvidenceStrength.FIRST_PARTY,
                     supports_paid_claim=sup_paid,
+                    # Phase 3C.1: BOUNTY.md negatives are repo-level PAID policy and
+                    # must never be read as an external-contribution rejection.
+                    scope=EvidenceScope.PAID_REPO,
                 )
             )
             if sup_paid:
@@ -959,9 +1028,9 @@ def verify_paid_evidence(
     Enforces negative evidence precedence, critical signals completeness,
     and positive allowlist checks.
     """
-    # 1. Negative Evidence Precedence (Task 9)
+    # 1. Negative Evidence Precedence (Task 9 + 3C.1 paid scope only)
     for e in evidences:
-        if e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60:
+        if is_paid_disqualifying_negative(e):
             return False, f"Disqualified by negative policy: {e.extracted_claim}", []
 
     if hasattr(signals, "program_discontinued") and signals.program_discontinued.is_present:
@@ -1071,10 +1140,7 @@ def finalize_verdict(
         )
 
     # 2. Negative evidence precedence (Task 9 & Phase 2.6)
-    has_negative = any(
-        e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
-        for e in evidences
-    )
+    has_negative = any(is_paid_disqualifying_negative(e) for e in evidences)
     if has_negative:
         verdict.verification_status = VERIFICATION_NONE
         verdict.is_confirmed_paid = False
@@ -1140,9 +1206,107 @@ def finalize_verdict(
     return verdict
 
 
+# ── Phase 3C.1: Multi-track outcomes & canonical aggregation ──────────────────
+
+PAID_TRACK_NAMES = frozenset({"paid_repo", "paid_issue"})
+FRIENDLY_TRACK_NAME = "friendly_repo"
+
+
+class TrackOutcome(BaseModel):
+    """One independent evaluation track's verdict for a single canonical target."""
+    track: str
+    verification_status: str = VERIFICATION_SUSPECTED
+    opportunity_types: List[OpportunityType] = Field(default_factory=list)
+    is_confirmed_paid: bool = False
+    friendliness_score: int = 0
+    legitimacy_score: int = 0
+    requires_deep_review: bool = False
+    reasoning: str = ""
+    evidences: List[Evidence] = Field(default_factory=list)
+    evaluated_at: str = ""
+
+
+def merge_track_outcome_maps(
+    first: Dict[str, TrackOutcome],
+    second: Dict[str, TrackOutcome],
+) -> Dict[str, TrackOutcome]:
+    """Order-independent merge: same track keeps the newest evaluation."""
+    merged: Dict[str, TrackOutcome] = dict(first)
+    for track, outcome in second.items():
+        current = merged.get(track)
+        if current is None or (outcome.evaluated_at or "") >= (current.evaluated_at or ""):
+            merged[track] = outcome
+    return merged
+
+
+def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any]:
+    """Canonical aggregate of independent track outcomes (Phase 3C.1).
+
+    Order-independent by construction. Notable rule: overall status can be
+    VERIFIED while requires_deep_review is True — that means one track is
+    verified and a DIFFERENT independent track still needs review.
+    """
+    if not outcomes:
+        return {}
+
+    values = list(outcomes.values())
+    statuses = [o.verification_status for o in values]
+    if VERIFICATION_VERIFIED in statuses:
+        status = VERIFICATION_VERIFIED
+    elif VERIFICATION_SUSPECTED in statuses:
+        status = VERIFICATION_SUSPECTED
+    else:
+        status = VERIFICATION_NONE
+
+    opportunity_types: List[OpportunityType] = []
+    for o in values:
+        for t in o.opportunity_types:
+            if t not in opportunity_types:
+                opportunity_types.append(t)
+
+    evidences: List[Evidence] = []
+    seen = set()
+    for o in values:
+        for e in o.evidences:
+            key = (e.evidence_type, e.source_kind, e.source_url, e.extracted_claim, e.scope)
+            if key not in seen:
+                seen.add(key)
+                evidences.append(e)
+
+    # Friendliness can never be produced or erased by a paid track.
+    friendliness = max(
+        [o.friendliness_score for o in values if o.track == FRIENDLY_TRACK_NAME] or [0]
+    )
+    legitimacy = max([o.legitimacy_score for o in values] or [0])
+    is_confirmed_paid = any(
+        o.is_confirmed_paid and o.track in PAID_TRACK_NAMES for o in values
+    )
+    requires_deep_review = any(
+        o.requires_deep_review or o.verification_status == VERIFICATION_SUSPECTED
+        for o in values
+    )
+
+    reasoning = " | ".join(
+        f"[{o.track}: {o.verification_status}] {o.reasoning}".strip()
+        for o in sorted(values, key=lambda x: x.track)
+        if o.reasoning or o.verification_status
+    )
+
+    return {
+        "verification_status": status,
+        "opportunity_types": opportunity_types,
+        "evidences": evidences,
+        "is_confirmed_paid": is_confirmed_paid,
+        "friendliness_score": friendliness,
+        "legitimacy_score": legitimacy,
+        "requires_deep_review": requires_deep_review,
+        "reasoning": reasoning,
+        "priority_score": "High Priority" if status == VERIFICATION_VERIFIED else "Review Required",
+    }
+
+
 class VerificationResult(BaseModel):
     candidate_id: str
-    target_url: str
     candidate_kind: CandidateKind = CandidateKind.REPO
     verification_status: str = VERIFICATION_SUSPECTED
     opportunity_types: List[OpportunityType] = Field(default_factory=list)
@@ -1170,11 +1334,9 @@ class VerificationResult(BaseModel):
         if self.verification_status != VERIFICATION_VERIFIED:
             return False
 
-        # Negative evidence precedence
-        has_negative = any(
-            e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
-            for e in self.evidences
-        )
+        # Negative evidence precedence (paid-scoped only; friendly negatives
+        # must never invalidate a paid claim)
+        has_negative = any(is_paid_disqualifying_negative(e) for e in self.evidences)
         if has_negative:
             return False
 
@@ -1284,6 +1446,10 @@ class TargetEntry(BaseModel):
     repo_url: str
     target: str = Field(default="", description="Alias for repo_url for backward compatibility")
     canonical_id: str = Field(default="", description="Stable identity: github:issue:<node_id> / github:repo:<node_id>")
+    track_outcomes: Dict[str, TrackOutcome] = Field(
+        default_factory=dict,
+        description="Phase 3C.1: per-track verdicts; scalar fields above are the aggregate",
+    )
     language: str = "unknown"
     issue_info: Dict[str, Any] = Field(default_factory=dict)
     rule: str = "general-security"
