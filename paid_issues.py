@@ -41,7 +41,9 @@ ISSUE_SPECIFIC_PAID_TYPES = frozenset({
     EvidenceType.PLATFORM_BOT_CONFIRMATION.value,
 })
 
-_MONEY = r"(?:\$\s*\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*\s*(?:USD|USDC|USDT|dollars?)\b)"
+# Phase 9: the digit-leading form accepts decimals too, so "1.99 USDC" is never
+# truncated to "99 USDC" (output amount must match the winning evidence claim).
+_MONEY = r"(?:\$\s*\d[\d,]*(?:\.\d{1,2})?|\b\d[\d,]*(?:\.\d{1,2})?\s*(?:USD|USDC|USDT|dollars?)\b)"
 _REWARD_WORD = r"(?:reward|rewards|bounty|bounties|pays|paying|payout|payouts|compensation)"
 
 _BOUNTY_CMD_RE = re.compile(r"(?m)^\s*/bounty\b([^\n]{0,120})")
@@ -147,17 +149,21 @@ def is_authorized_issue_evidence(evidence: Evidence) -> bool:
 
 
 def _local_paid_sentence(text: str) -> Optional[str]:
-    """Return the first sentence with BOTH plausible money and reward semantics.
+    """Return the narrowest text unit with BOTH plausible money and reward semantics.
 
     Phase 3B.1: money in one paragraph + 'reward' elsewhere must NOT produce a
     claim, and zero / implausible magnitudes are not credible payment evidence.
     Phase 8: additionally accept ONE tightly-bounded adjacent-line form
     ("Reward:" then a single non-empty money line) — never across paragraphs.
+    Phase 9: locality is evaluated per LINE and then per SENTENCE inside that
+    line (a sentence never crosses a newline), so an unrelated amount elsewhere
+    in the body can never become the claim of the winning evidence.
     """
-    for sentence in _SENTENCE_SPLIT_RE.split(text):
-        s = sentence.strip()
-        if s and has_plausible_money(s) and _REWARD_RE.search(s):
-            return s[:240]
+    for line in (text or "").splitlines():
+        for sentence in _SENTENCE_SPLIT_RE.split(line):
+            s = sentence.strip()
+            if s and has_plausible_money(s) and _REWARD_RE.search(s):
+                return s[:240]
     return _structured_adjacent_claim(text)
 
 
@@ -169,14 +175,34 @@ _REWARD_FIELD_WORDS = frozenset({
     "bounty reward", "reward amount",
 })
 
+# Bounded qualifiers that may prefix a field label ("Real Reward:").
+_FIELD_QUALIFIERS = frozenset({
+    "real", "total", "current", "actual", "final", "approximate", "estimated",
+    "exact", "maximum", "max", "minimum", "min", "the",
+})
+
 
 def _normalize_field_line(line: str) -> str:
+    """Reduce a field-only line to its label, tolerating common decorations.
+
+    Handles "**Reward:**", "- Solver reward", "Bounty Amount:", bilingual
+    "### 真实赏金（USD）/ Real Reward" (English segment after the last slash)
+    and qualifier prefixes such as "Real Reward".
+    """
     s = (line or "").strip()
     for ch in ("*", "_", "`", "#", ">", "-", "+"):
         if s.startswith(ch):
             s = s.lstrip(ch).strip()
     s = s.rstrip("*_`").strip()
-    return s.rstrip(":=—–-").strip().strip("*_`").strip().lower()
+    s = s.rstrip(":=—–-").strip().strip("*_`").strip()
+    for sep in ("/", "|", ":"):
+        if sep in s:
+            s = s.rsplit(sep, 1)[-1].strip()
+    s = re.sub(r"\s+", " ", s).strip("*_`").strip().lower()
+    words = s.split()
+    while words and words[0] in _FIELD_QUALIFIERS:
+        words.pop(0)
+    return " ".join(words)
 
 
 def _structured_adjacent_claim(text: str) -> Optional[str]:
@@ -196,6 +222,27 @@ def _structured_adjacent_claim(text: str) -> Optional[str]:
 
 def _is_negative_sentence(sentence: str) -> bool:
     return any(neg.search(sentence) for neg in _NEGATIVE_RES)
+
+
+# Phase 9: text that DESCRIBES or reproduces someone else's reward text is not an
+# offer on this issue (observed live in a "field note" that quoted another
+# project's mirrored reward). Bounded, explicit phrases only.
+_THIRD_PARTY_REPORT_RES = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\bsource\s+contain(?:s|ing)\b",
+        r"\bwas\s+mirrored\b",
+        r"\bmirrored\s+(?:with|by|from)\b",
+        r"\bcopied\s+(?:from|by)\b",
+        r"\bfield\s+note\b",
+        r"\bobserved\s+(?:output|in\s+source)\b",
+        r"\bsearch\s+result\b[^\n]{0,40}\b(?:bounty|reward)\b",
+    )
+]
+
+
+def _is_third_party_report(sentence: str) -> bool:
+    return any(report.search(sentence) for report in _THIRD_PARTY_REPORT_RES)
 
 
 def _first_claim_line(text: str) -> str:
@@ -255,7 +302,8 @@ def extract_issue_evidence(
         ))
 
     local_claim = _local_paid_sentence(text)
-    if local_claim and not _is_negative_sentence(local_claim):
+    if (local_claim and not _is_negative_sentence(local_claim)
+            and not _is_third_party_report(local_claim)):
         evs.append(Evidence(
             evidence_type=EvidenceType.EXPLICIT_REWARD.value,
             source_url=source_url,
@@ -576,6 +624,21 @@ def detect_bounty_amount(texts: List[str]) -> Optional[str]:
     return None
 
 
+def extract_amount_from_evidence(evidence: Optional[Evidence]) -> str:
+    """Phase 9: the canonical amount of one evidence — its claim text ONLY.
+
+    Never falls back to unrelated money elsewhere in the document, so the
+    output amount always matches the winning payment evidence.
+    """
+    if evidence is None:
+        return "unknown"
+    claim = evidence.extracted_claim or ""
+    for tok in _iter_money_tokens(claim):
+        if money_is_plausible(tok):
+            return tok.strip()
+    return "unknown"
+
+
 def _result(
     candidate: Candidate,
     status: str,
@@ -588,8 +651,10 @@ def _result(
     payment_verified: bool = False,
     payment_state: str = "",
     payment_source: str = "",
+    winning: Optional[PaymentSignal] = None,
 ) -> VerificationResult:
     texts = [candidate.body_content] + [e.extracted_claim for e in candidate.evidences]
+    win_ev = winning.evidence if winning is not None else None
     return VerificationResult(
         candidate_id=candidate.candidate_id,
         target_url=candidate.target_url,
@@ -599,7 +664,7 @@ def _result(
         legitimacy_score=score,
         evidences=list(candidate.evidences),
         payout_platform=candidate.signals.payout_platform or detect_platform(texts) or "unknown",
-        funding_scale=candidate.signals.bounty_amount or detect_bounty_amount(texts) or "unknown",
+        funding_scale=_canonical_payment_amount(candidate, payment_state, winning),
         reasoning=reason,
         roi_summary=reason,
         priority_score="High Priority" if status == VERIFICATION_VERIFIED else "Review Required",
@@ -611,6 +676,12 @@ def _result(
         payment_verified=payment_verified,
         payment_state=payment_state,
         payment_source=payment_source,
+        winning_payment_evidence=win_ev,
+        payment_evidence_type=win_ev.evidence_type if win_ev else "",
+        payment_actor=win_ev.actor or "" if win_ev else "",
+        payment_timestamp=win_ev.timestamp or "" if win_ev else "",
+        payment_claim=win_ev.extracted_claim or "" if win_ev else "",
+        payment_source_url=win_ev.source_url or "" if win_ev else "",
     )
 
 
@@ -717,6 +788,61 @@ def _primary_payment_source(winning: List[PaymentSignal]) -> str:
     return best.source_kind or ""
 
 
+_EVIDENCE_STRENGTH_RANK = {
+    EvidenceStrength.PLATFORM_CONFIRMED: 4,
+    EvidenceStrength.AUTHORIZED: 3,
+    EvidenceStrength.FIRST_PARTY: 2,
+    EvidenceStrength.WEAK: 1,
+    EvidenceStrength.NONE: 0,
+}
+
+
+def select_winning_positive_signal(
+    signals: List[PaymentSignal],
+) -> Optional[PaymentSignal]:
+    """Phase 9: THE canonical positive payment evidence (output money truth).
+
+    Deterministic, never insertion order:
+      1. newest timestamp among authoritative positive signals
+      2. higher EvidenceStrength
+      3. lower source rank (trusted_bot, issue_title, issue_body, issue_comment)
+      4. source URL, actor, evidence type, claim text (stable serialization)
+    """
+    positives = [s for s in signals if s.is_authoritative and s.state == PAYMENT_POSITIVE]
+    if not positives:
+        return None
+    dated = [s for s in positives if s.timestamp]
+    pool = dated if dated else positives
+    if dated:
+        latest = max(s.timestamp for s in pool)
+        pool = [s for s in pool if s.timestamp == latest]
+    return min(pool, key=lambda s: (
+        -_EVIDENCE_STRENGTH_RANK.get(s.evidence.evidence_strength, 0),
+        _PAYMENT_SOURCE_RANK.get(s.source_kind, 9),
+        s.source_url or "",
+        s.actor or "",
+        s.evidence.evidence_type,
+        s.evidence.extracted_claim,
+    ))
+
+
+def _canonical_payment_amount(
+    candidate: Candidate, state: str, winning: Optional[PaymentSignal],
+) -> str:
+    """Phase 9: current payable amount, from the winning evidence only.
+
+    - a winning positive evidence exists      -> amount parsed from its claim
+    - current state is negative or conflicted -> no current payable amount
+    - no authoritative statement at all       -> legacy discovery hint (unchanged)
+    """
+    if winning is not None:
+        return extract_amount_from_evidence(winning.evidence)
+    if state in (PAYMENT_NEGATIVE, PAYMENT_CONFLICTED):
+        return "unknown"
+    texts = [candidate.body_content] + [e.extracted_claim for e in candidate.evidences]
+    return candidate.signals.bounty_amount or detect_bounty_amount(texts) or "unknown"
+
+
 def verify_paid_issue_payment(candidate: Candidate) -> tuple:
     """Phase 6/8: PAYMENT question only.
 
@@ -736,35 +862,38 @@ def verify_paid_issue_payment(candidate: Candidate) -> tuple:
     authorized_pos = [e for e in specific if is_authorized_issue_evidence(e)]
 
     # Phase 8: the latest authoritative payment state outranks historical state.
-    state, pay_reason, winning = resolve_current_payment_state(extract_payment_signals(candidate))
+    signals = extract_payment_signals(candidate)
+    state, pay_reason, winning = resolve_current_payment_state(signals)
     source = _primary_payment_source(winning)
+    # Phase 9: canonical winning positive evidence drives all money metadata.
+    winner = select_winning_positive_signal(signals) if state == PAYMENT_POSITIVE else None
 
     if state == PAYMENT_CONFLICTED:
         return (VERIFICATION_SUSPECTED, stripped, True,
                 f"Conflicting authorized payment evidence; requires review ({pay_reason})",
-                2, state, source)
+                2, state, source, None)
     if state == PAYMENT_NEGATIVE:
         return (VERIFICATION_NONE, [], False,
                 f"Authorized negative/discontinued bounty evidence; failing closed ({pay_reason})",
-                1, state, source)
+                1, state, source, None)
 
     if not specific:
         return (VERIFICATION_SUSPECTED, stripped, True,
-                "No issue-specific paid evidence; discovery signal only", 3, state, source)
+                "No issue-specific paid evidence; discovery signal only", 3, state, source, None)
 
     if not authorized_pos:
         return (VERIFICATION_SUSPECTED, stripped, True,
-                "Issue-specific evidence exists but actor is unauthorized", 4, state, source)
+                "Issue-specific evidence exists but actor is unauthorized", 4, state, source, None)
 
     score = min(8, 6 + (1 if len(authorized_pos) > 1 else 0)
                 + (1 if any(e.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED for e in authorized_pos) else 0))
-    first = authorized_pos[0]
+    first = winner.evidence if winner is not None else authorized_pos[0]
     return (VERIFICATION_VERIFIED, stripped, False,
             f"Authorized issue bounty confirmed by {first.actor or 'maintainer'} "
             f"({first.actor_association}) via {first.source_kind} "
             f"at {first.timestamp or 'unknown time'}: {first.extracted_claim[:120]} "
             f"[{pay_reason}]",
-            score, state, source)
+            score, state, source, winner)
 
 
 def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
@@ -789,7 +918,7 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
     # Phase 7: payment and claimability are independent domains. Payment is
     # evaluated first so the funnel's payment_verified population is honest even
     # when an issue is ruled unavailable. Claimability still owns the final sink.
-    status, opp_stripped, deep_review, reason, score, pay_state, pay_source = \
+    status, opp_stripped, deep_review, reason, score, pay_state, pay_source, winner = \
         verify_paid_issue_payment(candidate)
     payment_ok = status == VERIFICATION_VERIFIED
     claimability, claim_reason = evaluate_issue_claimability(candidate)
@@ -799,13 +928,13 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
                         f"Not claimable: {claim_reason}", False,
                         claimability=claimability, claim_reason=claim_reason,
                         payment_verified=payment_ok, payment_state=pay_state,
-                        payment_source=pay_source)
+                        payment_source=pay_source, winning=winner)
 
     if status != VERIFICATION_VERIFIED:
         return _result(candidate, status, opp_stripped, score, reason, deep_review,
                        claimability=claimability, claim_reason=claim_reason,
                        payment_verified=payment_ok, payment_state=pay_state,
-                       payment_source=pay_source)
+                       payment_source=pay_source, winning=winner)
 
     if claimability == ClaimabilityStatus.CLAIMABLE:
         opp = opp_stripped + ([OpportunityType.ISSUE_BOUNTY]
@@ -814,11 +943,11 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
                        f"{reason} | Claimable: {claim_reason}", False,
                        claimability=claimability, claim_reason=claim_reason,
                        payment_verified=payment_ok, payment_state=pay_state,
-                       payment_source=pay_source)
+                       payment_source=pay_source, winning=winner)
 
     # CONFLICTED or UNKNOWN: payment is proven but work availability is not.
     return _result(candidate, VERIFICATION_SUSPECTED, opp_stripped, score,
                    f"Payment verified but claimability is {claimability.value}: {claim_reason} | {reason}",
                    True, claimability=claimability, claim_reason=claim_reason,
                    payment_verified=payment_ok, payment_state=pay_state,
-                   payment_source=pay_source)
+                   payment_source=pay_source, winning=winner)

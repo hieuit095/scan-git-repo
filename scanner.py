@@ -756,6 +756,13 @@ class Scanner:
                     m["claimable_all"], m["claimable_and_payment_verified"],
                 )
                 logger.info(
+                    "[INTERSECTION] paid_issue: payment_and_claimable=%d qualified=%d "
+                    "actionable_paid[discovered=%d payment_verified=%d claimable=%d qualified=%d]",
+                    m["payment_and_claimable"], m["qualified"],
+                    m["discovered_actionable_paid"], m["payment_verified_actionable_paid"],
+                    m["claimable_actionable_paid"], m["qualified_actionable_paid"],
+                )
+                logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
                     "max_verified_from_single_repo=%d verified_dominant_repo_share=%.3f "
                     "qualified=%d qualified_unique_repos=%d",
@@ -1073,6 +1080,39 @@ class Scanner:
                     and self._canonical_entries[cid].track_outcomes[track].claimability_status
                     == ClaimabilityStatus.CLAIMABLE)
                 entry_metrics["claimable_and_payment_verified"] = funnel["claimable"]
+                # Phase 9: payment ∩ claimable (before the money gate) and the
+                # actionable_paid discovery family's yield. Unique targets only.
+                intersect = 0
+                act = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    outcome = entry.track_outcomes.get(track) if entry else None
+                    if outcome is None:
+                        continue
+                    if (outcome.payment_verified
+                            and outcome.claimability_status == ClaimabilityStatus.CLAIMABLE):
+                        intersect += 1
+                    if not outcome.from_actionable_paid:
+                        continue
+                    act["discovered"] += 1
+                    if outcome.payment_verified:
+                        act["payment_verified"] += 1
+                    if outcome.claimability_status == ClaimabilityStatus.CLAIMABLE:
+                        act["claimable"] += 1
+                    if is_qualifying_money_outcome(outcome):
+                        act["qualified"] += 1
+                entry_metrics["payment_and_claimable"] = intersect
+                entry_metrics["discovered_actionable_paid"] = act["discovered"]
+                entry_metrics["payment_verified_actionable_paid"] = act["payment_verified"]
+                entry_metrics["claimable_actionable_paid"] = act["claimable"]
+                entry_metrics["qualified_actionable_paid"] = act["qualified"]
+                undiscovered = entry_metrics.get("discovered", 0)
+                for name, value in (("payment_verified", funnel["payment_verified"]),
+                                    ("claimable_all", entry_metrics["claimable_all"]),
+                                    ("payment_and_claimable", intersect),
+                                    ("qualified", funnel["qualified"])):
+                    entry_metrics[f"{name}_per_discovered"] = (
+                        round(value / undiscovered, 3) if undiscovered else 0.0)
                 # Counts/ratios below are scoped to the payment-verified population.
                 entry_metrics["claimable_per_payment_verified"] = (
                     round(funnel["claimable"] / pay, 3) if pay else 0.0)
@@ -1401,6 +1441,8 @@ class Scanner:
             track="paid_issue",
         )
 
+        actionable = any(
+            (p.query_family or "") == "actionable_paid" for p in candidate.discovery_provenance)
         outcome = TrackOutcome(
             track=TRACK_PAID_ISSUE,
             verification_status=result.verification_status,
@@ -1413,8 +1455,10 @@ class Scanner:
             evidences=result.evidences,
             evaluated_at=datetime.now(timezone.utc).isoformat(),
             payout_platform=result.payout_platform,
+            # Phase 9: amount/url come from the canonical winning payment evidence.
             amount=result.funding_scale,
-            evidence_url=candidate.issue_url or strongest_evidence_url(result.evidences) or "",
+            evidence_url=(result.payment_source_url or candidate.issue_url
+                          or strongest_evidence_url(result.evidences) or ""),
             suggested_rule="issue-bounty",
             roi_summary=result.roi_summary,
             claimability_status=result.claimability_status,
@@ -1422,6 +1466,11 @@ class Scanner:
             payment_verified=result.payment_verified,
             payment_state=result.payment_state,
             payment_source=result.payment_source,
+            payment_evidence_type=result.payment_evidence_type,
+            payment_actor=result.payment_actor,
+            payment_timestamp=result.payment_timestamp,
+            payment_claim=result.payment_claim,
+            from_actionable_paid=actionable,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

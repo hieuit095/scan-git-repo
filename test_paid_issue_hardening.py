@@ -215,10 +215,15 @@ def test_4_macro_shard_does_not_restart_paid_page_one():
 
 # ── 5. completed variant does not restart immediately ─────────────────────────
 
+# Phase 9: total variant count is derived, not hardcoded — the actionable_paid
+# family added variants, and this fixture must keep testing "no restart".
+ALL_VARIANTS = len(build_paid_issue_queries(date_start="2026-01-01"))
+
+
 def test_5_completed_variant_not_restarted():
     cov = DiscoveryCoverageState()
     client = FakeIssueClient(has_next=False)
-    ch = PaidIssueDiscoveryChannel(client, max_queries_per_run=17)
+    ch = PaidIssueDiscoveryChannel(client, max_queries_per_run=ALL_VARIANTS)
     ch.attach_coverage(cov)
     b1 = ch.discover(ctx())
     for p in b1.query_progress:
@@ -356,12 +361,12 @@ def test_14b_implausible_and_zero_amounts_not_paid():
 def test_15_duplicate_across_variants_merges():
     node = _node(nid="I_DUP", num=7)
     client = FakeIssueClient()
-    probe = PaidIssueDiscoveryChannel(client, max_queries_per_run=17)
+    probe = PaidIssueDiscoveryChannel(client, max_queries_per_run=ALL_VARIANTS)
     b = probe.discover(ctx())
     node_queries = [p.query for p in b.query_progress]
     client.nodes_by_variant = {q: [node] for q in node_queries}
 
-    ch = PaidIssueDiscoveryChannel(client, max_queries_per_run=17)
+    ch = PaidIssueDiscoveryChannel(client, max_queries_per_run=ALL_VARIANTS)
     b2 = ch.discover(ctx())
     check("15 single merged candidate", len(b2.candidates) == 1)
     check("15 provenance unioned", len(b2.candidates[0].discovery_provenance) >= 2)

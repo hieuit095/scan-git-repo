@@ -262,6 +262,10 @@ def ctx(date_start="2026-01-01"):
                             language="python", date_start=date_start, date_end="2026-09-22")
 
 
+# Phase 9: derived variant total (the actionable_paid family added variants).
+ALL_VARIANTS = len(build_paid_issue_queries(date_start="2026-01-01"))
+
+
 def test_fairness_survives_process_restart():
     tmp = tempfile.mkdtemp(prefix="gitscan_3b2_FAIR_")
     try:
@@ -269,7 +273,9 @@ def test_fairness_survives_process_restart():
         all_variants = {v for _, v, _ in build_paid_issue_queries(date_start="2026-01-01")}
         reached, per_cycle = [], []
 
-        for _ in range(6):
+        # Phase 9: cycle count is derived so every variant is reachable after the
+        # actionable_paid family added variants (3-variant cap per cycle).
+        for _ in range(-(-len(all_variants) // 3)):
             # brand new instances every cycle - no shared RAM state
             cov = DiscoveryCoverageState.load_from_file(cov_path)
             ch = PaidIssueDiscoveryChannel(FakeIssueClient(), max_queries_per_run=3)
@@ -299,7 +305,8 @@ def test_incomplete_cursor_resumes_across_process_restart():
 
         # cycle 1: scan everything to completion (has_next_page=False)
         cov = DiscoveryCoverageState()
-        ch = PaidIssueDiscoveryChannel(FakeIssueClient(has_next=False), max_queries_per_run=17)
+        ch = PaidIssueDiscoveryChannel(FakeIssueClient(has_next=False),
+                                       max_queries_per_run=ALL_VARIANTS)
         ch.attach_coverage(cov)
         b = ch.discover(ctx())
         for p in b.query_progress:

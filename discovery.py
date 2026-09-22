@@ -654,6 +654,19 @@ PAID_ISSUE_QUERY_FAMILIES: Dict[str, List[str]] = {
     "platform_terms": ["algora", "polar", "opire"],
     "bounty_labels": ["label:bounty", "label:reward", "label:paid"],
     "bot_command_signals": ['"/bounty"', '"bounty added"', '"reward added"'],
+    # Phase 9: deliberately target the INTERSECTION of a paid hint and an
+    # actionability hint, so discovered candidates are likelier to satisfy both
+    # dimensions. Discovery only — verification is unchanged.
+    "actionable_paid": [
+        '"bounty" "help wanted"',
+        '"reward" "help wanted"',
+        '"bounty" "up for grabs"',
+        '"bounty" "available to work on"',
+        '"reward" "open for contributors"',
+        '"bounty" "looking for contributors"',
+        'label:bounty label:"help wanted"',
+        'label:reward label:"help wanted"',
+    ],
 }
 
 

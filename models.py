@@ -1434,6 +1434,13 @@ class TrackOutcome(BaseModel):
     # Phase 8: current payment state + deterministic primary evidence source.
     payment_state: str = ""      # positive | negative | conflicted | unknown
     payment_source: str = ""     # issue_title | issue_body | issue_comment | trusted_bot
+    # Phase 9: canonical winning payment evidence (output truth for money metadata).
+    payment_evidence_type: str = ""
+    payment_actor: str = ""
+    payment_timestamp: str = ""
+    payment_claim: str = ""
+    # Phase 9: discovered via the actionable_paid query family (discovery only).
+    from_actionable_paid: bool = False
 
 
 def _known(value: str) -> int:
@@ -1814,6 +1821,14 @@ class VerificationResult(BaseModel):
     # Phase 8: current payment state + deterministic primary evidence source.
     payment_state: str = ""
     payment_source: str = ""
+    # Phase 9: retained canonical winning payment evidence (auditable) + normalized
+    # fields derived from it. funding_scale is the canonical amount when known.
+    winning_payment_evidence: Optional[Evidence] = None
+    payment_evidence_type: str = ""
+    payment_actor: str = ""
+    payment_timestamp: str = ""
+    payment_claim: str = ""
+    payment_source_url: str = ""
 
     @property
     def is_confirmed_paid(self) -> bool:
