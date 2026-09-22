@@ -166,6 +166,48 @@ query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
 """
 
 
+SEARCH_FRIENDLY_REPOS_QUERY = """
+query SearchFriendlyRepos($queryString: String!, $first: Int!, $after: String) {
+  rateLimit {
+    remaining
+    resetAt
+    cost
+    limit
+  }
+  search(query: $queryString, type: REPOSITORY, first: $first, after: $after) {
+    repositoryCount
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on Repository {
+        id
+        url
+        nameWithOwner
+        description
+        stargazerCount
+        forkCount
+        updatedAt
+        isArchived
+        isDisabled
+        primaryLanguage { name }
+        mergedPRs: pullRequests(states: MERGED) { totalCount }
+        closed_prs: pullRequests(states: CLOSED) { totalCount }
+        readme_md: object(expression: "HEAD:README.md") { ... on Blob { text } }
+        readme_rst: object(expression: "HEAD:README.rst") { ... on Blob { text } }
+        contributing: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
+        contributing_github: object(expression: "HEAD:.github/CONTRIBUTING.md") { ... on Blob { text } }
+        code_of_conduct: object(expression: "HEAD:CODE_OF_CONDUCT.md") { ... on Blob { text } }
+        code_of_conduct_github: object(expression: "HEAD:.github/CODE_OF_CONDUCT.md") { ... on Blob { text } }
+        governance: object(expression: "HEAD:GOVERNANCE.md") { ... on Blob { text } }
+      }
+    }
+  }
+}
+"""
+
+
 class GitHubClientError(Exception):
     """Base exception for GitHub client errors."""
     pass
@@ -593,6 +635,52 @@ class GitHubClient:
             if not has_next or not end_cursor:
                 break
             self._humanized_delay("issue-search")
+
+        return {
+            "nodes": nodes,
+            "end_cursor": end_cursor,
+            "has_next_page": has_next,
+            "total_found": total_found,
+            "pages_fetched": pages_fetched,
+        }
+
+    def search_friendly_repositories(
+        self,
+        query_string: str,
+        cursor: Optional[str] = None,
+        max_pages: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Phase 3C: bounded GraphQL repository search for contributor-friendly repos.
+
+        Same return contract as search_paid_issues so the channel can persist cursors.
+        """
+        pages_to_fetch = max(1, max_pages if max_pages is not None else self._config.max_search_pages)
+        nodes: List[Dict[str, Any]] = []
+        total_found = 0
+        end_cursor: Optional[str] = cursor
+        has_next = False
+        pages_fetched = 0
+
+        while pages_fetched < pages_to_fetch:
+            self._proactive_rate_limit_pause()
+            variables = {"queryString": query_string, "first": self.PAGE_SIZE, "after": end_cursor}
+            data = self._execute_graphql(SEARCH_FRIENDLY_REPOS_QUERY, variables)
+            search_data = data.get("search")
+            if not search_data:
+                break
+            self._update_rate_limit_state(data)
+            if pages_fetched == 0:
+                total_found = search_data.get("repositoryCount", 0) or 0
+            for node in search_data.get("nodes", []):
+                if node:
+                    nodes.append(node)
+            page_info = search_data.get("pageInfo", {})
+            end_cursor = page_info.get("endCursor")
+            has_next = bool(page_info.get("hasNextPage"))
+            pages_fetched += 1
+            if not has_next or not end_cursor:
+                break
+            self._humanized_delay("friendly-search")
 
         return {
             "nodes": nodes,

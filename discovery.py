@@ -18,6 +18,7 @@ Provides:
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple, Union, runtime_checkable
@@ -30,6 +31,7 @@ from models import (
     DiscoveryProvenance,
     Evidence,
     EvidenceStrength,
+    EvidenceType,
     EVIDENCE_AUTHORITY_RANK,
     MacroTargetData,
     OpportunityType,
@@ -45,6 +47,11 @@ from paid_issues import (
     extract_issue_evidence,
     has_explicit_negative_issue_evidence,
     is_authorized_issue_evidence,
+)
+from friendly_repos import (
+    FRIENDLY_STALE_DAYS,
+    extract_friendly_evidence,
+    friendly_score as friendly_repo_score,
 )
 
 logger = logging.getLogger("gitscan.discovery")
@@ -111,8 +118,8 @@ def select_newest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optio
 class DiscoveryQueryProgress(BaseModel):
     """Phase 3B.1: per-query-variant pagination progress (independent GitHub cursor).
 
-    `language`/`date_start` are the dimensions ACTUALLY applied to the query
-    (None = global / not applied), so coverage never claims dimensions it didn't use.
+    `language`/`date_start`/`date_end` are the dimensions ACTUALLY applied to the
+    query (None = not applied), so coverage never claims dimensions it didn't use.
     """
     query_family: str
     query_variant: str
@@ -122,6 +129,7 @@ class DiscoveryQueryProgress(BaseModel):
     total_found: int = 0
     language: Optional[str] = None
     date_start: Optional[str] = None
+    date_end: Optional[str] = None
 
 
 class DiscoveryBatch(BaseModel):
@@ -162,6 +170,14 @@ class DiscoveryChannel(Protocol):
 
 # ── Task 11: Discovery Coverage State Model ───────────────────────────────────
 
+_UPPER_BOUND_RE = re.compile(r"updated:(?:<=|<|\d{4}-\d{2}-\d{2}\.\.)")
+
+
+def _query_has_upper_bound(query: str) -> bool:
+    """True only if the query text applies an upper date bound (Phase 3C pre-flight 1)."""
+    return bool(_UPPER_BOUND_RE.search(query or ""))
+
+
 class DiscoveryCoverageState(BaseModel):
     """
     Structured coverage tracking across channels, query families, languages, and slices.
@@ -187,11 +203,17 @@ class DiscoveryCoverageState(BaseModel):
         date_start: Optional[str] = None,
         date_end: Optional[str] = None,
     ) -> str:
-        """Phase 3B.1: query-variant key (no star range — issues are not star-sharded)."""
-        return (
+        """Phase 3B.1/3C: query-variant key (no star range — not star-sharded).
+
+        `date_end` appears ONLY when the query actually applies an upper bound
+        (Phase 3C pre-flight 1): a `updated:>=X` query must not claim a date_end
+        dimension it never used.
+        """
+        base = (
             f"{channel_name}|{query_family}|{query_variant}|"
-            f"{language or 'all'}|{date_start or '*'}_{date_end or '*'}"
+            f"{language or 'all'}|{date_start or '*'}"
         )
+        return f"{base}_{date_end}" if date_end else base
 
     def get_query_progress(
         self,
@@ -202,9 +224,19 @@ class DiscoveryCoverageState(BaseModel):
         date_start: Optional[str] = None,
         date_end: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Centralized per-variant cursor lookup used for resume decisions."""
-        key = self.make_variant_key(channel_name, query_family, query_variant, language, date_start, date_end)
-        return self.coverage_shards.get(key)
+        """Centralized per-variant cursor lookup used for resume decisions.
+
+        Tries the canonical (applied-dimensions) key first, then the pre-3C
+        legacy key that always carried a date_end suffix.
+        """
+        key = self.make_variant_key(channel_name, query_family, query_variant, language, date_start)
+        if key in self.coverage_shards:
+            return self.coverage_shards[key]
+        if date_end:
+            legacy = f"{key}_{date_end}"
+            if legacy in self.coverage_shards:
+                return self.coverage_shards[legacy]
+        return None
 
     def record_query_progress(
         self,
@@ -212,10 +244,18 @@ class DiscoveryCoverageState(BaseModel):
         progress: "DiscoveryQueryProgress",
         date_end: Optional[str] = None,
     ) -> str:
-        """Persist one query variant's cursor under its own variant key (Phase 3B.1)."""
+        """Persist one query variant's cursor under its own variant key.
+
+        Phase 3C pre-flight 1: `date_end` is only part of the identity when the
+        query itself applies an upper bound, so coverage always matches the query.
+        """
+        applied_date_end = (
+            progress.date_end if progress.date_end is not None
+            else (date_end if _query_has_upper_bound(progress.query) else None)
+        )
         key = self.make_variant_key(
             channel_name, progress.query_family, progress.query_variant,
-            progress.language, progress.date_start, date_end,
+            progress.language, progress.date_start, applied_date_end,
         )
         self.coverage_shards[key] = {
             "channel": channel_name,
@@ -225,7 +265,7 @@ class DiscoveryCoverageState(BaseModel):
             "query": progress.query,
             "language": progress.language,
             "date_start": progress.date_start,
-            "date_end": date_end,
+            "date_end": applied_date_end,
             "total_found": progress.total_found,
             "end_cursor": progress.end_cursor,
             "has_next_page": progress.has_next_page,
@@ -403,6 +443,10 @@ class CandidateUnion:
             closed_issues=max(a1.closed_issues, a2.closed_issues),
             comments_count=max(a1.comments_count, a2.comments_count),
             updated_at=select_newest_iso_timestamp(a1.updated_at, a2.updated_at),
+            # Phase 3C: negative repository state must never be erased by a peer
+            # channel that didn't observe it (same OR semantics as is_discontinued).
+            is_archived=a1.is_archived or a2.is_archived,
+            is_disabled=a1.is_disabled or a2.is_disabled,
         )
 
         # 6. Preserve Node IDs and Metadata
@@ -652,14 +696,124 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
     return cand
 
 
-class PaidIssueDiscoveryChannel:
-    """Phase 3B/3B.1: real GitHub issue search -> CandidateKind.ISSUE.
+# ── Phase 3C: Friendly repository discovery ───────────────────────────────────
 
-    Scheduling is driven by per-query-variant coverage cursors, NOT by the macro
-    star sharder: a macro star-shard change must not restart the same issue page.
+# High-recall GitHub repository search families (a hit is never proof of friendliness).
+FRIENDLY_REPO_QUERY_FAMILIES: Dict[str, List[str]] = {
+    "contribution_signals": ['"good first issue"', '"help wanted"', '"contributions welcome"', '"first contribution"'],
+    "contributor_docs": ['"CONTRIBUTING.md"', '"contribution guidelines"'],
+    "mentorship_onboarding": ['"new contributors"', '"beginner friendly"', '"newcomers"', '"mentorship"'],
+    "external_contribution": ['"pull requests welcome"', '"community contributions"', '"external contributors"'],
+}
+
+
+def build_friendly_repo_queries(date_start: str = "") -> List[tuple]:
+    """Bounded (family, variant, query) triples; one query per variant.
+
+    Repository search is not language- or star-qualified here, so coverage records
+    language=None rather than pretending those dimensions were applied.
     """
-    name: str = "paid_issue"
-    query_family: str = "paid_issue_search"
+    out: List[tuple] = []
+    suffix = " archived:false fork:false"
+    if date_start:
+        suffix += f" pushed:>={date_start}"
+    for family, variants in FRIENDLY_REPO_QUERY_FAMILIES.items():
+        for variant in variants:
+            out.append((family, variant, f"{variant} in:readme,description{suffix}"))
+    return out
+
+
+def candidate_from_repo_node(node: Dict[str, Any], query_family: str, query: str) -> Candidate:
+    """Convert one GraphQL Repository node into a CandidateKind.REPO friendly candidate.
+
+    A search hit is a discovery signal only: friendliness is decided by
+    `verify_friendly_repository()` from extracted first-party evidence.
+    """
+    repo_id = node.get("id")
+    repo_url = node.get("url") or ""
+    repo_name = node.get("nameWithOwner") or "unknown"
+    lang_obj = node.get("primaryLanguage") or {}
+    updated = node.get("updatedAt")
+
+    def _text(key: str) -> str:
+        obj = node.get(key) or {}
+        return obj.get("text", "") if isinstance(obj, dict) else ""
+
+    readme = _text("readme_md") or _text("readme_rst")
+    contributing = _text("contributing") or _text("contributing_github")
+    coc = _text("code_of_conduct") or _text("code_of_conduct_github")
+    governance = _text("governance")
+
+    evidences: List[Evidence] = []
+    for text, kind in ((readme, "readme"), (contributing, "contributing_md"),
+                       (coc, "code_of_conduct_md"), (governance, "governance_md")):
+        if text and text.strip():
+            evidences.extend(extract_friendly_evidence(text, source_kind=kind, source_url=repo_url or None))
+
+    # Document presence is itself a first-party onboarding signal.
+    def _add_presence(etype: str, source_kind: str, label: str) -> None:
+        if any(e.evidence_type == etype and e.source_kind == source_kind for e in evidences):
+            return
+        evidences.append(Evidence(
+            evidence_type=etype,
+            source_url=repo_url or None,
+            source_kind=source_kind,
+            extracted_claim=label,
+            confidence=0.85,
+            evidence_strength=EvidenceStrength.FIRST_PARTY,
+            supports_paid_claim=False,
+        ))
+
+    if contributing.strip():
+        _add_presence(EvidenceType.CONTRIBUTING_GUIDE.value, "contributing_md", "CONTRIBUTING.md present")
+    if coc.strip():
+        _add_presence(EvidenceType.CODE_OF_CONDUCT.value, "code_of_conduct_md", "CODE_OF_CONDUCT.md present")
+
+    now_str = datetime.now(timezone.utc).isoformat()
+    cand = Candidate(
+        candidate_id=f"REPO_{repo_id or repo_name}",
+        candidate_kind=CandidateKind.REPO,
+        repo_name_with_owner=repo_name,
+        repo_url=repo_url,
+        repo_node_id=repo_id,
+        language=lang_obj.get("name") if lang_obj else None,
+        description=node.get("description") or "",
+        body_content=(readme or "")[:4000],
+        activity=ActivityMetrics(
+            stars=node.get("stargazerCount", 0) or 0,
+            forks=node.get("forkCount", 0) or 0,
+            merged_prs=(node.get("mergedPRs") or {}).get("totalCount", 0) or 0,
+            closed_prs=(node.get("closed_prs") or {}).get("totalCount", 0) or 0,
+            updated_at=updated,
+            is_archived=bool(node.get("isArchived")),
+            is_disabled=bool(node.get("isDisabled")),
+        ),
+        evidences=evidences,
+        discovery_provenance=[
+            DiscoveryProvenance(
+                channel="friendly_repository",
+                query_family=query_family,
+                query=query,
+                discovered_at=now_str,
+                source_ref=repo_id or repo_url,
+            )
+        ],
+    )
+    cand.signals.is_friendly_only = friendly_repo_score(cand) > 0
+    return cand
+
+
+class _VariantScheduledChannel:
+    """Shared restart-safe per-variant scheduling for multi-query search channels.
+
+    Ordering is derived purely from persisted coverage (Phase 3B.2): fairness must
+    not depend on any in-memory pointer, so repeated short processes keep progress.
+
+    Subclasses provide: `_queries(date_start)`, `_search(query, cursor)`,
+    `_candidate_from_node(node, family, query)` and `_query_families()`.
+    """
+    name: str = ""
+    query_family: str = ""
 
     def __init__(
         self,
@@ -676,6 +830,20 @@ class PaidIssueDiscoveryChannel:
         self.rescan_ttl_seconds = rescan_ttl_seconds
         self.coverage: Optional[DiscoveryCoverageState] = None
 
+    # ── subclass hooks ─────────────────────────────────────────────────────
+    def _query_families(self) -> Dict[str, List[str]]:
+        raise NotImplementedError
+
+    def _queries(self, date_start: str) -> List[tuple]:
+        raise NotImplementedError
+
+    def _search(self, query: str, cursor: Optional[str]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
+        raise NotImplementedError
+
+    # ── shared machinery ───────────────────────────────────────────────────
     def attach_coverage(self, coverage_state: DiscoveryCoverageState) -> None:
         """Scanner injects coverage so the channel can resume per-variant cursors."""
         self.coverage = coverage_state
@@ -696,15 +864,15 @@ class PaidIssueDiscoveryChannel:
     def _variant_plan(
         self, queries: List[tuple], language: Optional[str], date_start: str, date_end: str,
     ) -> List[tuple]:
-        """Phase 3B.2: restart-safe fair ordering derived purely from persisted coverage.
+        """Restart-safe fair ordering derived purely from persisted coverage.
 
         Priority: never-scanned -> incomplete (oldest first) -> TTL-expired (oldest first).
-        Completed-and-recent variants are omitted (skipped). Correctness does not depend
-        on any in-memory pointer, so a fresh process keeps making fair progress.
+        Completed-and-recent variants are omitted. A cursor that is missing while
+        `has_next_page` claims otherwise is corrupt: log and restart that variant.
         """
         allowed = None
         if self.max_families is not None:
-            allowed = list(dict.fromkeys(f for f, _ in PAID_ISSUE_QUERY_FAMILIES.items()))[: self.max_families]
+            allowed = list(self._query_families())[: self.max_families]
 
         never: List[tuple] = []
         incomplete: List[tuple] = []
@@ -721,6 +889,14 @@ class PaidIssueDiscoveryChannel:
                 never.append((family, variant, query, entry))
             elif entry.get("has_next_page") and entry.get("end_cursor"):
                 incomplete.append((family, variant, query, entry))
+            elif entry.get("has_next_page") and not entry.get("end_cursor"):
+                # Corrupt state: no cursor to resume from. Restart safely rather
+                # than silently treating the variant as completed.
+                logger.warning(
+                    "[%s] corrupt coverage for variant %r (has_next_page=True, end_cursor=None) — restarting variant",
+                    self.name, variant,
+                )
+                never.append((family, variant, query, entry))
             elif self._rescan_due(entry):
                 expired.append((family, variant, query, entry))
         incomplete.sort(key=lambda t: str(t[3].get("last_scanned_at") or ""))
@@ -730,8 +906,8 @@ class PaidIssueDiscoveryChannel:
     def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
         date_start = context.date_start or ""
         date_end = context.date_end or ""
-        language = None  # GitHub ISSUE search is not language-qualified here.
-        queries = build_paid_issue_queries(date_start=date_start)
+        language = None  # Neither issue nor repo search is language-qualified here.
+        queries = self._queries(date_start)
 
         union = CandidateUnion()
         progress_list: List[DiscoveryQueryProgress] = []
@@ -742,16 +918,13 @@ class PaidIssueDiscoveryChannel:
                 break
 
             cursor = entry["end_cursor"] if (entry and entry.get("has_next_page") and entry.get("end_cursor")) else None
-
-            page = self.github_client.search_paid_issues(
-                query, cursor=cursor, max_pages=self.max_pages_per_variant,
-            )
+            page = self._search(query, cursor)
             executed += 1
             pages += page.get("pages_fetched", 1 if page.get("nodes") else 0)
             nodes = [n_ for n_ in page.get("nodes", []) if isinstance(n_, dict)]
             raw += len(nodes)
             for node in nodes:
-                union.add(candidate_from_issue_node(node, family, query))
+                union.add(self._candidate_from_node(node, family, query))
 
             progress_list.append(DiscoveryQueryProgress(
                 query_family=family,
@@ -766,8 +939,8 @@ class PaidIssueDiscoveryChannel:
 
         unique = len(union)
         logger.info(
-            "[paid_issue] queries=%d pages=%d raw_nodes=%d unique_issues=%d dedup_ratio=%.2f",
-            executed, pages, raw, unique, (1 - unique / raw) if raw else 0.0,
+            "[%s] queries=%d pages=%d raw_nodes=%d unique_candidates=%d dedup_ratio=%.2f",
+            self.name, executed, pages, raw, unique, (1 - unique / raw) if raw else 0.0,
         )
 
         return DiscoveryBatch(
@@ -778,27 +951,88 @@ class PaidIssueDiscoveryChannel:
             query_progress=progress_list,
         )
 
+
+class PaidIssueDiscoveryChannel(_VariantScheduledChannel):
+    """Phase 3B: real GitHub issue search -> CandidateKind.ISSUE (never MacroTargetData)."""
+    name: str = "paid_issue"
+    query_family: str = "paid_issue_search"
+
+    def _query_families(self) -> Dict[str, List[str]]:
+        return PAID_ISSUE_QUERY_FAMILIES
+
+    def _queries(self, date_start: str) -> List[tuple]:
+        return build_paid_issue_queries(date_start=date_start)
+
+    def _search(self, query: str, cursor: Optional[str]) -> Dict[str, Any]:
+        return self.github_client.search_paid_issues(
+            query, cursor=cursor, max_pages=self.max_pages_per_variant,
+        )
+
+    def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
+        return candidate_from_issue_node(node, family, query)
+
+
+class FriendlyRepositoryDiscoveryChannel(_VariantScheduledChannel):
+    """Phase 3C: real GitHub repository search -> CandidateKind.REPO (friendly-only capable).
+
+    Scheduling reuses the restart-safe per-variant coverage plan.
+    """
+    name: str = "friendly_repository"
+    query_family: str = "friendly_repo_search"
+
+    def _query_families(self) -> Dict[str, List[str]]:
+        return FRIENDLY_REPO_QUERY_FAMILIES
+
+    def _queries(self, date_start: str) -> List[tuple]:
+        return build_friendly_repo_queries(date_start=date_start)
+
+    def _search(self, query: str, cursor: Optional[str]) -> Dict[str, Any]:
+        return self.github_client.search_friendly_repositories(
+            query, cursor=cursor, max_pages=self.max_pages_per_variant,
+        )
+
+    def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
+        return candidate_from_repo_node(node, family, query)
+
+# ── Track-aware history (Phase 3C: money and reputation are separate goals) ────
+
+PAID_TRACKS = frozenset({"paid_repo", "paid_issue"})
+FRIENDLY_TRACK = "friendly_repo"
+
+
+def history_key(canonical_id: str, track: str = "") -> str:
+    """History key for a (canonical identity, evaluation track) pair."""
+    return f"{track}:{canonical_id}" if track else canonical_id
+
+
 def should_skip_candidate(
     candidate: Candidate | str,
     history: Dict[str, Any],
     review_retry_ttl_seconds: int = 3600,
     normal_skip_days: int = 30,
+    track: str = "",
 ) -> bool:
     """
-    Deterministic history retry & skip policy (Task 10).
+    Deterministic history retry & skip policy (Task 10 + Phase 3C track awareness).
     Shared by production scanner and all unit tests.
+
+    Phase 3C: history is keyed by canonical_id + evaluation track, so a repository
+    scanned for MONEY is not treated as already evaluated for REPUTATION. Legacy
+    untracked entries are honoured only for the paid tracks.
 
     Returns:
       True: candidate should be SKIPPED (already processed recently)
       False: candidate should be PROCESSED (never seen or eligible for re-scan)
     """
-    # Resolve lookup key: canonical_id or repo_url or raw string
     if isinstance(candidate, Candidate):
-        # Check canonical_id first, fallback to repo_url / target_url
         key = candidate.canonical_id
-        entry = history.get(key)
-        if not entry and candidate.target_url in history:
-            entry = history.get(candidate.target_url)
+        entry = history.get(history_key(key, track)) if track else None
+        # Legacy (untracked) entries predate track awareness: they belong to the
+        # paid tracks only, never to the friendly track.
+        if not entry and (not track or track in PAID_TRACKS):
+            entry = history.get(key)
+            if not entry and candidate.target_url in history:
+                entry = history.get(candidate.target_url)
         item_updated = candidate.activity.updated_at or ""
     else:
         key = str(candidate)
@@ -891,17 +1125,44 @@ def _prefilter_repository_candidate(candidate: Candidate) -> Tuple[bool, str]:
     return True, "Passed repository structural filters"
 
 
-def prefilter_candidate(candidate: Candidate) -> Tuple[bool, str]:
+def _prefilter_friendly_repository_candidate(candidate: Candidate) -> Tuple[bool, str]:
+    """Phase 3C friendly prefilter: reject only clearly unusable repositories.
+
+    Deliberately does NOT apply the macro paid thresholds (merged PRs >100,
+    merge rate >= 0.15) — a small, welcoming project is a valid reputation target.
     """
-    Phase 3A Task 12: Central candidate prefilter.
+    if not (candidate.repo_node_id or candidate.repo_url or candidate.repo_name_with_owner):
+        return False, "Friendly repo candidate missing repository identity"
+    if candidate.activity.is_archived or candidate.activity.is_disabled:
+        return False, "Repository is archived/disabled"
+    updated = candidate.activity.updated_at
+    if updated:
+        try:
+            dt = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - dt).days > FRIENDLY_STALE_DAYS:
+                return False, f"Repository stale: no updates within {FRIENDLY_STALE_DAYS} days"
+        except ValueError:
+            pass
+    return True, "Passed friendly repository prefilter"
+
+
+def prefilter_candidate(candidate: Candidate, channel: str = "") -> Tuple[bool, str]:
+    """
+    Phase 3A Task 12 + Phase 3C: Central candidate prefilter.
     Isolates repository-only conditions (such as 100 merged PR minimum)
-    so ISSUE candidates are NEVER rejected by repository metrics.
+    so ISSUE candidates are NEVER rejected by repository metrics, and friendly
+    candidates are never rejected by the paid structural thresholds.
     """
     if candidate.candidate_kind == CandidateKind.ISSUE:
         # Issue-specific prefilters
         if not candidate.issue_url and candidate.issue_number is None:
             return False, "Issue candidate missing issue URL or number"
         return True, "Passed issue prefilter"
+
+    if channel == FriendlyRepositoryDiscoveryChannel.name:
+        return _prefilter_friendly_repository_candidate(candidate)
 
     # Repository candidates run through isolated repo filters
     return _prefilter_repository_candidate(candidate)

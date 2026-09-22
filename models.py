@@ -334,6 +334,15 @@ class EvidenceType(str, Enum):
     NEGATIVE_POLICY = "negative_policy"                  # e.g., "bounties discontinued", "no external PRs"
     CONTRIBUTOR_ACTIVITY = "contributor_activity"        # e.g., external PR merge rates & vitality
     SECURITY_POLICY_PRESENT = "security_policy_present"  # e.g., SECURITY.md exists but is UNPAID disclosure
+    # Phase 3C: friendliness (BUILD REPUTATION) evidence. Never satisfies paid claims.
+    CONTRIBUTIONS_WELCOME = "contributions_welcome"      # e.g., "Pull requests are welcome"
+    CONTRIBUTING_GUIDE = "contributing_guide"            # e.g., CONTRIBUTING.md present
+    GOOD_FIRST_ISSUE_SIGNAL = "good_first_issue_signal"  # e.g., "good first issue" labels/mentions
+    HELP_WANTED_SIGNAL = "help_wanted_signal"            # e.g., "help wanted"
+    NEWCOMER_GUIDANCE = "newcomer_guidance"              # e.g., "new contributors", mentorship
+    CODE_OF_CONDUCT = "code_of_conduct"                  # e.g., CODE_OF_CONDUCT.md present
+    EXTERNAL_PR_POLICY = "external_pr_policy"            # explicit external-contribution policy statement
+    AI_CONTRIBUTION_POLICY = "ai_contribution_policy"    # explicit AI-contribution policy statement
 
 
 class EvidenceStrength(str, Enum):
@@ -649,6 +658,9 @@ class ActivityMetrics(BaseModel):
     closed_issues: int = 0
     comments_count: int = 0
     updated_at: Optional[str] = None
+    # Phase 3C: repository state for deterministic friendly checks.
+    is_archived: bool = False
+    is_disabled: bool = False
 
     @property
     def merge_rate(self) -> float:

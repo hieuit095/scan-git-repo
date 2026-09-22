@@ -31,7 +31,11 @@ from discovery import (
     CandidateUnion,
     MacroRepositoryDiscoveryChannel,
     PaidIssueDiscoveryChannel,
+    FriendlyRepositoryDiscoveryChannel,
+    FRIENDLY_TRACK,
+    PAID_TRACKS,
     _coerce_batch,
+    history_key,
     should_skip_candidate,
     prefilter_candidate,
 )
@@ -51,8 +55,35 @@ from models import (
     target_entry_identity_keys,
 )
 from paid_issues import verify_paid_issue_candidate
+from friendly_repos import verify_friendly_repository
 
 logger = logging.getLogger("gitscan.scanner")
+
+
+def _merge_sink_records(old: dict, new: dict) -> dict:
+    """Merge two sink records with the same identity (Phase 3C).
+
+    The newer record wins for scalars, but opportunity hints and evidence are
+    unioned so a paid-route rewrite cannot erase a friendly-only classification.
+    """
+    merged = dict(new)
+    old_types = old.get("opportunity_types") or []
+    new_types = new.get("opportunity_types") or []
+    if old_types or new_types:
+        merged["opportunity_types"] = list(dict.fromkeys(list(old_types) + list(new_types)))
+
+    old_ev = old.get("evidences") or []
+    new_ev = new.get("evidences") or []
+    if old_ev:
+        seen = {(e.get("evidence_type"), e.get("source_url"), e.get("extracted_claim")) for e in new_ev}
+        merged["evidences"] = list(new_ev) + [
+            e for e in old_ev
+            if (e.get("evidence_type"), e.get("source_url"), e.get("extracted_claim")) not in seen
+        ]
+
+    if not merged.get("friendliness_score") and old.get("friendliness_score") and not merged.get("is_confirmed_paid"):
+        merged["friendliness_score"] = old["friendliness_score"]
+    return merged
 
 
 class ScannerError(Exception):
@@ -300,10 +331,11 @@ class Scanner:
         self._github: GitHubClient = GitHubClient(self._config)
         self.ai_orchestrator: AIOrchestrator = AIOrchestrator(self._config)
 
-        # Phase 3A Task 8: Discovery channel registry (Phase 3B: + PaidIssueDiscoveryChannel)
+        # Phase 3A Task 8: Discovery channel registry (3B: + paid issues, 3C: + friendly repos)
         self.discovery_channels: List[DiscoveryChannel] = [
             MacroRepositoryDiscoveryChannel(self._github),
             PaidIssueDiscoveryChannel(self._github),
+            FriendlyRepositoryDiscoveryChannel(self._github),
         ]
 
         self._target_results: List[TargetEntry] = []
@@ -386,20 +418,35 @@ class Scanner:
         verification_status: str = "NONE",
         requires_deep_review: bool = False,
         canonical_id: str = "",
+        track: str = "",
     ) -> None:
-        """Record a target in scanned history. Phase 3B: issues keyed by canonical_id."""
-        key = canonical_id or repo_url
-        self._scanned_history[key] = {
+        """Record a target in scanned history.
+
+        Phase 3B: keyed by canonical_id. Phase 3C: also keyed by evaluation track so
+        money scans never suppress reputation (friendly) evaluation. The untracked
+        alias is kept for backward compatibility with existing history readers.
+        """
+        identity = canonical_id or repo_url
+        record = {
             "updated_at": updated_at,
             "repo_url": repo_url,
             "target_url": repo_url,
             "verification_status": verification_status,
             "requires_deep_review": requires_deep_review,
+            "track": track or "untracked",
             "last_scanned_at": datetime.now(timezone.utc).isoformat(),
         }
-        # Backward compat: keep URL-keyed alias pointing at the same record.
-        if canonical_id and canonical_id != repo_url and self._scanned_history.get(repo_url) is not self._scanned_history[key]:
-            self._scanned_history[repo_url] = self._scanned_history[key]
+        self._scanned_history[history_key(identity, track)] = record
+        # Backward-compatible untracked aliases exist only for the paid tracks:
+        # legacy readers predate track awareness. The friendly track must NOT write
+        # them, otherwise a reputation scan would suppress a later money scan.
+        if not track or track in PAID_TRACKS:
+            for alias in (identity, repo_url):
+                if not alias:
+                    continue
+                if history_key(alias, track) == history_key(identity, track):
+                    continue
+                self._scanned_history[alias] = record
         self._save_scanned_history()
 
     # ── Main Pipeline ──────────────────────────────────────────────────────
@@ -515,8 +562,13 @@ class Scanner:
                     seen_urls.add(cid)
                     seen_urls.add(target_url)
 
-                    # Task 10: Extracted history skip decision helper
-                    if should_skip_candidate(cand, self._scanned_history, review_retry_ttl_seconds=review_ttl):
+                    # Task 10 + 3C: skip only when EVERY applicable evaluation track
+                    # is already fresh. A money scan must not suppress a reputation scan.
+                    if all(
+                        should_skip_candidate(cand, self._scanned_history,
+                                              review_retry_ttl_seconds=review_ttl, track=t)
+                        for t in self._candidate_tracks(cand)
+                    ):
                         continue
 
                     candidates_to_process.append(cand)
@@ -527,10 +579,10 @@ class Scanner:
                     logger.warning("No new/updated targets found in this iteration.")
                     continue
 
-                # ── Phase 2: Candidate Prefilters (Task 12) ───────────────────
+                # ── Phase 2: Candidate Prefilters (Task 12 + 3C friendly isolation) ───
                 filtered_candidates: List[Candidate] = []
                 for cand in candidates_to_process:
-                    passed, reason = prefilter_candidate(cand)
+                    passed, reason = prefilter_candidate(cand, channel=self._prefilter_channel(cand))
                     if passed:
                         pushed_date = cand.activity.updated_at[:10] if cand.activity.updated_at else "Unknown"
                         logger.info(f"[PROCEEDING] Candidate: {cand.canonical_id} | Stars: {cand.activity.stars} | Merged PRs: {cand.activity.merged_prs} | Pushed: {pushed_date}")
@@ -548,10 +600,16 @@ class Scanner:
                     logger.info("All candidates rejected by hard filters. Next iteration.")
                     continue
 
-                # ── Phase 3: Candidate Routing & AI Due Diligence (Phase 3A.1 Tasks 3, 4 & 5) ───
+                # ── Phase 3: Candidate Routing & AI Due Diligence (3A.1 / 3B / 3C) ───
                 for cand in filtered_candidates:
                     if cand.candidate_kind == CandidateKind.REPO:
-                        self._route_repository_candidate(cand)
+                        channels = self._candidate_channels(cand)
+                        # Phase 3C: reputation goal is evaluated natively (no AI burn),
+                        # and paid/macro evaluation still runs when that channel matched.
+                        if FriendlyRepositoryDiscoveryChannel.name in channels:
+                            self._route_friendly_repository_candidate(cand, qualified_entries, stats)
+                        if MacroRepositoryDiscoveryChannel.name in channels:
+                            self._route_repository_candidate(cand)
                     elif cand.candidate_kind == CandidateKind.ISSUE:
                         self._route_issue_candidate(cand, qualified_entries, stats)
                     else:
@@ -663,6 +721,8 @@ class Scanner:
                         updated,
                         verdict.verification_status,
                         verdict.requires_deep_review,
+                        canonical_id=self._canonical_repo_id(macro),
+                        track="paid_repo",
                     )
 
                     entry = self._create_target_entry(macro, verdict)
@@ -706,6 +766,117 @@ class Scanner:
 
                 if not self._config.dry_run:
                     self._safe_write_sink()
+
+    def _candidate_channels(self, candidate: Candidate) -> set:
+        """Discovery channels that produced this (possibly merged) candidate."""
+        return {p.channel for p in candidate.discovery_provenance}
+
+    def _candidate_tracks(self, candidate: Candidate) -> List[str]:
+        """Evaluation tracks this candidate is subject to (money vs reputation)."""
+        channels = self._candidate_channels(candidate)
+        tracks: List[str] = []
+        if MacroRepositoryDiscoveryChannel.name in channels:
+            tracks.append("paid_repo")
+        if FriendlyRepositoryDiscoveryChannel.name in channels:
+            tracks.append(FRIENDLY_TRACK)
+        if candidate.candidate_kind == CandidateKind.ISSUE:
+            tracks.append("paid_issue")
+        return tracks or [""]
+
+    def _prefilter_channel(self, candidate: Candidate) -> str:
+        """Prefilter flavour: friendly discovery must not inherit paid repo thresholds."""
+        if FriendlyRepositoryDiscoveryChannel.name in self._candidate_channels(candidate):
+            return FriendlyRepositoryDiscoveryChannel.name
+        return MacroRepositoryDiscoveryChannel.name
+
+    def _route_friendly_repository_candidate(
+        self,
+        candidate: Candidate,
+        qualified_entries: Optional[List[TargetEntry]] = None,
+        stats: Optional[dict] = None,
+    ) -> None:
+        """Phase 3C: Candidate-native BUILD-REPUTATION route.
+
+        Qualifies a welcoming repository WITHOUT any monetary evidence and WITHOUT
+        going through the paid gold-mine gate (`is_confirmed_paid` stays False).
+        """
+        if candidate.candidate_kind != CandidateKind.REPO:
+            raise ValueError(f"Expected CandidateKind.REPO, got {candidate.candidate_kind}")
+
+        if stats is not None:
+            stats["analyzed"] = stats.get("analyzed", 0) + 1
+
+        result = verify_friendly_repository(candidate)
+        verification_status = result.verification_status
+        requires_deep_review = result.requires_deep_review
+        verified = verification_status == VERIFICATION_VERIFIED
+
+        try:
+            canonical = candidate.canonical_id
+        except ValueError:
+            canonical = candidate.repo_url
+        self._record_scanned_target(
+            candidate.repo_url,
+            candidate.activity.updated_at or "",
+            verification_status=verification_status,
+            requires_deep_review=requires_deep_review,
+            canonical_id=canonical,
+            track=FRIENDLY_TRACK,
+        )
+
+        entry = self._create_friendly_target_entry(candidate, result)
+
+        if verified:
+            if qualified_entries is not None:
+                qualified_entries.append(entry)
+            self._target_results.append(entry)
+            logger.info(
+                "🤝 [FRIENDLY REPO]: %s | Friendliness: %d/10 | Reason: %s",
+                canonical, entry.friendliness_score, result.reasoning,
+            )
+        elif verification_status == VERIFICATION_SUSPECTED or requires_deep_review:
+            self._suspected_review.append(entry)
+            logger.info("🔍 [FRIENDLY SUSPECTED]: %s | Reason: %s", canonical, result.reasoning)
+        else:
+            logger.info("🗑️ [FRIENDLY DISCARDED]: %s | Reason: %s", canonical, result.reasoning)
+
+        if not self._config.dry_run and verified:
+            self._safe_write_sink()
+
+    def _create_friendly_target_entry(self, candidate: Candidate, result) -> TargetEntry:
+        """Repo-only TargetEntry for a friendly candidate. No dummy issue data."""
+        try:
+            canonical = candidate.canonical_id
+        except ValueError:
+            canonical = candidate.repo_url
+        return TargetEntry(
+            entry_type="repo",
+            repo_url=candidate.repo_url or "",
+            target=candidate.repo_url or "",
+            canonical_id=canonical,
+            language=candidate.language or "unknown",
+            issue_info={},
+            rule=result.suggested_rule,
+            verification_status=result.verification_status,
+            status="PENDING",
+            stars=candidate.activity.stars,
+            bounty_amount="unknown",
+            payout_platform="unknown",
+            evidence_url="",
+            repo_fund_status="unknown",
+            priority_score=result.priority_score,
+            roi_summary=result.roi_summary,
+            friendliness_score=result.friendliness_score,
+            ai_policy="Neutral",
+            diamond_target=False,
+            scanned_at=datetime.now(timezone.utc).isoformat(),
+            opportunity_types=result.opportunity_types,
+            evidences=result.evidences,
+            requires_deep_review=result.requires_deep_review,
+            is_confirmed_paid=False,   # reputation goal: never faked payment
+            legitimacy_score=0,
+            reasoning=result.reasoning,
+        )
 
     def _route_repository_candidate(self, candidate: Candidate) -> None:
         """
@@ -802,6 +973,7 @@ class Scanner:
             verification_status=verification_status,
             requires_deep_review=requires_deep_review,
             canonical_id=canonical,
+            track="paid_issue",
         )
 
         dummy_verdict = AIVerdict(
@@ -839,15 +1011,16 @@ class Scanner:
         if not self._config.dry_run and is_confirmed_paid:
             self._safe_write_sink()
 
-    def _create_target_entry(self, macro, verdict) -> TargetEntry:
-        # Phase 3B.2: stable repo identity for the sink (prefer GraphQL node id).
+    def _canonical_repo_id(self, macro) -> str:
+        """Stable repo identity for history/sink, consistent with _create_target_entry."""
         if getattr(macro, "repo_node_id", None):
-            canonical = f"github:repo:{macro.repo_node_id}"
-        else:
-            canonical = f"repo:{macro.repo_name_with_owner or macro.repo_url}"
+            return f"github:repo:{macro.repo_node_id}"
+        return f"repo:{getattr(macro, 'repo_name_with_owner', '') or macro.repo_url}"
+
+    def _create_target_entry(self, macro, verdict) -> TargetEntry:
         return TargetEntry(
             repo_url=macro.repo_url,
-            canonical_id=canonical,
+            canonical_id=self._canonical_repo_id(macro),
             language=macro.language or verdict.language or "unknown",
             issue_info={
                 "number": 0,
@@ -910,7 +1083,7 @@ class Scanner:
             for k in keys:
                 if k in key_index:
                     pos = key_index[k]
-                    merged_list[pos] = item
+                    merged_list[pos] = _merge_sink_records(merged_list[pos], item)
                     for k2 in keys:
                         key_index.setdefault(k2, pos)
                     return
