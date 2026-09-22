@@ -32,6 +32,7 @@ from models import (
     VERIFICATION_VERIFIED,
     VERIFICATION_UNVERIFIED,
     VERIFICATION_SUSPECTED,
+    finalize_verdict,
 )
 
 logger = logging.getLogger("gitscan.scanner")
@@ -350,11 +351,16 @@ class Scanner:
         self,
         repo_url: str,
         updated_at: str = "",
+        verification_status: str = "NONE",
+        requires_deep_review: bool = False,
     ) -> None:
-        """Record a repo URL in scanned history (simplified — no sink tracking)."""
+        """Record a repo URL in scanned history with classification outcome (Task 1)."""
         self._scanned_history[repo_url] = {
             "updated_at": updated_at,
             "repo_url": repo_url,
+            "verification_status": verification_status,
+            "requires_deep_review": requires_deep_review,
+            "last_scanned_at": datetime.now(timezone.utc).isoformat(),
         }
         self._save_scanned_history()
 
@@ -425,20 +431,37 @@ class Scanner:
 
                     if url in self._scanned_history:
                         hist_entry = self._scanned_history[url]
-                        history_updated = hist_entry.get("updated_at", "")
-                        item_updated = item.updated_at or ""
-                        
-                        if item_updated and history_updated:
-                            try:
-                                h_dt = datetime.fromisoformat(history_updated.replace("Z", "+00:00"))
-                                i_dt = datetime.fromisoformat(item_updated.replace("Z", "+00:00"))
-                                if (i_dt - h_dt).total_seconds() < 30 * 86400:
-                                    continue
-                            except ValueError:
-                                if item_updated <= history_updated:
-                                    continue
-                        elif item_updated <= history_updated:
-                            continue
+                        h_status = hist_entry.get("verification_status", "")
+                        h_review = hist_entry.get("requires_deep_review", False)
+
+                        # Phase 2.6 Task 1: SUSPECTED or requires_deep_review targets must NOT receive long 30-day skip!
+                        if h_status == VERIFICATION_SUSPECTED or h_review:
+                            last_scanned = hist_entry.get("last_scanned_at", "")
+                            review_ttl = getattr(self._config, "review_retry_ttl_seconds", 3600)
+                            if last_scanned and review_ttl > 0:
+                                try:
+                                    s_dt = datetime.fromisoformat(last_scanned.replace("Z", "+00:00"))
+                                    now_dt = datetime.now(timezone.utc)
+                                    if (now_dt - s_dt).total_seconds() < review_ttl:
+                                        continue
+                                except ValueError:
+                                    pass
+                            # Beyond review_ttl (or if review_ttl == 0), do NOT skip! Eligible for review/re-scan.
+                        else:
+                            history_updated = hist_entry.get("updated_at", "")
+                            item_updated = item.updated_at or ""
+                            
+                            if item_updated and history_updated:
+                                try:
+                                    h_dt = datetime.fromisoformat(history_updated.replace("Z", "+00:00"))
+                                    i_dt = datetime.fromisoformat(item_updated.replace("Z", "+00:00"))
+                                    if (i_dt - h_dt).total_seconds() < 30 * 86400:
+                                        continue
+                                except ValueError:
+                                    if item_updated <= history_updated:
+                                        continue
+                            elif item_updated <= history_updated:
+                                continue
                     targets_to_process.append(item)
 
                 stats["candidates"] += len(targets_to_process)
@@ -598,19 +621,26 @@ class Scanner:
                 for macro in current_batch:
                     url = macro.repo_url
                     verdict = verdicts.get(macro.ref_id)
-
                     if not verdict:
                         logger.error("No verdict returned for %s", url)
                         continue
 
+                    # Phase 2.6 Task 2 & 8: Zero-Trust Canonical Deterministic Gate
+                    verdict = finalize_verdict(macro, verdict)
+
                     updated = macro.updated_at or ""
-                    self._record_scanned_target(url, updated)
+                    self._record_scanned_target(
+                        url,
+                        updated,
+                        verdict.verification_status,
+                        verdict.requires_deep_review,
+                    )
 
                     entry = self._create_target_entry(macro, verdict)
 
-                    # Verified Gold Mine Gate vs Suspected Review Queue (Task 10)
+                    # Verified Gold Mine Gate vs Suspected Review Queue (Task 8 & 10)
                     is_gold_mine = (
-                        verdict.verification_status == VERIFICATION_VERIFIED
+                        verdict.is_confirmed_paid
                         and verdict.legitimacy_score >= 6
                     )
 
@@ -675,6 +705,7 @@ class Scanner:
             opportunity_types=verdict.opportunity_types,
             evidences=verdict.evidences,
             requires_deep_review=verdict.requires_deep_review,
+            is_confirmed_paid=getattr(verdict, "is_confirmed_paid", False),
             scanned_at=datetime.now(timezone.utc).isoformat()
         )
 

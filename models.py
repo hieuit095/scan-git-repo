@@ -8,9 +8,10 @@ and the target_repo.json output schema.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import ClassVar, List, Optional, Dict, Any
+from typing import ClassVar, List, Optional, Dict, Any, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -53,6 +54,7 @@ class ScanConfig(BaseModel):
     daemon_sleep_minutes: int = Field(default=15, ge=1)
     continuous_mode: bool = Field(default=False)
     max_split_depth: int = Field(default=3, ge=1)
+    review_retry_ttl_seconds: int = Field(default=3600, ge=0, description="Retry TTL for SUSPECTED targets requiring review")
 
     @field_validator("minimax_api_key", mode="before")
     @classmethod
@@ -352,19 +354,135 @@ PAID_EVIDENCE_ALLOWLIST = {
 }
 
 
+def classify_bounty_policy(text: str) -> tuple[str, bool, float, str]:
+    """
+    Phase 2.6 Task 3: Deterministic semantic classifier for BOUNTY.md content.
+    Returns: (evidence_type, supports_paid_claim, confidence, explanation)
+    """
+    if not text or not text.strip():
+        return (
+            EvidenceType.PAYOUT_POLICY.value,
+            False,
+            0.0,
+            "Empty bounty policy",
+        )
+
+    lower = text.lower()
+
+    # 1. Discontinued / negative / unpaid statements (Disqualifies or overrides)
+    negative_patterns = [
+        "ended in", "program ended", "program has ended", "bounty program ended",
+        "no longer provide", "no longer offer", "no longer active", "no longer available",
+        "discontinued", "bounties discontinued", "program discontinued", "is discontinued",
+        "rewards are no longer", "bounties are paused", "program paused",
+        "pays nothing", "this repository itself pays nothing", "we do not pay",
+        "we do not offer bounties", "no bounty", "no bounties", "no monetary",
+        "handled elsewhere", "reported elsewhere", "may consider rewards in the future",
+        "may consider bounties in the future",
+    ]
+    if any(p in lower for p in negative_patterns):
+        return (
+            EvidenceType.NEGATIVE_POLICY.value,
+            False,
+            0.95,
+            "Bounty policy states bounties are discontinued, unpaid, or handled elsewhere",
+        )
+
+    # 2. Non-monetary rewards only (swag/stickers without cash)
+    has_swag = any(s in lower for s in ["swag", "t-shirt", "stickers", "hall of fame", "shoutout", "badge"])
+    has_currency_amount = bool(re.search(r"(\$|€|£)\s*\d+|\d+\s*(?:usd|eur|usdc|usdt|dollars)", lower))
+    has_cash_indicator = any(c in lower for c in ["$", "usd", "eur", "usdt", "usdc", "cash", "crypto", "dollars", "payment", "paid per", "payout", "payouts", "per merged pr", "per accepted"])
+
+    if has_swag and not (has_cash_indicator or has_currency_amount):
+        return (
+            EvidenceType.NEGATIVE_POLICY.value,
+            False,
+            0.90,
+            "Bounty policy offers non-monetary rewards only (swag/recognition)",
+        )
+
+    # 3. Active monetary bounty
+    has_bounty_word = any(b in lower for b in ["bounty", "bounties", "reward", "rewards", "compensat", "payout", "payouts"])
+    has_contributor_context = any(w in lower for w in ["contributor", "issue", "issues", "pr", "pull request", "merged", "accepted", "offered", "polar", "algora", "opire", "fixing"])
+
+    if has_currency_amount or (has_bounty_word and (has_cash_indicator or has_contributor_context)):
+        return (
+            EvidenceType.PAYOUT_POLICY.value,
+            True,
+            0.95,
+            "Explicit monetary compensation terms for contributors",
+        )
+
+    # 4. Ambiguous / generic mention without concrete payout terms
+    return (
+        EvidenceType.PAYOUT_POLICY.value,
+        False,
+        0.60,
+        "Generic bounty policy mention without confirmed monetary payout terms",
+    )
+
+
 def is_monetary_security_policy(text: str) -> bool:
     """
-    Task 7: Distinguishes generic SECURITY.md from explicit monetary security bounties.
-    A generic 'email security@example.com' is NOT a security bounty.
+    Phase 2.6 Task 4: Distinguishes genuine monetary security bounties from
+    unpaid disclosure policies, explicit platform negations, and discontinued programs.
     """
     if not text:
         return False
     lower = text.lower()
-    if any(p in lower for p in ["immunefi", "hackerone", "bugcrowd", "huntr"]):
-        return True
+
+    # 1. Platform negation / unpaid statement checks
+    platforms = ["immunefi", "hackerone", "bugcrowd", "huntr"]
+    found_platforms = [p for p in platforms if p in lower]
+
+    if found_platforms:
+        # Check for direct negation on the platform
+        for p in found_platforms:
+            for neg in ["do not use", "don't use", "does not use", "not using", "has no", "have no", "not paid", "unpaid", "migrated away", "ended"]:
+                if (
+                    f"{neg} {p}" in lower
+                    or f"{neg} a {p}" in lower
+                    or f"{p} reports are not paid" in lower
+                    or f"{p} is not paid" in lower
+                    or f"{p} bounty is not" in lower
+                    or f"{p} has no" in lower
+                    or f"{p} and ended" in lower
+                ):
+                    return False
+
+        if any(neg in lower for neg in ["not paid", "unpaid", "no bounty", "no bounties", "ended the bounty"]):
+            return False
+
+        # If platform is found and not negated, check for positive bounty context
+        has_platform_url = any(f"{p}.com" in lower or f"{p}.dev" in lower for p in found_platforms)
+        has_reward_context = any(w in lower for w in ["bounty", "reward", "payout", "vulnerability reward", "$", "usd", "cash", "eligible"])
+        if has_platform_url or has_reward_context:
+            return True
+
+    # 2. General non-platform monetary check
+    if any(neg in lower for neg in ["not paid", "unpaid", "no bounty", "no reward", "we do not pay", "no monetary"]):
+        return False
+
     has_bounty_word = any(w in lower for w in ["bounty", "reward", "payout", "vulnerability reward", "hall of fame with reward"])
     has_cash_indicator = any(c in lower for c in ["$", "usd", "eur", "usdt", "usdc", "cash", "crypto", "paid"])
     return has_bounty_word and has_cash_indicator
+
+
+def is_open_developer_grant(text: str) -> bool:
+    """
+    Phase 2.6 Task 5: Distinguishes project funding (project was awarded a grant)
+    from open developer grant programs (external developers may apply for grants).
+    """
+    if not text:
+        return False
+    lower = text.lower()
+    open_grant_patterns = [
+        "apply for grant", "apply for a grant", "apply for grants",
+        "grants for developers", "developer grant program", "contributor grant",
+        "grants between", "developers may apply", "open to grant applications",
+        "grant applications are open", "rfp", "request for proposals",
+    ]
+    return any(p in lower for p in open_grant_patterns)
 
 
 class Evidence(BaseModel):
@@ -408,6 +526,7 @@ class AIVerdict(BaseModel):
     opportunity_types: List[OpportunityType] = Field(default_factory=list)
     evidences: List[Evidence] = Field(default_factory=list)
     requires_deep_review: bool = False
+    is_confirmed_paid: bool = False
 
     @field_validator("legitimacy_score", mode="before")
     @classmethod
@@ -510,21 +629,23 @@ class Candidate(BaseModel):
         evidences: List[Evidence] = []
         opp_types: List[OpportunityType] = []
 
-        # 1. Contributor Bounty Policy (BOUNTY.md)
+        # 1. Contributor Bounty Policy (BOUNTY.md) - Task 3: Deterministic classification
         if target.has_bounty_md and target.bounty_policy:
+            ev_type, sup_paid, conf, expl = classify_bounty_policy(target.bounty_policy)
             evidences.append(
                 Evidence(
-                    evidence_type=EvidenceType.PAYOUT_POLICY.value,
+                    evidence_type=ev_type,
                     source_kind="bounty_md",
                     extracted_claim=target.bounty_policy,
-                    confidence=0.95,
+                    confidence=conf,
                     evidence_strength=EvidenceStrength.FIRST_PARTY,
-                    supports_paid_claim=True,
+                    supports_paid_claim=sup_paid,
                 )
             )
-            opp_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+            if sup_paid:
+                opp_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
 
-        # 2. Security Policy (SECURITY.md) — Task 7: Must check for monetary payout terms!
+        # 2. Security Policy (SECURITY.md) — Task 4: Check for monetary payout terms with negation guard
         if target.has_security_md and target.security_policy:
             if is_monetary_security_policy(target.security_policy):
                 evidences.append(
@@ -551,25 +672,42 @@ class Candidate(BaseModel):
                     )
                 )
 
-        # 3. Repository funding links — Task 6: Distinguish platform reference / project funding from contributor bounty
+        # 3. Repository funding links — Task 5: Distinguish project recipient vs open grant program
+        combined_text = f"{target.description} {target.readme}"
         if target.has_funding_yml or target.repo_funding.is_funded:
             for link in target.repo_funding.funding_links:
                 p_lower = link.platform.lower()
                 # Gitcoin is a project grant / developer grant, NOT an issue contributor bounty
                 if "gitcoin" in p_lower:
-                    evidences.append(
-                        Evidence(
-                            evidence_type=EvidenceType.GRANT_PROGRAM.value,
-                            source_url=link.url,
-                            source_kind="funding_links",
-                            extracted_claim=f"Ecosystem grant link: {link.platform}",
-                            confidence=0.85,
-                            evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
-                            supports_paid_claim=False,  # Needs grant approval, not direct PR bounty
+                    if is_open_developer_grant(combined_text):
+                        evidences.append(
+                            Evidence(
+                                evidence_type=EvidenceType.GRANT_PROGRAM.value,
+                                source_url=link.url,
+                                source_kind="funding_links",
+                                extracted_claim=f"Open developer grant program: {link.platform}",
+                                confidence=0.85,
+                                evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                                supports_paid_claim=True,
+                            )
                         )
-                    )
-                    if OpportunityType.DEVELOPER_GRANT not in opp_types:
-                        opp_types.append(OpportunityType.DEVELOPER_GRANT)
+                        if OpportunityType.DEVELOPER_GRANT not in opp_types:
+                            opp_types.append(OpportunityType.DEVELOPER_GRANT)
+                    else:
+                        # Project recipient / sponsorship only
+                        evidences.append(
+                            Evidence(
+                                evidence_type=EvidenceType.FUNDING_ONLY.value,
+                                source_url=link.url,
+                                source_kind="funding_links",
+                                extracted_claim=f"Project sponsorship/grant recipient link: {link.platform}",
+                                confidence=0.85,
+                                evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                                supports_paid_claim=False,
+                            )
+                        )
+                        if OpportunityType.PROJECT_FUNDING not in opp_types:
+                            opp_types.append(OpportunityType.PROJECT_FUNDING)
                 elif any(cp in p_lower for cp in ["algora", "polar", "opire"]):
                     # Task 6: A platform funding link alone is supporting evidence (PLATFORM_LINK), not standalone proof
                     evidences.append(
@@ -647,13 +785,15 @@ class Candidate(BaseModel):
         bounty_policy = ""
         security_policy = ""
         for e in self.evidences:
-            if e.evidence_type == EvidenceType.PAYOUT_POLICY.value:
-                bounty_policy = e.extracted_claim
-            elif e.evidence_type in (EvidenceType.SECURITY_BOUNTY_POLICY.value, EvidenceType.SECURITY_POLICY_PRESENT.value):
-                security_policy = e.extracted_claim
+            if e.source_kind == "bounty_md" or e.evidence_type in (EvidenceType.PAYOUT_POLICY.value, EvidenceType.NEGATIVE_POLICY.value):
+                if not bounty_policy:
+                    bounty_policy = e.extracted_claim
+            elif e.source_kind == "security_md" or e.evidence_type in (EvidenceType.SECURITY_BOUNTY_POLICY.value, EvidenceType.SECURITY_POLICY_PRESENT.value):
+                if not security_policy:
+                    security_policy = e.extracted_claim
 
-        has_bounty = any(e.evidence_type == EvidenceType.PAYOUT_POLICY.value for e in self.evidences)
-        has_sec = any(e.evidence_type in (EvidenceType.SECURITY_BOUNTY_POLICY.value, EvidenceType.SECURITY_POLICY_PRESENT.value) for e in self.evidences)
+        has_bounty = any(e.source_kind == "bounty_md" or e.evidence_type in (EvidenceType.PAYOUT_POLICY.value, EvidenceType.NEGATIVE_POLICY.value) for e in self.evidences)
+        has_sec = any(e.source_kind == "security_md" or e.evidence_type in (EvidenceType.SECURITY_BOUNTY_POLICY.value, EvidenceType.SECURITY_POLICY_PRESENT.value) for e in self.evidences)
         has_fund_yml = any(e.evidence_type == EvidenceType.FUNDING_ONLY.value or e.source_kind == "funding_yml" for e in self.evidences)
 
         return MacroTargetData(
@@ -768,6 +908,105 @@ def verify_paid_evidence(
     return True, "Deterministic evidence verified", confirmed_types
 
 
+def finalize_verdict(
+    target: Union[MacroTargetData, Candidate],
+    verdict: AIVerdict,
+) -> AIVerdict:
+    """
+    Zero-Trust Deterministic Finalizer (Phase 2.6 Task 2).
+    Guarantees that NO AI provider (Jev, OpenRouter, MiniMax) can grant final
+    VERIFIED status without satisfying the central deterministic verify_paid_evidence policy.
+    """
+    if isinstance(target, Candidate):
+        candidate = target
+    else:
+        candidate = Candidate.from_macro_target(target)
+
+    # 1. Reconstruct / merge structured deterministic evidences
+    evidences: List[Evidence] = list(candidate.evidences)
+    if verdict.evidence_url and not any(e.source_url == verdict.evidence_url for e in evidences):
+        evidences.append(
+            Evidence(
+                evidence_type=EvidenceType.PLATFORM_LINK.value,
+                source_url=verdict.evidence_url,
+                source_kind="verdict",
+                extracted_claim=f"Provider cited platform link: {verdict.evidence_url}",
+                confidence=0.85,
+                evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                supports_paid_claim=False,
+            )
+        )
+
+    # 2. Negative evidence precedence (Task 9 & Phase 2.6)
+    has_negative = any(
+        e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
+        for e in evidences
+    )
+    if has_negative:
+        verdict.verification_status = VERIFICATION_NONE
+        verdict.is_confirmed_paid = False
+        verdict.requires_deep_review = False
+        verdict.roi_summary = "Zero ROI: Disqualified by negative policy"
+        verdict.reasoning = "Deterministic Zero-Trust rejection: Disqualified by explicit negative policy."
+        verdict.opportunity_types = [
+            t for t in verdict.opportunity_types
+            if t not in {
+                OpportunityType.ISSUE_BOUNTY,
+                OpportunityType.CONTRIBUTOR_BOUNTY,
+                OpportunityType.SECURITY_BOUNTY,
+                OpportunityType.PAID_PR,
+            }
+        ]
+        verdict.evidences = evidences
+        return verdict
+
+    # 3. Check positive paid allowlist
+    valid_paid_evidences = [
+        e for e in evidences
+        if e.evidence_type in PAID_EVIDENCE_ALLOWLIST
+        and e.supports_paid_claim
+        and e.confidence >= 0.70
+    ]
+
+    # 4. Strictly evaluate provider's proposed VERIFIED
+    if verdict.verification_status == VERIFICATION_VERIFIED:
+        if valid_paid_evidences and verdict.legitimacy_score >= 6:
+            verdict.is_confirmed_paid = True
+            verdict.requires_deep_review = False
+        else:
+            # Downgrade: provider claimed VERIFIED, but evidence is insufficient!
+            verdict.is_confirmed_paid = False
+            if verdict.legitimacy_score >= 4 or verdict.evidence_url or any(e.confidence >= 0.5 for e in evidences):
+                verdict.verification_status = VERIFICATION_SUSPECTED
+                verdict.requires_deep_review = True
+                verdict.reasoning = (
+                    f"Zero-Trust Guard: Provider proposed VERIFIED, but downgraded to SUSPECTED. "
+                    f"Lacks deterministic allowlist evidence with supports_paid_claim=True."
+                )
+                verdict.roi_summary = "Unconfirmed / Moderate ROI"
+            else:
+                verdict.verification_status = VERIFICATION_NONE
+                verdict.requires_deep_review = False
+                verdict.reasoning = (
+                    f"Zero-Trust Guard: Provider proposed VERIFIED, but rejected due to lack of paid evidence."
+                )
+                verdict.roi_summary = "Zero ROI: No verifiable reward detected"
+    elif verdict.verification_status == VERIFICATION_SUSPECTED or verdict.requires_deep_review:
+        verdict.is_confirmed_paid = False
+        verdict.requires_deep_review = True
+    else:
+        verdict.is_confirmed_paid = False
+
+    # 5. Opportunity Types validation (Task 6: ISSUE_BOUNTY requires issue-level proof)
+    if candidate.candidate_kind == CandidateKind.REPO:
+        verdict.opportunity_types = [t for t in verdict.opportunity_types if t != OpportunityType.ISSUE_BOUNTY]
+        if verdict.is_confirmed_paid and OpportunityType.CONTRIBUTOR_BOUNTY not in verdict.opportunity_types:
+            verdict.opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+
+    verdict.evidences = evidences
+    return verdict
+
+
 class VerificationResult(BaseModel):
     candidate_id: str
     target_url: str
@@ -864,6 +1103,7 @@ class VerificationResult(BaseModel):
             opportunity_types=self.opportunity_types,
             evidences=self.evidences,
             requires_deep_review=self.requires_deep_review,
+            is_confirmed_paid=self.is_confirmed_paid,
         )
 
     @classmethod
@@ -880,7 +1120,7 @@ class VerificationResult(BaseModel):
                     extracted_claim=f"Payout platform link on {verdict.payout_platform}",
                     confidence=0.9 if verdict.verification_status == VERIFICATION_VERIFIED else 0.5,
                     evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
-                    supports_paid_claim=verdict.verification_status == VERIFICATION_VERIFIED,
+                    supports_paid_claim=False,
                 )
             )
         return cls(
@@ -930,6 +1170,7 @@ class TargetEntry(BaseModel):
     opportunity_types: List[OpportunityType] = Field(default_factory=list)
     evidences: List[Evidence] = Field(default_factory=list)
     requires_deep_review: bool = False
+    is_confirmed_paid: bool = False
     # Internal tracking
     legitimacy_score: int = 0
     reasoning: str = ""

@@ -32,6 +32,8 @@ from models import (
     CandidateKind,
     VerificationResult,
     is_monetary_security_policy,
+    classify_bounty_policy,
+    is_open_developer_grant,
     verify_paid_evidence,
 )
 
@@ -728,17 +730,18 @@ def evaluate_signals_to_verdict(
         )
 
     if target.has_bounty_md and target.bounty_policy:
+        ev_type, sup_paid, conf, expl = classify_bounty_policy(target.bounty_policy)
         evidences.append(
             Evidence(
-                evidence_type=EvidenceType.PAYOUT_POLICY.value,
+                evidence_type=ev_type,
                 source_kind="bounty_md",
                 extracted_claim=target.bounty_policy[:300],
-                confidence=0.95,
+                confidence=conf,
                 evidence_strength=EvidenceStrength.FIRST_PARTY,
-                supports_paid_claim=True,
+                supports_paid_claim=sup_paid,
             )
         )
-        if OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
+        if sup_paid and OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
             opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
 
     # Task 7: SECURITY.md distinction: Monetary policy vs generic unpaid disclosure
@@ -786,19 +789,35 @@ def evaluate_signals_to_verdict(
         for link in target.repo_funding.funding_links:
             p_lower = link.platform.lower()
             if "gitcoin" in p_lower:
-                evidences.append(
-                    Evidence(
-                        evidence_type=EvidenceType.GRANT_PROGRAM.value,
-                        source_url=link.url,
-                        source_kind="funding_links",
-                        extracted_claim=f"Ecosystem grant platform: {link.platform}",
-                        confidence=0.85,
-                        evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
-                        supports_paid_claim=False,
+                combined_text = f"{target.description} {target.readme}"
+                if is_open_developer_grant(combined_text):
+                    evidences.append(
+                        Evidence(
+                            evidence_type=EvidenceType.GRANT_PROGRAM.value,
+                            source_url=link.url,
+                            source_kind="funding_links",
+                            extracted_claim=f"Open developer grant platform: {link.platform}",
+                            confidence=0.85,
+                            evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                            supports_paid_claim=True,
+                        )
                     )
-                )
-                if OpportunityType.DEVELOPER_GRANT not in opportunity_types:
-                    opportunity_types.append(OpportunityType.DEVELOPER_GRANT)
+                    if OpportunityType.DEVELOPER_GRANT not in opportunity_types:
+                        opportunity_types.append(OpportunityType.DEVELOPER_GRANT)
+                else:
+                    evidences.append(
+                        Evidence(
+                            evidence_type=EvidenceType.FUNDING_ONLY.value,
+                            source_url=link.url,
+                            source_kind="funding_links",
+                            extracted_claim=f"Project sponsorship/grant recipient: {link.platform}",
+                            confidence=0.85,
+                            evidence_strength=EvidenceStrength.PLATFORM_CONFIRMED,
+                            supports_paid_claim=False,
+                        )
+                    )
+                    if OpportunityType.PROJECT_FUNDING not in opportunity_types:
+                        opportunity_types.append(OpportunityType.PROJECT_FUNDING)
             elif any(cp in p_lower for cp in ["algora", "polar", "opire"]):
                 has_contrib_link = True
                 evidences.append(
@@ -900,6 +919,7 @@ def evaluate_signals_to_verdict(
         opportunity_types=opportunity_types,
         evidences=evidences,
         requires_deep_review=requires_deep_review,
+        is_confirmed_paid=is_confirmed_paid,
     )
 
 
@@ -1034,10 +1054,28 @@ def evaluate_candidate_signals(
     elif is_confirmed_paid:
         v_status = "VERIFIED"
         opp_types = list(dict.fromkeys(opp_types + confirmed_types))
-        if payout_platform in ("Polar", "Algora") or signals.funding_tier.selected in ("Micro", "Small", "Medium", "Large"):
+        # Phase 2.6 Task 6: ISSUE_BOUNTY requires issue-level evidence and candidate_kind == ISSUE
+        issue_evidence_types = {
+            EvidenceType.BOUNTY_COMMAND.value,
+            EvidenceType.EXPLICIT_REWARD.value,
+            EvidenceType.PLATFORM_BOT_CONFIRMATION.value,
+        }
+        has_issue_level_proof = any(
+            e.evidence_type in issue_evidence_types and e.supports_paid_claim
+            for e in evidences
+        )
+        if candidate.candidate_kind == CandidateKind.ISSUE and has_issue_level_proof:
             if OpportunityType.ISSUE_BOUNTY not in opp_types:
                 opp_types.append(OpportunityType.ISSUE_BOUNTY)
-        if "grant" in candidate.body_content.lower() or payout_platform == "Gitcoin":
+        else:
+            # If repo-level, ensure ISSUE_BOUNTY is NOT present
+            if candidate.candidate_kind == CandidateKind.REPO:
+                opp_types = [t for t in opp_types if t != OpportunityType.ISSUE_BOUNTY]
+                if is_confirmed_paid and OpportunityType.CONTRIBUTOR_BOUNTY not in opp_types:
+                    opp_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+
+        # Phase 2.6 Task 5: DEVELOPER_GRANT only if open grant program for external contributors
+        if is_open_developer_grant(candidate.body_content):
             if OpportunityType.DEVELOPER_GRANT not in opp_types:
                 opp_types.append(OpportunityType.DEVELOPER_GRANT)
         priority = "High-Value Mission"

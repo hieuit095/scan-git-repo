@@ -2,7 +2,7 @@ import logging
 import time
 from typing import List, Optional
 
-from models import ScanConfig, MacroTargetData, AIVerdict
+from models import ScanConfig, MacroTargetData, AIVerdict, finalize_verdict
 from jev_analyzer import JevAnalyzer
 from minimax_analyzer import MiniMaxAnalyzer
 from openrouter_analyzer import OpenRouterAnalyzer
@@ -13,7 +13,7 @@ logger = logging.getLogger("gitscan.orchestrator")
 class AIOrchestrator:
     """
     Orchestrates AI analysis with multi-provider routing (TypeSafe: Jev, OpenRouter, MiniMax)
-    and graceful failover.
+    and graceful failover. Enforces Zero-Trust deterministic verification on all provider outputs.
     """
     def __init__(self, config: ScanConfig):
         self.config = config
@@ -76,7 +76,18 @@ class AIOrchestrator:
                     logger.info("🔄 [FAILOVER] Falling back to %s for %d targets...", name, len(targets))
 
                 results = fn(targets)
-                return results
+
+                # Phase 2.6 Task 2: ZERO-TRUST post-processing after every AI provider
+                target_map = {t.ref_id: t for t in targets if t.ref_id}
+                target_url_map = {t.repo_url: t for t in targets}
+                finalized_results: List[AIVerdict] = []
+                for verdict in results:
+                    target_obj = target_map.get(verdict.ref_id) or target_url_map.get(verdict.target_url)
+                    if target_obj:
+                        finalized_results.append(finalize_verdict(target_obj, verdict))
+                    else:
+                        finalized_results.append(verdict)
+                return finalized_results
             except Exception as exc:
                 last_exc = exc
                 logger.warning("⚠️ %s analysis failed: %s", name, exc)

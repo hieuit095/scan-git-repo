@@ -177,24 +177,37 @@ def test_case_c_generic_polar_url_not_confirmed_bounty():
 
 def test_case_d_gitcoin_grant_is_grant_not_contributor_bounty():
     print("\n[CASE D] Gitcoin ecosystem grant...")
-    target = MacroTargetData(
+    # Project recipient test
+    target_recipient = MacroTargetData(
         repo_url="https://github.com/org/gitcoin-grant-repo",
         repo_name_with_owner="org/gitcoin-grant-repo",
-        ref_id="REF_GITCOIN",
-        readme="We received a Gitcoin grant: https://gitcoin.co/grants/1234/project",
+        ref_id="REF_GITCOIN_REC",
+        readme="This project is funded by a Gitcoin grant: https://gitcoin.co/grants/1234/project",
         has_funding_yml=True,
         repo_funding=RepositoryFundingData(
             funding_links=[FundingLink(platform="gitcoin", url="https://gitcoin.co/grants/1234/project")]
         ),
     )
 
-    cand = Candidate.from_macro_target(target)
-    assert OpportunityType.DEVELOPER_GRANT in cand.opportunity_types
-    assert OpportunityType.CONTRIBUTOR_BOUNTY not in cand.opportunity_types, "Gitcoin project grant is not an issue contributor bounty"
+    cand_rec = Candidate.from_macro_target(target_recipient)
+    assert OpportunityType.PROJECT_FUNDING in cand_rec.opportunity_types, "Gitcoin recipient must be PROJECT_FUNDING"
+    assert OpportunityType.DEVELOPER_GRANT not in cand_rec.opportunity_types, "Project recipient is not an open developer grant"
+    assert OpportunityType.CONTRIBUTOR_BOUNTY not in cand_rec.opportunity_types, "Gitcoin project grant is not a contributor bounty"
 
-    grant_evs = [e for e in cand.evidences if e.evidence_type == EvidenceType.GRANT_PROGRAM.value]
-    assert len(grant_evs) >= 1
-    print("  -> Passed: Gitcoin grant classified as DEVELOPER_GRANT, not CONTRIBUTOR_BOUNTY.")
+    # Open developer grant program test
+    target_open_grant = MacroTargetData(
+        repo_url="https://github.com/org/developer-grants",
+        repo_name_with_owner="org/developer-grants",
+        ref_id="REF_GITCOIN_OPEN",
+        readme="External developers may apply for grants between $1,000–$10,000 via our ecosystem grant program.",
+        has_funding_yml=True,
+        repo_funding=RepositoryFundingData(
+            funding_links=[FundingLink(platform="gitcoin", url="https://gitcoin.co/grants/apply")]
+        ),
+    )
+    cand_open = Candidate.from_macro_target(target_open_grant)
+    assert OpportunityType.DEVELOPER_GRANT in cand_open.opportunity_types, "Open developer grant program must be DEVELOPER_GRANT"
+    print("  -> Passed: Gitcoin grant recipient is PROJECT_FUNDING, open developer grant is DEVELOPER_GRANT.")
 
 
 # ── Case E: Generic SECURITY.md (Unpaid Disclosure) ───────────────────────────

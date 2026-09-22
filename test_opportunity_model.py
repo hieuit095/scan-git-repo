@@ -280,8 +280,33 @@ def test_positive_contributor_and_issue_bounty_verification():
     assert result.verification_status == VERIFICATION_VERIFIED
     assert result.is_confirmed_paid is True
     assert OpportunityType.CONTRIBUTOR_BOUNTY in result.opportunity_types
-    assert OpportunityType.ISSUE_BOUNTY in result.opportunity_types
+    # Phase 2.6 Task 6: repo-level bounty must NOT be ISSUE_BOUNTY
+    assert OpportunityType.ISSUE_BOUNTY not in result.opportunity_types, "Repo-level bounty must not be tagged ISSUE_BOUNTY without issue evidence"
     assert len(result.evidences) >= 2
+
+    # Now verify that an actual issue candidate gets ISSUE_BOUNTY
+    issue_cand = Candidate(
+        candidate_id="ISSUE_101",
+        candidate_kind=CandidateKind.ISSUE,
+        repo_name_with_owner="polarsource/polar",
+        repo_url="https://github.com/polarsource/polar",
+        issue_number=101,
+        issue_url="https://github.com/polarsource/polar/issues/101",
+        evidences=[
+            Evidence(
+                evidence_type=EvidenceType.EXPLICIT_REWARD.value,
+                source_kind="issue_body",
+                extracted_claim="$500 reward for fixing this issue",
+                confidence=0.95,
+                evidence_strength=EvidenceStrength.AUTHORIZED,
+                supports_paid_claim=True,
+            )
+        ],
+        opportunity_types=[OpportunityType.ISSUE_BOUNTY],
+    )
+    issue_result = evaluate_candidate_signals(issue_cand, signals)
+    assert OpportunityType.ISSUE_BOUNTY in issue_result.opportunity_types
+    assert issue_result.is_confirmed_paid is True
 
     # Check evidence types
     ev_types = [e.evidence_type for e in result.evidences]
