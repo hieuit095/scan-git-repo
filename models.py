@@ -354,6 +354,18 @@ class EvidenceStrength(str, Enum):
     PLATFORM_CONFIRMED = "platform_confirmed"
 
 
+class ClaimabilityStatus(str, Enum):
+    """Phase 6: can external work on this opportunity actually be claimed NOW?
+
+    Separate dimension from payment proof: escrowed money does not prove the work
+    is available, and available work does not prove payment.
+    """
+    CLAIMABLE = "claimable"
+    UNAVAILABLE = "unavailable"
+    CONFLICTED = "conflicted"
+    UNKNOWN = "unknown"
+
+
 class EvidenceScope(str, Enum):
     """Phase 3C.1: which evaluation track an evidence item belongs to.
 
@@ -783,6 +795,19 @@ class DiscoveryProvenance(BaseModel):
     source_ref: Optional[str] = Field(default=None, description="External or batch identifier if present")
 
 
+class IssueComment(BaseModel):
+    """Phase 6: full issue comment text plus its author authority.
+
+    Kept alongside money evidences because claimability must be evaluated on the
+    complete comment text (money extraction only retains matched sentences).
+    """
+    body: str = ""
+    author: Optional[str] = None
+    author_association: Optional[str] = None
+    url: Optional[str] = None
+    created_at: Optional[str] = None
+
+
 class ActivityMetrics(BaseModel):
     stars: int = 0
     forks: int = 0
@@ -835,6 +860,14 @@ class Candidate(BaseModel):
     issue_title: Optional[str] = None
     issue_url: Optional[str] = None
     issue_state: Optional[str] = Field(default=None, description="GitHub issue state: OPEN or CLOSED")
+    issue_author_association: Optional[str] = Field(
+        default=None, description="Phase 6: issue author's GitHub association (body authority)")
+    issue_assignees: List[str] = Field(
+        default_factory=list, description="Phase 6: GitHub logins assigned to the issue")
+    issue_labels: List[str] = Field(
+        default_factory=list, description="Phase 6: issue label names (supporting claimability signal)")
+    issue_comments: List[IssueComment] = Field(
+        default_factory=list, description="Phase 6: full comment texts + author authority")
     language: Optional[str] = None
     description: str = ""
     body_content: str = ""  # README for repos, issue description for issues
@@ -1344,6 +1377,9 @@ class TrackOutcome(BaseModel):
     evidence_url: str = ""
     suggested_rule: str = ""
     roi_summary: str = ""
+    # Phase 6: claimability is a separate dimension from payment proof.
+    claimability_status: ClaimabilityStatus = ClaimabilityStatus.UNKNOWN
+    claimability_reason: str = ""
 
 
 def _known(value: str) -> int:
@@ -1698,6 +1734,7 @@ def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any
 
 class VerificationResult(BaseModel):
     candidate_id: str
+    target_url: str = ""
     candidate_kind: CandidateKind = CandidateKind.REPO
     verification_status: str = VERIFICATION_SUSPECTED
     opportunity_types: List[OpportunityType] = Field(default_factory=list)
@@ -1715,6 +1752,9 @@ class VerificationResult(BaseModel):
     suggested_rule: str = ""
     repo_summary: str = ""
     requires_deep_review: bool = False
+    # Phase 6: claimability is reported separately from payment verification.
+    claimability_status: str = ClaimabilityStatus.UNKNOWN.value
+    claimability_reason: str = ""
 
     @property
     def is_confirmed_paid(self) -> bool:

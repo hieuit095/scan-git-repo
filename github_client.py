@@ -150,6 +150,7 @@ query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
           primaryLanguage { name }
         }
         labels(first: 10) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
         comments(first: 20) {
           nodes {
             author { login }

@@ -70,14 +70,20 @@ def ev(etype, claim="$500 reward for fixing this issue", assoc="OWNER",
     )
 
 
+# Phase 6: payment-authority fixtures are CLAIMABLE (authorized availability), so
+# these tests keep exercising payment rules rather than claimability.
+CLAIMABLE = "\nAvailable to work on"
+
+
 def issue_cand(evidences=None, state="OPEN", number=1, node="I_1", opp=None, **kw):
     return Candidate(
         candidate_id=f"ISSUE_{number}", candidate_kind=CandidateKind.ISSUE,
         repo_name_with_owner="o/r", repo_url="https://github.com/o/r",
         issue_node_id=node, issue_number=number, issue_state=state,
+        issue_author_association="OWNER",
         issue_title=kw.get("title", "Fix bug"),
         issue_url=f"https://github.com/o/r/issues/{number}",
-        body_content=kw.get("body", ""), evidences=evidences or [],
+        body_content=kw.get("body", "") + CLAIMABLE, evidences=evidences or [],
         opportunity_types=opp or [],
     )
 
@@ -325,7 +331,9 @@ def test_P1_registry_contains_paid_channel():
         s = Scanner(make_config(output_dir=tmp))
         names = [c.name for c in s.discovery_channels]
         check("P1 registry", "paid_issue" in names and "macro_repository" in names)
-        check("P1 only two", names == ["macro_repository", "paid_issue"])
+        # Phase 4/6: production registry is money-only (friendly dormant).
+        check("P1 money-only registry",
+              names == ["macro_repository", "paid_issue", "security_bounty", "developer_grant"])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

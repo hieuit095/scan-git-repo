@@ -89,7 +89,9 @@ GRANT_RECEIVED = "This project received a $100,000 grant from the foundation."
 BOUNTY_POLICY = "Contributors receive $500 cash per merged PR."
 
 
-def issue_node(num=7, body="$500 reward for fixing this issue", assoc="OWNER", login="owner"):
+# Phase 6: money-path fixtures use a CLAIMABLE issue (authorized availability).
+def issue_node(num=7, body="$500 reward for fixing this issue\nAvailable to work on",
+               assoc="OWNER", login="owner"):
     return {
         "id": f"I_NODE_{num}", "number": num, "title": f"Issue {num}",
         "url": f"{REPO}/issues/{num}", "body": body, "state": "OPEN",

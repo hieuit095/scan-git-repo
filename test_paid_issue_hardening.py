@@ -71,14 +71,20 @@ def ev(etype, claim="/bounty $500", assoc="OWNER", actor="maintainer", conf=0.9,
     )
 
 
+# Phase 6: payment-authority fixtures carry authorized availability so these tests
+# keep exercising payment rules (claimability has its own suite).
+CLAIMABLE = "\nAvailable to work on"
+
+
 def issue_cand(evidences=None, state="OPEN", number=1, node="I_1", body="", **kw):
     return Candidate(
         candidate_id=f"ISSUE_{number}", candidate_kind=CandidateKind.ISSUE,
         repo_name_with_owner="o/r", repo_url="https://github.com/o/r",
         issue_node_id=node, issue_number=number, issue_state=state,
+        issue_author_association="OWNER",
         issue_title=kw.get("title", "Fix bug"),
         issue_url=f"https://github.com/o/r/issues/{number}",
-        body_content=body, evidences=evidences or [],
+        body_content=body + CLAIMABLE, evidences=evidences or [],
         signals=OpportunitySignals(has_active_issue_bounty=kw.get("active", False)),
     )
 

@@ -503,17 +503,15 @@ class Scanner:
             "track": track or "untracked",
             "last_scanned_at": datetime.now(timezone.utc).isoformat(),
         }
-        self._scanned_history[history_key(identity, track)] = record
+        primary = history_key(identity, track)
+        self._scanned_history[primary] = record
         # Backward-compatible untracked aliases exist only for the paid tracks:
         # legacy readers predate track awareness. The friendly track must NOT write
         # them, otherwise a reputation scan would suppress a later money scan.
         if not track or track in PAID_TRACKS:
             for alias in (identity, repo_url):
-                if not alias:
-                    continue
-                if history_key(alias, track) == history_key(identity, track):
-                    continue
-                self._scanned_history[alias] = record
+                if alias and alias != primary:
+                    self._scanned_history[alias] = record
         self._save_scanned_history()
 
     # ── Main Pipeline ──────────────────────────────────────────────────────
@@ -735,10 +733,19 @@ class Scanner:
             )
             if track == TRACK_PAID_ISSUE:
                 logger.info(
-                    "[DIVERSITY] paid_issue: unique_issue_repositories=%d "
-                    "max_from_single_repo=%d dominant_repo=%s dominant_repo_share=%.3f",
-                    m["unique_issue_repositories"], m["max_candidates_from_single_repo"],
-                    m["dominant_repo"], m["dominant_repo_share"],
+                    "[DIVERSITY] paid_issue (ordering only; candidate volume unchanged): "
+                    "discovered=%d discovered_unique_repos=%d "
+                    "discovered_dominant_repo_share=%.3f",
+                    m["discovered"], m["unique_issue_repositories"],
+                    m["discovered_dominant_repo_share"],
+                )
+                logger.info(
+                    "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
+                    "max_verified_from_single_repo=%d verified_dominant_repo_share=%.3f "
+                    "qualified=%d qualified_unique_repos=%d",
+                    m["verified"], m["verified_unique_repositories"],
+                    m["max_verified_from_single_repo"], m["verified_dominant_repo_share"],
+                    m["qualified"], m["qualified_unique_repositories"],
                 )
 
         return ScanResult(
@@ -964,9 +971,39 @@ class Scanner:
                 entry_metrics["unique_issue_repositories"] = len(repos)
                 entry_metrics["max_candidates_from_single_repo"] = top[0][1] if top else 0
                 entry_metrics["dominant_repo"] = top[0][0] if top else ""
-                entry_metrics["dominant_repo_share"] = (
-                    round(top[0][1] / discovered, 3) if top and discovered else 0.0
-                )
+                # Phase 5/6: discovered concentration (ordering changes WHO fills a
+                # bounded window, not the volume processed).
+                share = round(top[0][1] / discovered, 3) if top and discovered else 0.0
+                entry_metrics["discovered_dominant_repo_share"] = share
+                entry_metrics["dominant_repo_share"] = share  # backward-compatible alias
+
+                # Phase 6: VERIFIED/qualified concentration (diagnostic only).
+                verified_repos: Counter = Counter()
+                qualified_repos: Counter = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    if entry is None:
+                        continue
+                    outcome = entry.track_outcomes.get(track)
+                    if outcome is None:
+                        continue
+                    repo_id = entry.repo_url or entry.canonical_id
+                    if outcome.verification_status == VERIFICATION_VERIFIED:
+                        verified_repos[repo_id] += 1
+                        if is_qualifying_money_outcome(outcome):
+                            qualified_repos[repo_id] += 1
+                vtop = verified_repos.most_common(1)
+                v_total = sum(verified_repos.values())
+                qtop = qualified_repos.most_common(1)
+                entry_metrics["verified_unique_repositories"] = len(verified_repos)
+                entry_metrics["max_verified_from_single_repo"] = vtop[0][1] if vtop else 0
+                entry_metrics["verified_dominant_repo"] = vtop[0][0] if vtop else ""
+                entry_metrics["verified_dominant_repo_share"] = (
+                    round(vtop[0][1] / v_total, 3) if vtop and v_total else 0.0)
+                entry_metrics["qualified_unique_repositories"] = len(qualified_repos)
+                entry_metrics["qualified_dominant_repo_share"] = (
+                    round(qtop[0][1] / sum(qualified_repos.values()), 3)
+                    if qtop and sum(qualified_repos.values()) else 0.0)
             metrics[track] = entry_metrics
         return metrics
 
@@ -1306,6 +1343,8 @@ class Scanner:
             evidence_url=candidate.issue_url or strongest_evidence_url(result.evidences) or "",
             suggested_rule="issue-bounty",
             roi_summary=result.roi_summary,
+            claimability_status=result.claimability_status,
+            claimability_reason=result.claimability_reason,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

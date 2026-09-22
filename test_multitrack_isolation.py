@@ -485,9 +485,11 @@ def test_N_old_evidence_loads():
 # ── O. paid issue behaviour unchanged ────────────────────────────────────────
 
 def test_O_paid_issue_behaviour_unchanged():
+    # Phase 6: a claimable issue (authorized availability) keeps this test about
+    # paid-issue routing/identity rather than claimability.
     issue_node = {
         "id": "I_X", "number": 7, "title": "Fix bug", "url": "https://github.com/x/y/issues/7",
-        "body": "$500 reward for fixing this issue", "state": "OPEN",
+        "body": "$500 reward for fixing this issue\nAvailable to work on", "state": "OPEN",
         "createdAt": NOW, "updatedAt": NOW, "closedAt": None,
         "author": {"login": "owner"}, "authorAssociation": "OWNER",
         "repository": {"id": "R_X", "nameWithOwner": "x/y", "url": "https://github.com/x/y",

@@ -34,6 +34,7 @@ from models import (
     EvidenceStrength,
     EvidenceType,
     EVIDENCE_AUTHORITY_RANK,
+    IssueComment,
     MacroTargetData,
     OpportunityType,
     OpportunitySignals,
@@ -680,8 +681,26 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         ))
 
     title_hit = bool(title and ("bounty" in title.lower() or "reward" in title.lower()))
-    labels = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
-    bounty_label = any("bounty" in (lb or "").lower() or "reward" in (lb or "").lower() for lb in labels)
+    label_names = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
+    bounty_label = any("bounty" in (lb or "").lower() or "reward" in (lb or "").lower() for lb in label_names)
+    assignees = [
+        (a or {}).get("login") for a in ((node.get("assignees") or {}).get("nodes") or [])
+        if isinstance(a, dict) and (a or {}).get("login")
+    ]
+    issue_comments = []
+    for c in ((node.get("comments") or {}).get("nodes") or []):
+        if not isinstance(c, dict):
+            continue
+        cbody = c.get("body") or ""
+        if not cbody.strip():
+            continue
+        issue_comments.append(IssueComment(
+            body=cbody,
+            author=(c.get("author") or {}).get("login"),
+            author_association=c.get("authorAssociation"),
+            url=c.get("url"),
+            created_at=c.get("createdAt"),
+        ))
 
     now_str = datetime.now(timezone.utc).isoformat()
     cand = Candidate(
@@ -693,6 +712,10 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         issue_node_id=issue_id,
         issue_number=number,
         issue_state=state,
+        issue_author_association=assoc,
+        issue_assignees=assignees,
+        issue_labels=label_names,
+        issue_comments=issue_comments,
         issue_title=title,
         issue_url=url,
         language=lang_obj.get("name") if lang_obj else None,

@@ -68,12 +68,21 @@ NOW = datetime.now(timezone.utc).isoformat()
 WELCOME = "# Project\nWe welcome external contributions from everyone."
 CONTRIB = "Contribution guidelines for new contributors."
 SEC_BOUNTY = "Our bug bounty program pays eligible security vulnerabilities from $500 to $10,000."
+# Deterministic platform fixture: the platform name lives in the same sentence as
+# the program + money language so the verifier can detect it.
+SEC_BOUNTY_PLATFORM = ("Our bug bounty program on HackerOne pays eligible security "
+                       "vulnerabilities from $500 to $10,000. See https://hackerone.com/acme")
 SEC_DISCLOSURE = "Please report vulnerabilities privately to security@example.com."
 GRANT_OPEN = "Developers may apply for grants between $5,000 and $50,000. Applications are open."
 BOUNTY_POLICY = "Contributors receive $500 cash per merged PR."
 
 
-def issue_node(num=7, body="$500 reward for fixing this issue", assoc="OWNER", login="owner",
+# Phase 6: fixtures that test money metadata use a CLAIMABLE issue (authorized
+# availability) so they keep exercising the paid-issue money path.
+ISSUE_BODY = "$500 reward for fixing this issue\nAvailable to work on"
+
+
+def issue_node(num=7, body=ISSUE_BODY, assoc="OWNER", login="owner",
                node_id="I_NODE_7"):
     return {
         "id": node_id, "number": num, "title": f"Issue {num}",
@@ -221,14 +230,23 @@ def money_outcome(track, **kw):
 # ── A/B. security & grant rule truth ─────────────────────────────────────────
 
 def test_A_security_rule():
-    s, res, sink = run("A", FakeGitHub(security=[repo_node(security_md=SEC_BOUNTY)]))
+    s, res, sink = run("A", FakeGitHub(security=[repo_node(security_md=SEC_BOUNTY_PLATFORM)]))
     entry = res.qualified[0]
     check("A rule is security-bounty", entry.rule == "security-bounty")
     check("A not friendly-contribution", entry.rule != "friendly-contribution")
-    check("A platform preserved",
-          entry.track_outcomes[TRACK_SECURITY].payout_platform == entry.track_outcomes[TRACK_SECURITY].payout_platform)
-    check("A evidence url is security evidence",
-          entry.evidence_url == f"{REPO}" or "security" in entry.evidence_url or entry.evidence_url.startswith(REPO))
+    # Real path: security verifier detects the platform -> TrackOutcome ->
+    # aggregate TargetEntry -> sink (no self-comparison).
+    check("A verifier detected platform",
+          entry.track_outcomes[TRACK_SECURITY].payout_platform == "HackerOne")
+    check("A target platform from outcome", entry.payout_platform == "HackerOne")
+    check("A sink platform persisted", sink[0]["payout_platform"] == "HackerOne")
+    # Evidence URL is the real evidence source (the SECURITY.md document at the repo),
+    # and the platform was read from that evidence's claim text.
+    check("A evidence url is the policy document",
+          entry.evidence_url == REPO and sink[0]["evidence_url"] == REPO)
+    check("A platform came from evidence text",
+          any("HackerOne" in (e.extracted_claim or "")
+              for e in entry.track_outcomes[TRACK_SECURITY].evidences))
     check("A sink rule", sink[0]["rule"] == "security-bounty")
 
 
@@ -243,7 +261,7 @@ def test_B_grant_rule():
 # ── C. paid issue amount/evidence truth ──────────────────────────────────────
 
 def test_C_paid_issue_metadata():
-    s, res, sink = run("C", FakeGitHub(paid=[issue_node(body="$500 reward for fixing this issue")]))
+    s, res, sink = run("C", FakeGitHub(paid=[issue_node(body=ISSUE_BODY)]))
     entry = res.qualified[0]
     outcome = entry.track_outcomes[TRACK_PAID_ISSUE]
     check("C rule is issue-bounty", entry.rule == "issue-bounty")
@@ -426,7 +444,7 @@ def test_M_dominant_repo_share():
     gh = FakeGitHub(paid=[issue_node(num=n, node_id=f"I_NODE_{n}") for n in (1, 2, 3)] +
                          [{"id": "I_OTHER", "number": 9, "title": "t",
                            "url": "https://github.com/other/repo/issues/9",
-                           "body": "$500 reward for fixing this issue", "state": "OPEN",
+                           "body": ISSUE_BODY, "state": "OPEN",
                            "createdAt": NOW, "updatedAt": NOW, "closedAt": None,
                            "author": {"login": "owner"}, "authorAssociation": "OWNER",
                            "repository": {"id": "R_OTHER", "nameWithOwner": "other/repo",
