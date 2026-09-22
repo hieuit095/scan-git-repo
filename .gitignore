@@ -72,3 +72,6 @@ logs/
 
 # ── Jupyter (if ever used) ──────────────────────────────────────────────────────
 .ipynb_checkpoints/
+
+# ── Agent tooling state ────────────────────────────────────────────────────────
+.commandcode/
