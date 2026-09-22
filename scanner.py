@@ -319,6 +319,11 @@ class Scanner:
         self._coverage_path = Path(self._config.output_dir) / ".discovery_coverage.json"
         self.coverage_state = DiscoveryCoverageState.load_from_file(self._coverage_path)
 
+        # Phase 3B.1: channels that self-schedule (paid_issue) resume per-variant cursors
+        for channel in self.discovery_channels:
+            if hasattr(channel, "attach_coverage"):
+                channel.attach_coverage(self.coverage_state)
+
         # Pending AI targets — macro ecosystems only
         self._ai_pending_queue: List[MacroTargetData] = []
         self._ai_pending_tokens: int = 0
@@ -442,6 +447,10 @@ class Scanner:
                 macro_total_found = 0
 
                 for channel in self.discovery_channels:
+                    # Phase 3B.1: (re)attach shared coverage so resumed cursors and
+                    # late-swapped channels always see the live state.
+                    if hasattr(channel, "attach_coverage"):
+                        channel.attach_coverage(self.coverage_state)
                     # Phase 3A.1 Task 7: Build distinct context per channel using its own name and query_family
                     context = DiscoveryContext(
                         channel_name=channel.name,
@@ -462,13 +471,21 @@ class Scanner:
                         if channel.name == "macro_repository":
                             macro_total_found += channel_found
 
-                        # Phase 3A.1 Task 8 + 3B: Record and atomically persist discovery coverage
-                        self.coverage_state.record_progress(
-                            context=context,
-                            total_found=batch.total_found or channel_found,
-                            end_cursor=batch.end_cursor,
-                            has_next_page=batch.has_next_page,
-                        )
+                        # Phase 3A.1 Task 8 + 3B.1: persist discovery coverage.
+                        # Multi-query channels report per-variant progress; single-query
+                        # (macro) channels keep the channel-level shard record.
+                        if batch.query_progress:
+                            for progress in batch.query_progress:
+                                self.coverage_state.record_query_progress(
+                                    channel.name, progress, date_end=date_end,
+                                )
+                        else:
+                            self.coverage_state.record_progress(
+                                context=context,
+                                total_found=batch.total_found or channel_found,
+                                end_cursor=batch.end_cursor,
+                                has_next_page=batch.has_next_page,
+                            )
                         self.coverage_state.save_to_file(self._coverage_path)
 
                     except GitHubClientError as exc:

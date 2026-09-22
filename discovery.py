@@ -106,12 +106,33 @@ def select_newest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optio
 
 # ── Task 1: Discovery Channel Contract ────────────────────────────────────────
 
+class DiscoveryQueryProgress(BaseModel):
+    """Phase 3B.1: per-query-variant pagination progress (independent GitHub cursor).
+
+    `language`/`date_start` are the dimensions ACTUALLY applied to the query
+    (None = global / not applied), so coverage never claims dimensions it didn't use.
+    """
+    query_family: str
+    query_variant: str
+    query: str
+    end_cursor: Optional[str] = None
+    has_next_page: bool = False
+    total_found: int = 0
+    language: Optional[str] = None
+    date_start: Optional[str] = None
+
+
 class DiscoveryBatch(BaseModel):
-    """Phase 3B: typed discovery result carrying candidates plus cursor metadata."""
+    """Phase 3B/3B.1: typed discovery result carrying candidates plus cursor metadata.
+
+    `query_progress` is authoritative for channels running many queries (paid_issue).
+    Legacy top-level `end_cursor`/`has_next_page` remain for single-query channels.
+    """
     candidates: List[Candidate] = Field(default_factory=list)
     end_cursor: Optional[str] = None
     has_next_page: bool = False
     total_found: int = 0
+    query_progress: List[DiscoveryQueryProgress] = Field(default_factory=list)
 
 
 def _coerce_batch(result: Any) -> DiscoveryBatch:
@@ -154,6 +175,61 @@ class DiscoveryCoverageState(BaseModel):
         d_end = context.date_end or "*"
         lang = context.language or "all"
         return f"{context.channel_name}|{context.query_family}|{lang}|{s_min}-{s_max}|{d_start}..{d_end}"
+
+    @staticmethod
+    def make_variant_key(
+        channel_name: str,
+        query_family: str,
+        query_variant: str,
+        language: Optional[str] = None,
+        date_start: Optional[str] = None,
+        date_end: Optional[str] = None,
+    ) -> str:
+        """Phase 3B.1: query-variant key (no star range — issues are not star-sharded)."""
+        return (
+            f"{channel_name}|{query_family}|{query_variant}|"
+            f"{language or 'all'}|{date_start or '*'}_{date_end or '*'}"
+        )
+
+    def get_query_progress(
+        self,
+        channel_name: str,
+        query_family: str,
+        query_variant: str,
+        language: Optional[str] = None,
+        date_start: Optional[str] = None,
+        date_end: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Centralized per-variant cursor lookup used for resume decisions."""
+        key = self.make_variant_key(channel_name, query_family, query_variant, language, date_start, date_end)
+        return self.coverage_shards.get(key)
+
+    def record_query_progress(
+        self,
+        channel_name: str,
+        progress: "DiscoveryQueryProgress",
+        date_end: Optional[str] = None,
+    ) -> str:
+        """Persist one query variant's cursor under its own variant key (Phase 3B.1)."""
+        key = self.make_variant_key(
+            channel_name, progress.query_family, progress.query_variant,
+            progress.language, progress.date_start, date_end,
+        )
+        self.coverage_shards[key] = {
+            "channel": channel_name,
+            "channel_name": channel_name,
+            "query_family": progress.query_family,
+            "query_variant": progress.query_variant,
+            "query": progress.query,
+            "language": progress.language,
+            "date_start": progress.date_start,
+            "date_end": date_end,
+            "total_found": progress.total_found,
+            "end_cursor": progress.end_cursor,
+            "has_next_page": progress.has_next_page,
+            "last_scanned_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return key
 
     def record_progress(
         self,
@@ -453,15 +529,21 @@ PAID_ISSUE_QUERY_FAMILIES: Dict[str, List[str]] = {
 }
 
 
-def build_paid_issue_queries(cursor_context: str = "") -> List[tuple]:
-    """Return bounded (family, query) pairs; one query per variant, never one giant OR."""
+def build_paid_issue_queries(date_start: str = "") -> List[tuple]:
+    """Return bounded (family, variant, query) triples; one query per variant.
+
+    Phase 3B.1: adds a bounded `updated:>=YYYY-MM-DD` qualifier from the current
+    date context. GitHub ISSUE search is NOT language-qualified here — repository
+    language is not applied, so coverage records language=None (global) rather
+    than pretending the query is language-specific.
+    """
     out: List[tuple] = []
     suffix = " type:issue state:open"
-    if cursor_context:
-        suffix += f" {cursor_context}"
+    if date_start:
+        suffix += f" updated:>={date_start}"
     for family, variants in PAID_ISSUE_QUERY_FAMILIES.items():
         for variant in variants:
-            out.append((family, f"{variant}{suffix}"))
+            out.append((family, variant, f"{variant}{suffix}"))
     return out
 
 
@@ -563,41 +645,122 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
 
 
 class PaidIssueDiscoveryChannel:
-    """Phase 3B: real GitHub issue search -> CandidateKind.ISSUE (never MacroTargetData)."""
+    """Phase 3B/3B.1: real GitHub issue search -> CandidateKind.ISSUE.
+
+    Scheduling is driven by per-query-variant coverage cursors, NOT by the macro
+    star sharder: a macro star-shard change must not restart the same issue page.
+    """
     name: str = "paid_issue"
     query_family: str = "paid_issue_search"
 
-    def __init__(self, github_client: GitHubClient, max_families: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        github_client: GitHubClient,
+        max_families: Optional[int] = None,
+        max_queries_per_run: int = 6,
+        max_pages_per_variant: int = 1,
+        rescan_ttl_seconds: int = 3600,
+    ) -> None:
         self.github_client = github_client
         self.max_families = max_families
+        self.max_queries_per_run = max_queries_per_run
+        self.max_pages_per_variant = max_pages_per_variant
+        self.rescan_ttl_seconds = rescan_ttl_seconds
+        self.coverage: Optional[DiscoveryCoverageState] = None
+        self._next_variant_index = 0
+
+    def attach_coverage(self, coverage_state: DiscoveryCoverageState) -> None:
+        """Scanner injects coverage so the channel can resume per-variant cursors."""
+        self.coverage = coverage_state
+
+    def _rescan_due(self, entry: Optional[Dict[str, Any]]) -> bool:
+        """True when a completed variant may start a fresh cycle again."""
+        if not entry:
+            return True
+        last = entry.get("last_scanned_at")
+        if not last:
+            return True
+        try:
+            dt = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        return (datetime.now(timezone.utc) - dt).total_seconds() >= self.rescan_ttl_seconds
 
     def discover(self, context: DiscoveryContext) -> DiscoveryBatch:
-        pairs = build_paid_issue_queries()
+        date_start = context.date_start or ""
+        date_end = context.date_end or ""
+        language = None  # GitHub ISSUE search is not language-qualified here.
+        queries = build_paid_issue_queries(date_start=date_start)
         families_seen: List[str] = []
+
         union = CandidateUnion()
-        last_cursor: Optional[str] = None
-        any_next = False
-        total = 0
-        for family, query in pairs:
+        progress_list: List[DiscoveryQueryProgress] = []
+        executed = pages = raw = 0
+        n = len(queries)
+        start = self._next_variant_index % n if n else 0
+        last_idx = start
+
+        # Round-robin across variants so a small per-run cap cannot starve later
+        # families, while each variant still resumes its own cursor.
+        for offset in range(n):
+            if executed >= self.max_queries_per_run:
+                break
+            idx = (start + offset) % n
+            family, variant, query = queries[idx]
             if self.max_families is not None and family not in families_seen:
                 if len(families_seen) >= self.max_families:
                     continue
                 families_seen.append(family)
-            page = self.github_client.search_paid_issues(query, cursor=context.cursor, max_pages=1)
-            nodes = page.get("nodes", [])
-            total += page.get("total_found", 0) or 0
-            last_cursor = page.get("end_cursor") or last_cursor
-            any_next = any_next or bool(page.get("has_next_page"))
+
+            prev = None
+            if self.coverage is not None:
+                prev = self.coverage.get_query_progress(
+                    self.name, family, variant, language, date_start, date_end,
+                )
+
+            cursor = None
+            if prev:
+                if prev.get("has_next_page") and prev.get("end_cursor"):
+                    cursor = prev["end_cursor"]          # resume
+                elif not self._rescan_due(prev):
+                    continue                              # completed recently; do not restart
+
+            page = self.github_client.search_paid_issues(
+                query, cursor=cursor, max_pages=self.max_pages_per_variant,
+            )
+            executed += 1
+            last_idx = idx
+            pages += page.get("pages_fetched", 1 if page.get("nodes") else 0)
+            nodes = [n_ for n_ in page.get("nodes", []) if isinstance(n_, dict)]
+            raw += len(nodes)
             for node in nodes:
-                if not isinstance(node, dict):
-                    continue
-                cand = candidate_from_issue_node(node, family, query)
-                union.add(cand)
+                union.add(candidate_from_issue_node(node, family, query))
+
+            progress_list.append(DiscoveryQueryProgress(
+                query_family=family,
+                query_variant=variant,
+                query=query,
+                end_cursor=page.get("end_cursor"),
+                has_next_page=bool(page.get("has_next_page")),
+                total_found=page.get("total_found", 0) or 0,
+                language=language,
+                date_start=date_start,
+            ))
+
+        self._next_variant_index = (last_idx + 1) % n if n else 0
+
+        unique = len(union)
+        logger.info(
+            "[paid_issue] queries=%d pages=%d raw_nodes=%d unique_issues=%d dedup_ratio=%.2f",
+            executed, pages, raw, unique, (1 - unique / raw) if raw else 0.0,
+        )
+
         return DiscoveryBatch(
             candidates=union.values(),
-            end_cursor=last_cursor,
-            has_next_page=any_next,
-            total_found=total,
+            end_cursor=progress_list[-1].end_cursor if progress_list else None,
+            has_next_page=any(p.has_next_page for p in progress_list),
+            total_found=sum(p.total_found for p in progress_list),
+            query_progress=progress_list,
         )
 
 def should_skip_candidate(

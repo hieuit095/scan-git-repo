@@ -599,6 +599,7 @@ class GitHubClient:
             "end_cursor": end_cursor,
             "has_next_page": has_next,
             "total_found": total_found,
+            "pages_fetched": pages_fetched,
         }
 
     # ── Humanization ───────────────────────────────────────────────────────

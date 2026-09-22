@@ -48,6 +48,9 @@ _BOT_CONFIRM_RE = re.compile(
 )
 _BOT_LOGIN_RE = re.compile(r"bot\b|\[bot\]|^.*-bot$", re.IGNORECASE)
 
+# Reward claims are local: money + reward semantics must share a sentence/line.
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n])\s+")
+
 _NEGATIVE_RES = [
     re.compile(p, re.IGNORECASE)
     for p in (
@@ -68,12 +71,50 @@ _NEGATIVE_RES = [
         r"we\s+do\s+not\s+pay",
         r"\bunpaid\b",
         r"no\s+reward",
+        # Phase 3B.1: reward-context negations (historical / withdrawn / unfunded / hypothetical)
+        r"no\s+(?:\$\s*\d[\d,]*|\d[\d,]*\s*(?:usd|usdc|usdt|dollars?))\s*(?:reward|bounty)",
+        r"(?:previous|former|old|original)\b[^\n]{0,40}\b(?:bounty|reward)\b[^\n]{0,40}\b(?:removed|withdrawn|cancelled|canceled|ended|revoked)",
+        r"(?:bounty|reward)\b[^\n]{0,40}\bwas\s+(?:removed|withdrawn|cancelled|canceled|revoked)",
+        r"proposed\s+but\s+never\s+funded",
+        r"never\s+funded",
+        r"not\s+funded",
+        r"used\s+to\s+pay",
+        r"previously\s+paid",
+        r"no\s+longer\s+(?:pay|pays|paying)",
+        r"potential\s+(?:reward|bounty)",
+        r"if\s+funding\s+becomes\s+available",
+        r"if\s+funded",
     )
 ]
 
 
 def _norm_login(login: Optional[str]) -> str:
     return (login or "").strip().lower()
+
+
+# Phase 3B.1: issue-level bounties are bounded in practice. Zero rewards and
+# absurd/satirical magnitudes (e.g. "$99999999", "~$10^80") are not credible
+# payment evidence -> they fail closed to SUSPECTED instead of VERIFIED.
+MAX_PLAUSIBLE_ISSUE_BOUNTY = 10_000_000
+
+
+def _money_value(token: str) -> int:
+    digits = re.sub(r"[^\d]", "", token or "")
+    if not digits:
+        return 0
+    try:
+        return int(digits)
+    except ValueError:
+        return 0
+
+
+def money_is_plausible(token: str) -> bool:
+    v = _money_value(token)
+    return 0 < v <= MAX_PLAUSIBLE_ISSUE_BOUNTY
+
+
+def has_plausible_money(text: str) -> bool:
+    return any(money_is_plausible(m.group(0)) for m in _MONEY_RE.finditer(text or ""))
 
 
 def is_trusted_bounty_bot(actor: Optional[str]) -> bool:
@@ -86,14 +127,27 @@ def is_authorized_issue_evidence(evidence: Evidence) -> bool:
     return (evidence.actor_association or "").strip().upper() in AUTHORIZED_ISSUE_ASSOCIATIONS
 
 
-def _first_claim_line(text: str) -> str:
-    for line in text.splitlines():
-        s = line.strip()
-        if len(s) >= 3 and _MONEY_RE.search(s) and _REWARD_RE.search(s):
+def _local_paid_sentence(text: str) -> Optional[str]:
+    """Return the first sentence with BOTH plausible money and reward semantics.
+
+    Phase 3B.1: money in one paragraph + 'reward' elsewhere must NOT produce a
+    claim, and zero / implausible magnitudes are not credible payment evidence.
+    """
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        s = sentence.strip()
+        if s and has_plausible_money(s) and _REWARD_RE.search(s):
             return s[:240]
-    m = _MONEY_RE.search(text)
-    if m:
-        return text[max(0, m.start() - 60):m.end() + 120].strip()[:240]
+    return None
+
+
+def _is_negative_sentence(sentence: str) -> bool:
+    return any(neg.search(sentence) for neg in _NEGATIVE_RES)
+
+
+def _first_claim_line(text: str) -> str:
+    local = _local_paid_sentence(text)
+    if local:
+        return local
     return text.strip()[:240]
 
 
@@ -129,6 +183,10 @@ def extract_issue_evidence(
 
     cmd = _BOUNTY_CMD_RE.search(text)
     if cmd:
+        # Phase 3B.1: `/bounty` alone is a discovery signal, not proof of payment.
+        # supports_paid_claim requires a monetary anchor in the command tail.
+        tail = cmd.group(1) or ""
+        cmd_has_money = has_plausible_money(tail)
         evs.append(Evidence(
             evidence_type=EvidenceType.BOUNTY_COMMAND.value,
             source_url=source_url,
@@ -137,12 +195,13 @@ def extract_issue_evidence(
             actor_association=actor_association,
             timestamp=timestamp,
             extracted_claim=cmd.group(0).strip()[:240],
-            confidence=0.90,
+            confidence=0.90 if cmd_has_money else 0.50,
             evidence_strength=_strength(authorized),
-            supports_paid_claim=True,
+            supports_paid_claim=cmd_has_money,
         ))
 
-    if _MONEY_RE.search(text) and _REWARD_RE.search(text):
+    local_claim = _local_paid_sentence(text)
+    if local_claim and not _is_negative_sentence(local_claim):
         evs.append(Evidence(
             evidence_type=EvidenceType.EXPLICIT_REWARD.value,
             source_url=source_url,
@@ -150,7 +209,7 @@ def extract_issue_evidence(
             actor=actor,
             actor_association=actor_association,
             timestamp=timestamp,
-            extracted_claim=_first_claim_line(text),
+            extracted_claim=local_claim,
             confidence=0.85,
             evidence_strength=_strength(authorized),
             supports_paid_claim=True,
@@ -192,13 +251,20 @@ def extract_issue_evidence(
     return evs
 
 
+def authorized_negative_evidence(candidate: Candidate) -> List[Evidence]:
+    """Phase 3B.1: only authorized actors may disqualify a paid issue."""
+    return [
+        e for e in candidate.evidences
+        if e.evidence_type == EvidenceType.NEGATIVE_POLICY.value
+        and e.confidence >= 0.60
+        and is_authorized_issue_evidence(e)
+    ]
+
+
 def has_explicit_negative_issue_evidence(candidate: Candidate) -> bool:
     if candidate.signals.is_discontinued:
         return True
-    return any(
-        e.evidence_type == EvidenceType.NEGATIVE_POLICY.value and e.confidence >= 0.60
-        for e in candidate.evidences
-    )
+    return bool(authorized_negative_evidence(candidate))
 
 
 def detect_platform(texts: List[str]) -> Optional[str]:
@@ -210,6 +276,10 @@ def detect_platform(texts: List[str]) -> Optional[str]:
 
 
 def detect_bounty_amount(texts: List[str]) -> Optional[str]:
+    for t in texts:
+        for m in _MONEY_RE.finditer(t or ""):
+            if money_is_plausible(m.group(0)):
+                return m.group(0).strip()
     for t in texts:
         m = _MONEY_RE.search(t or "")
         if m:
@@ -246,16 +316,19 @@ def _result(
 
 
 def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
+    """Canonical issue-bounty decision (Phase 3B.1).
+
+    Precedence:
+      CLOSED issue state            -> NONE  (authoritative regardless of commenters)
+      AUTHORIZED negative + no authorized positive -> NONE
+      AUTHORIZED positive + AUTHORIZED negative    -> SUSPECTED (conflict, review)
+      unauthorized negative         -> ignored (cannot veto an authorized bounty)
+      no issue-specific evidence    -> SUSPECTED
+      issue-specific but unauthorized actor -> SUSPECTED
+      authorized issue-specific paid evidence -> VERIFIED
+    """
     if candidate.candidate_kind != CandidateKind.ISSUE:
         raise ValueError(f"Expected CandidateKind.ISSUE, got {candidate.candidate_kind}")
-
-    if has_explicit_negative_issue_evidence(candidate):
-        return _result(candidate, VERIFICATION_NONE, [], 1,
-                        "Explicit negative/discontinued bounty evidence; failing closed", False)
-
-    if (candidate.issue_state or "OPEN").strip().upper() == "CLOSED":
-        return _result(candidate, VERIFICATION_NONE, [], 1,
-                        "Issue is CLOSED; not a currently claimable paid opportunity", False)
 
     specific = [
         e for e in candidate.evidences
@@ -264,19 +337,32 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
         and e.confidence >= 0.70
     ]
     stripped = [t for t in candidate.opportunity_types if t != OpportunityType.ISSUE_BOUNTY]
+    authorized_pos = [e for e in specific if is_authorized_issue_evidence(e)]
+    authorized_neg = authorized_negative_evidence(candidate)
+
+    if (candidate.issue_state or "OPEN").strip().upper() == "CLOSED":
+        return _result(candidate, VERIFICATION_NONE, [], 1,
+                        "Issue is CLOSED; not a currently claimable paid opportunity", False)
+
+    if authorized_neg:
+        if authorized_pos:
+            return _result(candidate, VERIFICATION_SUSPECTED, stripped, 2,
+                            "Conflicting authorized evidence: authorized negative vs authorized positive; requires review", True)
+        return _result(candidate, VERIFICATION_NONE, [], 1,
+                        "Authorized negative/discontinued bounty evidence; failing closed", False)
+
     if not specific:
         return _result(candidate, VERIFICATION_SUSPECTED, stripped, 3,
                         "No issue-specific paid evidence; discovery signal only", True)
 
-    authorized = [e for e in specific if is_authorized_issue_evidence(e)]
-    if not authorized:
+    if not authorized_pos:
         return _result(candidate, VERIFICATION_SUSPECTED, stripped, 4,
                         "Issue-specific evidence exists but actor is unauthorized", True)
 
-    score = min(8, 6 + (1 if len(authorized) > 1 else 0)
-                + (1 if any(e.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED for e in authorized) else 0))
+    score = min(8, 6 + (1 if len(authorized_pos) > 1 else 0)
+                + (1 if any(e.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED for e in authorized_pos) else 0))
     opp = stripped + ([OpportunityType.ISSUE_BOUNTY] if OpportunityType.ISSUE_BOUNTY not in stripped else [])
-    first = authorized[0]
+    first = authorized_pos[0]
     return _result(candidate, VERIFICATION_VERIFIED, opp, score,
                     f"Authorized issue bounty confirmed by {first.actor or 'maintainer'} "
                     f"({first.actor_association}): {first.extracted_claim[:120]}", False)
