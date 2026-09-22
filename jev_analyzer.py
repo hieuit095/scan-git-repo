@@ -23,6 +23,11 @@ from models import (
     MacroTargetData,
     AIVerdict,
     ScanConfig,
+    OpportunityType,
+    EvidenceType,
+    Evidence,
+    Candidate,
+    VerificationResult,
 )
 
 logger = logging.getLogger("gitscan.jev")
@@ -381,6 +386,15 @@ def evaluate_signals_to_verdict(
             reasoning=f"Fail-closed: Response schema malformed ({signals.error_message}). Preserved for deep analysis.",
             priority_score="Standard Recon",
             repo_summary=repo_summary,
+            opportunity_types=[],
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    source_kind="api_response",
+                    extracted_claim=f"Malformed response schema: {signals.error_message}",
+                    confidence=1.0,
+                )
+            ],
         )
 
     # Hard Disqualification 1: Discontinued / Dead program
@@ -400,10 +414,20 @@ def evaluate_signals_to_verdict(
             reasoning=f"Discontinued: Reward program explicitly identified as retired/ended (prob: {signals.program_discontinued.probability_yes:.0%}).",
             priority_score="Low Priority",
             repo_summary=repo_summary,
+            opportunity_types=[OpportunityType.PROJECT_FUNDING] if target.repo_funding.is_funded else [],
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    source_kind="readme",
+                    extracted_claim="Reward program explicitly identified as retired or ended.",
+                    confidence=signals.program_discontinued.probability_yes,
+                )
+            ],
         )
 
     # Hard Disqualification 2: Non-monetary rewards only (swag/stickers)
     if signals.reward_non_monetary.probability_yes >= 0.70 and signals.financial_reward_signal.probability_yes < 0.50:
+        opp_types = [OpportunityType.FRIENDLY_ONLY] if signals.maintainer_friendliness.score_value >= 2.0 else []
         return AIVerdict(
             ref_id=ref_id,
             target_url=repo_url,
@@ -419,6 +443,15 @@ def evaluate_signals_to_verdict(
             reasoning="Non-monetary: Project rewards are strictly swag, merchandise, or community recognition.",
             priority_score="Low Priority",
             repo_summary=repo_summary,
+            opportunity_types=opp_types,
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    source_kind="readme",
+                    extracted_claim="Non-monetary swag or merchandise rewards only.",
+                    confidence=signals.reward_non_monetary.probability_yes,
+                )
+            ],
         )
 
     # Hard Disqualification 3: Project funding/donations only (no contributor payouts)
@@ -438,6 +471,15 @@ def evaluate_signals_to_verdict(
             reasoning="Project donation only: Sponsorship links exist to fund core maintainers; no payouts offered to external contributors.",
             priority_score="Low Priority",
             repo_summary=repo_summary,
+            opportunity_types=[OpportunityType.PROJECT_FUNDING],
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.FUNDING_ONLY.value,
+                    source_kind="funding_yml",
+                    extracted_claim="Project donation only: Sponsorship links exist to fund core maintainers; no payouts offered to external contributors.",
+                    confidence=signals.project_funding_only.probability_yes,
+                )
+            ],
         )
 
     # Hard Disqualification 4: External PRs strictly prohibited
@@ -457,6 +499,15 @@ def evaluate_signals_to_verdict(
             reasoning="Closed project: External pull requests are explicitly not accepted or allowed.",
             priority_score="Low Priority",
             repo_summary=repo_summary,
+            opportunity_types=[],
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    source_kind="contributing_guide",
+                    extracted_claim="External pull requests are explicitly not accepted or allowed.",
+                    confidence=1.0 - signals.external_contributors_allowed.probability_yes,
+                )
+            ],
         )
 
     # Hard Disqualification 5: Reward exists but is internal/employee only
@@ -476,6 +527,15 @@ def evaluate_signals_to_verdict(
             reasoning="Internal payouts only: Bounties/rewards cannot be claimed by external community contributors.",
             priority_score="Low Priority",
             repo_summary=repo_summary,
+            opportunity_types=[],
+            evidences=[
+                Evidence(
+                    evidence_type=EvidenceType.NEGATIVE_POLICY.value,
+                    source_kind="policy",
+                    extracted_claim="Bounties/rewards are internal and cannot be claimed by external community contributors.",
+                    confidence=1.0 - signals.externally_claimable.probability_yes,
+                )
+            ],
         )
 
     # ── 2. Deterministic Score Calculation ───────────────────────────────────────
@@ -559,6 +619,88 @@ def evaluate_signals_to_verdict(
         or legitimacy_score >= 4
     )
 
+    # ── 4. Structured Evidence & Opportunity Type Aggregation ─────────────────────
+    evidences: List[Evidence] = []
+    opportunity_types: List[OpportunityType] = []
+
+    # Concrete anchor evidence
+    if evidence_url:
+        evidences.append(
+            Evidence(
+                evidence_type=EvidenceType.PLATFORM_LINK.value,
+                source_url=evidence_url,
+                source_kind="readme",
+                extracted_claim=f"Direct link to payout platform ({payout_platform}): {evidence_url}",
+                confidence=0.95 if is_confirmed_paid else 0.70,
+            )
+        )
+
+    if target.has_bounty_md and target.bounty_policy:
+        evidences.append(
+            Evidence(
+                evidence_type=EvidenceType.PAYOUT_POLICY.value,
+                source_kind="bounty_md",
+                extracted_claim=target.bounty_policy[:300],
+                confidence=0.95,
+            )
+        )
+        if OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
+            opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+
+    if target.has_security_md and (signals.security_reward.probability_yes >= 0.40 or "security" in target.security_policy.lower()):
+        evidences.append(
+            Evidence(
+                evidence_type=EvidenceType.SECURITY_BOUNTY_POLICY.value,
+                source_kind="security_md",
+                extracted_claim=target.security_policy[:300],
+                confidence=0.85,
+            )
+        )
+        if OpportunityType.SECURITY_BOUNTY not in opportunity_types:
+            opportunity_types.append(OpportunityType.SECURITY_BOUNTY)
+
+    if target.merged_prs >= 15 and target.merge_rate >= 0.35:
+        evidences.append(
+            Evidence(
+                evidence_type=EvidenceType.CONTRIBUTOR_ACTIVITY.value,
+                source_kind="pr_metrics",
+                extracted_claim=f"{target.merged_prs} merged PRs ({target.merge_rate:.0%} merge rate)",
+                confidence=0.85,
+            )
+        )
+
+    # Repository funding links
+    if target.has_funding_yml or target.repo_funding.is_funded:
+        has_contrib_link = False
+        for link in target.repo_funding.funding_links:
+            p_lower = link.platform.lower()
+            if any(cp in p_lower for cp in ["algora", "polar", "gitcoin", "opire"]):
+                has_contrib_link = True
+                evidences.append(
+                    Evidence(
+                        evidence_type=EvidenceType.PLATFORM_LINK.value,
+                        source_url=link.url,
+                        source_kind="funding_links",
+                        extracted_claim=f"Contributor bounty platform: {link.platform}",
+                        confidence=0.95,
+                    )
+                )
+                if OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
+                    opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+            else:
+                evidences.append(
+                    Evidence(
+                        evidence_type=EvidenceType.FUNDING_ONLY.value,
+                        source_url=link.url,
+                        source_kind="funding_links",
+                        extracted_claim=f"Project sponsorship link: {link.platform}",
+                        confidence=0.80,
+                    )
+                )
+        if not has_contrib_link and (target.has_funding_yml or target.repo_funding.has_sponsorships):
+            if OpportunityType.PROJECT_FUNDING not in opportunity_types:
+                opportunity_types.append(OpportunityType.PROJECT_FUNDING)
+
     if is_confirmed_paid:
         verification_status = "VERIFIED"
         priority_score = "High-Value Mission"
@@ -570,6 +712,16 @@ def evaluate_signals_to_verdict(
             f"Community vitality: {target.merge_rate:.0%} across {target.merged_prs} merged PRs. "
             f"Proof anchor: {evidence_url}"
         )
+        if signals.contributor_reward.probability_yes >= 0.45 and OpportunityType.CONTRIBUTOR_BOUNTY not in opportunity_types:
+            opportunity_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+        if signals.security_reward.probability_yes >= 0.45 and OpportunityType.SECURITY_BOUNTY not in opportunity_types:
+            opportunity_types.append(OpportunityType.SECURITY_BOUNTY)
+        if payout_platform in ("Polar", "Algora") or signals.funding_tier.selected in ("Small", "Medium", "Large"):
+            if OpportunityType.ISSUE_BOUNTY not in opportunity_types:
+                opportunity_types.append(OpportunityType.ISSUE_BOUNTY)
+        if "grant" in target.readme.lower() or signals.payout_platform.selected == "Gitcoin":
+            if OpportunityType.DEVELOPER_GRANT not in opportunity_types:
+                opportunity_types.append(OpportunityType.DEVELOPER_GRANT)
     elif is_suspected_opportunity:
         verification_status = "SUSPECTED"
         priority_score = "Standard Recon"
@@ -585,6 +737,11 @@ def evaluate_signals_to_verdict(
         diamond_target = False
         roi_summary = "Zero ROI: No verifiable reward detected"
         reasoning = "Deterministic audit found no active contributor bounty or grant program."
+
+    # Friendly only check
+    if friendliness_score >= 8 and signals.external_contributors_allowed.probability_yes >= 0.70:
+        if OpportunityType.FRIENDLY_ONLY not in opportunity_types:
+            opportunity_types.append(OpportunityType.FRIENDLY_ONLY)
 
     # Normalization of funding scale
     funding_scale = signals.funding_tier.selected.lower()
@@ -610,7 +767,22 @@ def evaluate_signals_to_verdict(
         diamond_target=diamond_target,
         suggested_rule=suggested_rule,
         repo_summary=repo_summary,
+        opportunity_types=opportunity_types,
+        evidences=evidences,
     )
+
+
+def evaluate_candidate_signals(
+    candidate: Candidate,
+    signals: JevSignals,
+    state_text: str = "",
+) -> VerificationResult:
+    """
+    Evaluates a normalized Candidate and JevSignals into a VerificationResult.
+    """
+    macro_target = candidate.to_macro_target()
+    verdict = evaluate_signals_to_verdict(macro_target, signals, state_text)
+    return VerificationResult.from_ai_verdict(verdict, candidate_id=candidate.candidate_id)
 
 
 # ── Regex Evidence Extraction ──────────────────────────────────────────────────

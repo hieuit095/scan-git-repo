@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
+from enum import Enum
 from typing import ClassVar, List, Optional, Dict, Any
 
 from pydantic import BaseModel, Field, field_validator
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 VERIFICATION_VERIFIED = "VERIFIED"        # Legitimate funding confirmed
 VERIFICATION_UNVERIFIED = "UNVERIFIED"    # Funding claimed but unconfirmed
 VERIFICATION_SUSPECTED = "SUSPECTED"      # Sketchy or unclear
+VERIFICATION_NONE = "NONE"                # Explicitly disqualified or no reward
 
 FREE_MODELS = [
     "qwen/qwen-2.5-coder-32b-instruct:free",
@@ -300,12 +302,57 @@ class MacroTargetData(BaseModel):
         return int(len(text.split()) * 1.3)
 
 
+# ── Opportunity Domain Model (Phase 2) ────────────────────────────────────────
+
+class OpportunityType(str, Enum):
+    """
+    Explicit opportunity classification.
+    A candidate repository or issue may satisfy more than one opportunity type.
+    """
+    ISSUE_BOUNTY = "issue_bounty"              # Specific issue with monetary bounty
+    CONTRIBUTOR_BOUNTY = "contributor_bounty"  # Repository rewards generic contributor PRs
+    PAID_PR = "paid_pr"                        # Per-PR monetary compensation
+    DEVELOPER_GRANT = "developer_grant"        # Ecosystem developer grants/stipends
+    SECURITY_BOUNTY = "security_bounty"        # Bug bounty / vulnerability disclosure program
+    PROJECT_FUNDING = "project_funding"        # Maintainer sponsorship / donations (NOT contributor payouts)
+    FRIENDLY_ONLY = "friendly_only"            # Welcoming to external contributors (unpaid training ground)
+
+
+class EvidenceType(str, Enum):
+    """Specific verifiable evidence types anchoring an opportunity."""
+    BOUNTY_COMMAND = "bounty_command"                    # e.g., /bounty $100 or maintainer reward command
+    PLATFORM_LINK = "platform_link"                      # e.g., polar.sh/..., console.algora.io/...
+    EXPLICIT_REWARD = "explicit_reward"                  # e.g., "$500 reward for fixing this issue"
+    PAYOUT_POLICY = "payout_policy"                      # e.g., BOUNTY.md or contributor payout rules
+    SECURITY_BOUNTY_POLICY = "security_bounty_policy"    # e.g., SECURITY.md with cash payout table
+    GRANT_PROGRAM = "grant_program"                      # e.g., Gitcoin grant, ecosystem foundation grant
+    PLATFORM_BOT_CONFIRMATION = "platform_bot_confirmation"  # e.g., AlgoraBot, PolarBot comment
+    FUNDING_ONLY = "funding_only"                        # e.g., FUNDING.yml / GitHub Sponsors (creator only)
+    NEGATIVE_POLICY = "negative_policy"                  # e.g., "bounties discontinued", "no external PRs"
+    CONTRIBUTOR_ACTIVITY = "contributor_activity"        # e.g., external PR merge rates & vitality
+
+
+class Evidence(BaseModel):
+    """
+    Structured proof object anchoring an opportunity claim.
+    Replaces reliance on a single unvetted evidence_url.
+    """
+    evidence_type: str = Field(..., description="EvidenceType string or custom category")
+    source_url: Optional[str] = Field(default=None, description="Direct URL to proof if available")
+    source_kind: str = Field(..., description="Source medium: readme, bounty_md, security_md, issue_body, issue_comment, funding_yml, bot_event")
+    actor: Optional[str] = Field(default=None, description="Author/bot who made the claim or command")
+    actor_association: Optional[str] = Field(default=None, description="GitHub actor association (e.g. OWNER, MEMBER, COLLABORATOR, BOT)")
+    timestamp: Optional[str] = Field(default=None, description="ISO timestamp of evidence when available")
+    extracted_claim: str = Field(..., description="Exact quote, claim, or policy statement")
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Verification confidence score (0.0 - 1.0)")
+
+
 class AIVerdict(BaseModel):
     """AI verdict for a single ecosystem target."""
     ref_id: str = ""
     target_url: str = Field(default="", description="The URL of the ecosystem")
     entry_type: str = "repo"   # Always "repo" for ecosystem targets
-    verification_status: str = "SUSPECTED"   # "VERIFIED" | "UNVERIFIED" | "SUSPECTED"
+    verification_status: str = "SUSPECTED"   # "VERIFIED" | "UNVERIFIED" | "SUSPECTED" | "NONE"
     language: str = "unknown"
     funding_scale: str = "unknown"   # E.g., "$50k Grant Pool", "Monthly Stipends"
     legitimacy_score: int = 0         # 1-10: Based on evidence of past payouts
@@ -320,6 +367,9 @@ class AIVerdict(BaseModel):
     diamond_target: bool = False
     suggested_rule: str = ""
     repo_summary: str = ""
+    # Phase 2 domain fields:
+    opportunity_types: List[OpportunityType] = Field(default_factory=list)
+    evidences: List[Evidence] = Field(default_factory=list)
 
     @field_validator("legitimacy_score", mode="before")
     @classmethod
@@ -344,6 +394,307 @@ class AIVerdict(BaseModel):
             return 0
 
 
+# ── Normalized Candidate & Verification Result Models ─────────────────────────
+
+class CandidateKind(str, Enum):
+    REPO = "repo"
+    ISSUE = "issue"
+
+
+class ActivityMetrics(BaseModel):
+    stars: int = 0
+    forks: int = 0
+    merged_prs: int = 0
+    closed_prs: int = 0
+    open_issues: int = 0
+    closed_issues: int = 0
+    comments_count: int = 0
+    updated_at: Optional[str] = None
+
+    @property
+    def merge_rate(self) -> float:
+        total = self.merged_prs + self.closed_prs
+        if total == 0:
+            return 0.0
+        return self.merged_prs / total
+
+
+class OpportunitySignals(BaseModel):
+    has_contributor_reward: bool = False
+    has_project_funding_only: bool = False
+    has_security_bounty: bool = False
+    has_active_issue_bounty: bool = False
+    has_developer_grant: bool = False
+    is_friendly_only: bool = False
+    is_discontinued: bool = False
+    is_closed_prs: bool = False
+    payout_platform: Optional[str] = None
+    bounty_amount: Optional[str] = None
+    ai_policy: str = "Neutral"
+
+
+class Candidate(BaseModel):
+    """
+    Normalized internal candidate structure that can represent either:
+    - a repository candidate
+    - an issue candidate
+    without forcing them into source-specific fields.
+    """
+    candidate_id: str
+    candidate_kind: CandidateKind = CandidateKind.REPO
+    repo_name_with_owner: str
+    repo_url: str
+    issue_number: Optional[int] = None
+    issue_title: Optional[str] = None
+    issue_url: Optional[str] = None
+    language: Optional[str] = None
+    description: str = ""
+    body_content: str = ""  # README for repos, issue description for issues
+    activity: ActivityMetrics = Field(default_factory=ActivityMetrics)
+    evidences: List[Evidence] = Field(default_factory=list)
+    opportunity_types: List[OpportunityType] = Field(default_factory=list)
+    signals: OpportunitySignals = Field(default_factory=OpportunitySignals)
+    funding_data: Optional[RepositoryFundingData] = None
+
+    @classmethod
+    def from_macro_target(cls, target: MacroTargetData) -> Candidate:
+        evidences: List[Evidence] = []
+        opp_types: List[OpportunityType] = []
+
+        if target.has_bounty_md and target.bounty_policy:
+            evidences.append(
+                Evidence(
+                    evidence_type=EvidenceType.PAYOUT_POLICY.value,
+                    source_kind="bounty_md",
+                    extracted_claim=target.bounty_policy[:300],
+                    confidence=0.95,
+                )
+            )
+            opp_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+
+        if target.has_security_md and target.security_policy:
+            evidences.append(
+                Evidence(
+                    evidence_type=EvidenceType.SECURITY_BOUNTY_POLICY.value,
+                    source_kind="security_md",
+                    extracted_claim=target.security_policy[:300],
+                    confidence=0.85,
+                )
+            )
+            opp_types.append(OpportunityType.SECURITY_BOUNTY)
+
+        # Repository funding links
+        if target.has_funding_yml or target.repo_funding.is_funded:
+            for link in target.repo_funding.funding_links:
+                p_lower = link.platform.lower()
+                if any(cp in p_lower for cp in ["algora", "polar", "gitcoin", "opire"]):
+                    evidences.append(
+                        Evidence(
+                            evidence_type=EvidenceType.PLATFORM_LINK.value,
+                            source_url=link.url,
+                            source_kind="funding_links",
+                            extracted_claim=f"Contributor bounty platform: {link.platform}",
+                            confidence=0.95,
+                        )
+                    )
+                    opp_types.append(OpportunityType.CONTRIBUTOR_BOUNTY)
+                else:
+                    # Critical distinction: Maintainer donation only!
+                    evidences.append(
+                        Evidence(
+                            evidence_type=EvidenceType.FUNDING_ONLY.value,
+                            source_url=link.url,
+                            source_kind="funding_links",
+                            extracted_claim=f"Project sponsorship link: {link.platform}",
+                            confidence=0.80,
+                        )
+                    )
+                    if OpportunityType.PROJECT_FUNDING not in opp_types:
+                        opp_types.append(OpportunityType.PROJECT_FUNDING)
+
+            if target.has_funding_yml and OpportunityType.PROJECT_FUNDING not in opp_types and OpportunityType.CONTRIBUTOR_BOUNTY not in opp_types:
+                opp_types.append(OpportunityType.PROJECT_FUNDING)
+                evidences.append(
+                    Evidence(
+                        evidence_type=EvidenceType.FUNDING_ONLY.value,
+                        source_kind="funding_yml",
+                        extracted_claim="Repository includes .github/FUNDING.yml",
+                        confidence=0.75,
+                    )
+                )
+
+        activity = ActivityMetrics(
+            stars=target.stars,
+            merged_prs=target.merged_prs,
+            closed_prs=target.closed_prs,
+            updated_at=target.updated_at,
+        )
+
+        return cls(
+            candidate_id=target.ref_id or "REF_000",
+            candidate_kind=CandidateKind.REPO,
+            repo_name_with_owner=target.repo_name_with_owner,
+            repo_url=target.repo_url,
+            language=target.language,
+            description=target.description,
+            body_content=target.readme,
+            activity=activity,
+            evidences=evidences,
+            opportunity_types=list(dict.fromkeys(opp_types)),
+            funding_data=target.repo_funding,
+        )
+
+    def to_macro_target(self) -> MacroTargetData:
+        bounty_policy = ""
+        security_policy = ""
+        for e in self.evidences:
+            if e.evidence_type == EvidenceType.PAYOUT_POLICY.value:
+                bounty_policy = e.extracted_claim
+            elif e.evidence_type == EvidenceType.SECURITY_BOUNTY_POLICY.value:
+                security_policy = e.extracted_claim
+
+        has_bounty = any(e.evidence_type == EvidenceType.PAYOUT_POLICY.value for e in self.evidences)
+        has_sec = any(e.evidence_type == EvidenceType.SECURITY_BOUNTY_POLICY.value for e in self.evidences)
+        has_fund_yml = any(e.evidence_type == EvidenceType.FUNDING_ONLY.value or e.source_kind == "funding_yml" for e in self.evidences)
+
+        return MacroTargetData(
+            repo_url=self.repo_url,
+            repo_name_with_owner=self.repo_name_with_owner,
+            ref_id=self.candidate_id,
+            description=self.description,
+            readme=self.body_content,
+            language=self.language,
+            stars=self.activity.stars,
+            updated_at=self.activity.updated_at,
+            merged_prs=self.activity.merged_prs,
+            closed_prs=self.activity.closed_prs,
+            repo_funding=self.funding_data or RepositoryFundingData(),
+            has_funding_yml=has_fund_yml,
+            security_policy=security_policy,
+            has_security_md=has_sec,
+            has_bounty_md=has_bounty,
+            bounty_policy=bounty_policy,
+        )
+
+
+class VerificationResult(BaseModel):
+    candidate_id: str
+    target_url: str
+    candidate_kind: CandidateKind = CandidateKind.REPO
+    verification_status: str = VERIFICATION_SUSPECTED
+    opportunity_types: List[OpportunityType] = Field(default_factory=list)
+    legitimacy_score: int = 0
+    friendliness_score: int = 0
+    evidences: List[Evidence] = Field(default_factory=list)
+    primary_platform: str = "unknown"
+    payout_platform: str = "unknown"
+    funding_scale: str = "unknown"
+    reasoning: str = ""
+    roi_summary: str = ""
+    priority_score: str = "Standard Recon"
+    ai_policy: str = "Neutral"
+    diamond_target: bool = False
+    suggested_rule: str = ""
+    repo_summary: str = ""
+
+    @property
+    def is_confirmed_paid(self) -> bool:
+        paid_types = {
+            OpportunityType.ISSUE_BOUNTY,
+            OpportunityType.CONTRIBUTOR_BOUNTY,
+            OpportunityType.PAID_PR,
+            OpportunityType.DEVELOPER_GRANT,
+            OpportunityType.SECURITY_BOUNTY,
+        }
+        has_paid_type = any(t in paid_types for t in self.opportunity_types)
+        has_valid_evidence = any(
+            e.confidence >= 0.7 and e.evidence_type != EvidenceType.FUNDING_ONLY.value
+            for e in self.evidences
+        )
+        return (
+            self.verification_status == VERIFICATION_VERIFIED
+            and has_paid_type
+            and has_valid_evidence
+        )
+
+    @property
+    def is_friendly_only(self) -> bool:
+        return (
+            OpportunityType.FRIENDLY_ONLY in self.opportunity_types
+            and not self.is_confirmed_paid
+        )
+
+    @property
+    def has_project_funding_only(self) -> bool:
+        return (
+            OpportunityType.PROJECT_FUNDING in self.opportunity_types
+            and not self.is_confirmed_paid
+        )
+
+    def to_ai_verdict(self) -> AIVerdict:
+        primary_proof_url = ""
+        for e in self.evidences:
+            if e.source_url and e.confidence >= 0.7:
+                primary_proof_url = e.source_url
+                break
+        return AIVerdict(
+            ref_id=self.candidate_id,
+            target_url=self.target_url,
+            entry_type=self.candidate_kind.value,
+            verification_status=self.verification_status,
+            funding_scale=self.funding_scale,
+            legitimacy_score=self.legitimacy_score,
+            friendliness_score=self.friendliness_score,
+            roi_summary=self.roi_summary,
+            reasoning=self.reasoning,
+            evidence_url=primary_proof_url,
+            payout_platform=self.payout_platform,
+            priority_score=self.priority_score,
+            ai_policy=self.ai_policy,
+            diamond_target=self.diamond_target,
+            suggested_rule=self.suggested_rule,
+            repo_summary=self.repo_summary,
+            opportunity_types=self.opportunity_types,
+            evidences=self.evidences,
+        )
+
+    @classmethod
+    def from_ai_verdict(cls, verdict: AIVerdict, candidate_id: str = "") -> VerificationResult:
+        cid = candidate_id or verdict.ref_id or "REF_000"
+        ckind = CandidateKind.ISSUE if verdict.entry_type == "issue" else CandidateKind.REPO
+        evs = list(verdict.evidences)
+        if not evs and verdict.evidence_url:
+            evs.append(
+                Evidence(
+                    evidence_type=EvidenceType.PLATFORM_LINK.value,
+                    source_url=verdict.evidence_url,
+                    source_kind="verdict",
+                    extracted_claim=f"Payout platform link on {verdict.payout_platform}",
+                    confidence=0.9 if verdict.verification_status == VERIFICATION_VERIFIED else 0.5,
+                )
+            )
+        return cls(
+            candidate_id=cid,
+            target_url=verdict.target_url,
+            candidate_kind=ckind,
+            verification_status=verdict.verification_status,
+            opportunity_types=verdict.opportunity_types,
+            legitimacy_score=verdict.legitimacy_score,
+            friendliness_score=verdict.friendliness_score,
+            evidences=evs,
+            primary_platform=verdict.payout_platform,
+            payout_platform=verdict.payout_platform,
+            funding_scale=verdict.funding_scale,
+            reasoning=verdict.reasoning,
+            roi_summary=verdict.roi_summary,
+            priority_score=verdict.priority_score,
+            ai_policy=verdict.ai_policy,
+            diamond_target=verdict.diamond_target,
+            suggested_rule=verdict.suggested_rule,
+            repo_summary=verdict.repo_summary,
+        )
+
+
 class TargetEntry(BaseModel):
     entry_type: str = "repo"
     repo_url: str
@@ -364,6 +715,9 @@ class TargetEntry(BaseModel):
     ai_policy: str = "Neutral"
     diamond_target: bool = False
     scanned_at: str = ""
+    # Phase 2 domain fields:
+    opportunity_types: List[OpportunityType] = Field(default_factory=list)
+    evidences: List[Evidence] = Field(default_factory=list)
     # Internal tracking
     legitimacy_score: int = 0
     reasoning: str = ""
