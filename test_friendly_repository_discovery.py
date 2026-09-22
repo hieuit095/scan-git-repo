@@ -17,6 +17,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from discovery import (
     CandidateUnion,
+    DiscoveryBatch,
     DiscoveryContext,
     DiscoveryCoverageState,
     DiscoveryProvenance,
@@ -276,8 +277,11 @@ def test_P1_registry_contains_friendly_channel():
     try:
         s = Scanner(make_config(output_dir=tmp))
         names = [c.name for c in s.discovery_channels]
-        check("P1 registry order",
-              names == ["macro_repository", "paid_issue", "friendly_repository"])
+        # Phase 4: production registry is MONEY-ONLY; the friendly channel is
+        # dormant (kept in code, wired explicitly by these dormant tests).
+        check("P1 registry is money-only",
+              names == ["macro_repository", "paid_issue", "security_bounty", "developer_grant"])
+        check("P1 friendly channel still exists", FriendlyRepositoryDiscoveryChannel.name == "friendly_repository")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -314,29 +318,33 @@ def test_P3_friendly_route_never_converts_to_macro():
         finally:
             Candidate.to_macro_target = orig
         check("P3 no MacroTargetData conversion", calls == [])
-        check("P3 qualified", len(res.qualified) == 1)
+        # Phase 4: friendly-only targets never qualify in the money-only runtime;
+        # they remain as canonical entries (and in history), not money output.
+        check("P3 not qualified (money-only)", len(res.qualified) == 0)
+        entry = s._canonical_entries["github:repo:R_WELCOME"]
+        check("P3 friendly track evaluated", FRIENDLY_TRACK in entry.track_outcomes)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ── P4/P5. friendly-only reaches qualified with is_confirmed_paid=False ───────
+# ── P4/P5. friendly-only evaluated but never qualified (Phase 4) ──────────────
 
 def test_P4_P5_friendly_only_qualifies_without_payment():
     tmp = tempfile.mkdtemp(prefix="gitscan_3c_p4_")
     try:
         s = friendly_scanner(tmp, [repo_node(**{**WELCOME, **CONTRIB})])
         res = s.run_scan()
-        check("P4 qualified friendly-only", len(res.qualified) == 1)
-        entry = res.qualified[0]
+        # Phase 4 product scope: reputation alone is not a money opportunity, so a
+        # friendly-verified repo is retained internally and never qualified.
+        check("P4 not qualified", len(res.qualified) == 0)
+        entry = s._canonical_entries["github:repo:R_WELCOME"]
         check("P4 entry_type repo", entry.entry_type == "repo")
         check("P4 FRIENDLY_ONLY", OpportunityType.FRIENDLY_ONLY in entry.opportunity_types)
         check("P4 verification VERIFIED", entry.verification_status == VERIFICATION_VERIFIED)
         check("P5 is_confirmed_paid False", entry.is_confirmed_paid is False)
         check("P4 friendliness_score > 0", entry.friendliness_score > 0)
         check("P4 no dummy issue data", entry.issue_info == {})
-        sink = read_sink(tmp)
-        check("P4 sink record written", len(sink) == 1 and sink[0]["canonical_id"] == "github:repo:R_WELCOME")
-        check("P5 sink not confirmed paid", sink[0]["is_confirmed_paid"] is False)
+        check("P4 no money sink record", read_sink(tmp) == [])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -405,11 +413,13 @@ def test_P8_macro_plus_friendly_one_sink_record():
         s.ai_orchestrator = FakeAI()
         res = s.run_scan()
 
-        check("P8 friendly qualified", any(t.entry_type == "repo" for t in res.qualified))
-        sink = read_sink(tmp)
-        check("P8 exactly one sink record", len(sink) == 1)
-        check("P8 record keeps FRIENDLY_ONLY", "friendly_only" in sink[0].get("opportunity_types", []))
-        check("P8 record not confirmed paid", sink[0].get("is_confirmed_paid") is False)
+        # Phase 4: no money track qualifies here, so nothing is written to the sink;
+        # the friendly result is retained only as a canonical entry.
+        check("P8 no money sink record", read_sink(tmp) == [])
+        entry = s._canonical_entries["github:repo:R_WELCOME"]
+        check("P8 one canonical entry", entry.canonical_id == "github:repo:R_WELCOME")
+        check("P8 record keeps FRIENDLY_ONLY", "friendly_only" in [t.value for t in entry.opportunity_types])
+        check("P8 record not confirmed paid", entry.is_confirmed_paid is False)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -434,8 +444,12 @@ def test_P9_friendly_qualifies_below_pr_threshold():
         node = repo_node(**{**WELCOME, **CONTRIB}, mergedPRs={"totalCount": 3}, closed_prs={"totalCount": 2})
         s = friendly_scanner(tmp, [node])
         res = s.run_scan()
-        check("P9 qualified below PR threshold", len(res.qualified) == 1)
-        check("P9 merged_prs small", res.qualified[0].stars == 120)
+        # Phase 4: the friendly prefilter still passes (not blocked by the paid PR
+        # threshold); qualification itself is money-only.
+        check("P9 not qualified (money-only)", len(res.qualified) == 0)
+        entry = s._canonical_entries["github:repo:R_WELCOME"]
+        check("P9 not blocked by PR threshold (evaluated)", FRIENDLY_TRACK in entry.track_outcomes)
+        check("P9 merged_prs small", entry.stars == 120)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -531,7 +545,10 @@ def test_P12_mixed_three_channel_scan():
         kinds = {t.entry_type for t in res.qualified + res.suspected_review}
         check("P12 no crash", res is not None)
         check("P12 issue route ran", "issue" in kinds)
-        check("P12 friendly route ran", "repo" in kinds)
+        # Phase 4: the friendly route still runs (no crash) but cannot qualify;
+        # this mixed scan also proves the money tracks are unaffected.
+        check("P12 friendly route evaluated",
+              "github:repo:R_WELCOME" in s._canonical_entries)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -12,6 +12,7 @@ from typing import List, Optional
 from models import (
     Candidate,
     CandidateKind,
+    AUTHORIZED_ISSUE_ASSOCIATIONS,
     Evidence,
     EvidenceScope,
     EvidenceStrength,
@@ -24,7 +25,7 @@ from models import (
     VerificationResult,
 )
 
-AUTHORIZED_ISSUE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# Issue authority associations are centralized in models (Phase 4).
 
 # ponytail: empty allowlist. No official bounty-bot usernames are verified anywhere
 # in this repo/docs, so inventing entries would create false trust. Unknown bots

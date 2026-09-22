@@ -56,7 +56,7 @@ from models import (
     TRACK_SECURITY,
     TRACK_GRANT,
     aggregate_track_outcomes,
-    is_qualifying_track_outcome,
+    is_qualifying_money_outcome,
     merge_track_outcome_maps,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
@@ -386,12 +386,11 @@ class Scanner:
         self._github: GitHubClient = GitHubClient(self._config)
         self.ai_orchestrator: AIOrchestrator = AIOrchestrator(self._config)
 
-        # Phase 3A Task 8: Discovery channel registry
-        # (3B: paid issues, 3C: friendly repos, 3D: security + grant)
+        # Phase 4: MONEY-ONLY production registry. `FriendlyRepositoryDiscoveryChannel`
+        # is intentionally dormant (reputation goal) and must not execute by default.
         self.discovery_channels: List[DiscoveryChannel] = [
             MacroRepositoryDiscoveryChannel(self._github),
             PaidIssueDiscoveryChannel(self._github),
-            FriendlyRepositoryDiscoveryChannel(self._github),
             SecurityBountyDiscoveryChannel(self._github),
             DeveloperGrantDiscoveryChannel(self._github),
         ]
@@ -907,16 +906,15 @@ class Scanner:
     def _refresh_output_lists(self) -> None:
         """Rebuild qualified/suspected/sink lists from canonical entries.
 
-        `qualified` holds UNIQUE canonical targets whose aggregated track outcomes
-        satisfy the per-goal qualification rule (money tracks still need the paid
-        gold-mine rule; reputation tracks qualify on VERIFIED). A non-qualifying
-        evaluated track keeps its TrackOutcome but does not place the target.
+        Phase 4: `qualified` = UNIQUE canonical targets holding at least one
+        qualifying MONEY track outcome (aggregate status alone is never enough).
+        A friendly-only target can therefore never be qualified, and money
+        confirmation requires the centralized authority gate.
         """
         entries = list(self._canonical_entries.values())
         qualified = [
             e for e in entries
-            if e.verification_status == VERIFICATION_VERIFIED
-            and any(is_qualifying_track_outcome(o) for o in e.track_outcomes.values())
+            if any(is_qualifying_money_outcome(o) for o in e.track_outcomes.values())
         ]
         qualified_ids = {id(e) for e in qualified}
         suspected = [

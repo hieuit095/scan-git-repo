@@ -1302,6 +1302,10 @@ TRACK_GOALS: Dict[str, TrackGoal] = {
 MONEY_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.MONEY)
 REPUTATION_TRACK_NAMES = frozenset(t for t, g in TRACK_GOALS.items() if g == TrackGoal.REPUTATION)
 
+# Phase 4: ACTIVE production money tracks (single source of truth).
+# `friendly_repo` is intentionally NOT active/production (reputation only).
+ACTIVE_MONEY_TRACKS = MONEY_TRACK_NAMES
+
 # Backwards-compatible aliases (Phase 3C.1 names).
 PAID_TRACK_NAMES = frozenset({TRACK_PAID_REPO, TRACK_PAID_ISSUE})
 FRIENDLY_TRACK_NAME = TRACK_FRIENDLY_REPO
@@ -1360,17 +1364,148 @@ def merge_track_outcome_maps(
     return merged
 
 
-def is_qualifying_track_outcome(outcome: TrackOutcome) -> bool:
-    """Phase 3D: what counts as a qualified opportunity for one track.
+# ── Phase 4: money-only qualification, payable types, track-aware authority ────
 
-    REPUTATION tracks qualify on VERIFIED alone. MONEY tracks require the
-    established paid qualification rule (confirmed payment + legitimacy >= 6).
+# Opportunity types that represent real money for external contributors.
+PAYABLE_OPPORTUNITY_TYPES = frozenset({
+    OpportunityType.ISSUE_BOUNTY,
+    OpportunityType.CONTRIBUTOR_BOUNTY,
+    OpportunityType.PAID_PR,
+    OpportunityType.SECURITY_BOUNTY,
+    OpportunityType.DEVELOPER_GRANT,
+})
+# Explicitly NOT payable (context/signal only).
+NON_PAYABLE_OPPORTUNITY_TYPES = frozenset({
+    OpportunityType.PROJECT_FUNDING,
+    OpportunityType.FRIENDLY_ONLY,
+})
+
+# Minimum legitimacy for a money track to qualify (paid gold-mine threshold).
+MONEY_TRACK_MIN_LEGITIMACY = 6
+# Minimum confidence for evidence to count as proof at the money gate.
+MONEY_EVIDENCE_MIN_CONFIDENCE = 0.70
+
+AUTHORIZED_ISSUE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+ISSUE_SPECIFIC_PAID_EVIDENCE_TYPES = frozenset({
+    EvidenceType.BOUNTY_COMMAND.value,
+    EvidenceType.EXPLICIT_REWARD.value,
+    EvidenceType.PLATFORM_BOT_CONFIRMATION.value,
+})
+
+# Source kinds that are NOT first-party documents (AI verdicts, API envelopes).
+NON_AUTHORITATIVE_SOURCE_KINDS = frozenset({"verdict", "api_response", "provider"})
+
+
+def is_payable_opportunity_type(opportunity_type: Any) -> bool:
+    """True only for opportunity types that represent real contributor money."""
+    value = opportunity_type.value if hasattr(opportunity_type, "value") else opportunity_type
+    return value in {t.value for t in PAYABLE_OPPORTUNITY_TYPES}
+
+
+def evidence_is_authoritative_for_track(evidence: Evidence, track: str) -> bool:
+    """Phase 4: per-track evidence authority (never weakened from 3B/3D rules).
+
+    paid_issue : authorized human association or trusted platform bot, and an
+                 issue-specific paid evidence type.
+    paid_repo  : first-party official policy document (never an AI verdict).
+    security   : first-party SECURITY_BOUNTY_POLICY evidence.
+    grant      : first-party GRANT_PROGRAM evidence.
     """
+    if evidence.source_kind in NON_AUTHORITATIVE_SOURCE_KINDS:
+        return False
+
+    if track == TRACK_PAID_ISSUE:
+        if evidence.evidence_type not in ISSUE_SPECIFIC_PAID_EVIDENCE_TYPES:
+            return False
+        association = (evidence.actor_association or "").strip().upper()
+        return association in AUTHORIZED_ISSUE_ASSOCIATIONS or evidence.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED
+
+    if track == TRACK_PAID_REPO:
+        return (
+            evidence.evidence_type == EvidenceType.PAYOUT_POLICY.value
+            and evidence.scope == EvidenceScope.PAID_REPO
+            and evidence.evidence_strength in (
+                EvidenceStrength.FIRST_PARTY,
+                EvidenceStrength.AUTHORIZED,
+                EvidenceStrength.PLATFORM_CONFIRMED,
+            )
+        )
+
+    if track == TRACK_SECURITY:
+        return (
+            evidence.evidence_type == EvidenceType.SECURITY_BOUNTY_POLICY.value
+            and evidence.scope == EvidenceScope.SECURITY
+            and evidence.evidence_strength
+            in (EvidenceStrength.FIRST_PARTY, EvidenceStrength.AUTHORIZED)
+        )
+
+    if track == TRACK_GRANT:
+        return (
+            evidence.evidence_type == EvidenceType.GRANT_PROGRAM.value
+            and evidence.scope == EvidenceScope.GRANT
+            and evidence.evidence_strength
+            in (EvidenceStrength.FIRST_PARTY, EvidenceStrength.AUTHORIZED)
+        )
+
+    return False
+
+
+def is_negative_authoritative_for_track(evidence: Evidence, track: str) -> bool:
+    """Authoritative negatives for a track (used by the money gate)."""
+    if evidence.evidence_type != EvidenceType.NEGATIVE_POLICY.value or evidence.confidence < 0.60:
+        return False
+    if track in PAID_TRACK_NAMES:
+        return is_paid_disqualifying_negative(evidence)
+    if track == TRACK_SECURITY:
+        return evidence.scope == EvidenceScope.SECURITY
+    if track == TRACK_GRANT:
+        return evidence.scope == EvidenceScope.GRANT
+    return False
+
+
+def verify_money_track_outcome(outcome: TrackOutcome) -> bool:
+    """Phase 4: FINAL zero-trust money authority gate for one track outcome.
+
+    Requires: MONEY goal, VERIFIED, confirmed payment, a payable opportunity
+    type, the money legitimacy threshold, at least one authoritative positive
+    evidence at sufficient confidence, and no authoritative negative for the
+    track. Track-specific verifiers still run first — this never replaces them.
+    """
+    if TRACK_GOALS.get(outcome.track) != TrackGoal.MONEY:
+        return False
     if outcome.verification_status != VERIFICATION_VERIFIED:
         return False
-    if TRACK_GOALS.get(outcome.track) == TrackGoal.REPUTATION:
-        return True
-    return outcome.is_confirmed_paid and outcome.legitimacy_score >= 6
+    if not outcome.is_confirmed_paid:
+        return False
+    if not any(is_payable_opportunity_type(t) for t in outcome.opportunity_types):
+        return False
+    if outcome.legitimacy_score < MONEY_TRACK_MIN_LEGITIMACY:
+        return False
+
+    positives = [
+        e for e in outcome.evidences
+        if e.supports_paid_claim and e.confidence >= MONEY_EVIDENCE_MIN_CONFIDENCE
+    ]
+    if not any(evidence_is_authoritative_for_track(e, outcome.track) for e in positives):
+        return False
+
+    if any(is_negative_authoritative_for_track(e, outcome.track) for e in outcome.evidences):
+        return False
+    return True
+
+
+def is_qualifying_money_outcome(outcome: TrackOutcome) -> bool:
+    """Single rule used by the Scanner to place a target in `qualified`."""
+    return verify_money_track_outcome(outcome)
+
+
+def is_qualifying_track_outcome(outcome: TrackOutcome) -> bool:
+    """DEPRECATED (Phase 4): legacy mixed-goal rule.
+
+    Kept only for backwards-compatible imports; production qualification is
+    money-only via `is_qualifying_money_outcome`.
+    """
+    return is_qualifying_money_outcome(outcome)
 
 
 def aggregate_track_outcomes(outcomes: Dict[str, TrackOutcome]) -> Dict[str, Any]:

@@ -364,8 +364,11 @@ def test_I_verified_plus_suspected_plus_none():
         security=FakeSecurityClient([sec_node(readme=SEC_PLATFORM)]),
         grant=FakeGrantClient([grant_node(readme=GRANT_CLOSED)]),
     )
-    check("I one qualified target", len(res.qualified) == 1)
-    entry = res.qualified[0]
+    # Phase 4: friendly VERIFIED no longer qualifies (money-only runtime); the
+    # security SUSPECTED track keeps the target in review.
+    check("I not qualified (money-only)", len(res.qualified) == 0)
+    check("I suspected", len(res.suspected_review) == 1)
+    entry = res.suspected_review[0]
     check("I friendly VERIFIED",
           entry.track_outcomes[TRACK_FRIENDLY_REPO].verification_status == VERIFICATION_VERIFIED)
     check("I security SUSPECTED",
@@ -429,14 +432,15 @@ def test_L_equal_time_same_track_merge_deterministic():
 
 # ── 1-15. production path ────────────────────────────────────────────────────
 
-def test_P1_registry_has_five_channels():
+def test_P1_registry_has_four_money_channels():
     tmp = tempfile.mkdtemp(prefix="gitscan_3d_p1_")
     try:
         s = Scanner(make_config(output_dir=tmp))
         names = [c.name for c in s.discovery_channels]
-        check("P1 five channels", names == [
-            "macro_repository", "paid_issue", "friendly_repository",
-            "security_bounty", "developer_grant"])
+        # Phase 4: money-only production registry (friendly_repository dormant).
+        check("P1 four money channels", names == [
+            "macro_repository", "paid_issue", "security_bounty", "developer_grant"])
+        check("P1 friendly not in registry", "friendly_repository" not in names)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -669,7 +673,7 @@ if __name__ == "__main__":
     test_J_none_track_outcomes_retained()
     test_K_reverse_order_equivalent()
     test_L_equal_time_same_track_merge_deterministic()
-    test_P1_registry_has_five_channels()
+    test_P1_registry_has_four_money_channels()
     test_P2_security_graphql_to_candidate()
     test_P3_grant_graphql_to_candidate()
     test_P4_P5_verifiers_reach_track_outcomes()

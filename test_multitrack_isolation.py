@@ -196,20 +196,29 @@ def run(tmp_prefix, **kwargs):
 
 # ── A. friendly welcome + discontinued BOUNTY.md ──────────────────────────────
 
+def canonical_entry(s, node=NODE):
+    """The ONE canonical entry for a repo (Phase 4: may not be qualified)."""
+    return s._canonical_entries.get(f"github:repo:{node}")
+
+
+# ── A. friendly welcome + discontinued BOUNTY.md ──────────────────────────────
+
 def test_A_paid_negative_does_not_invalidate_friendly():
     friendly = FakeFriendlyClient([repo_node(readme=WELCOME_README, contributing=CONTRIB)])
     macro = FakeMacroClient([macro_target(bounty_policy="We no longer offer monetary bounties.")])
     ai = FakeAI(status=VERIFICATION_VERIFIED, legitimacy=9, confirmed_paid=True)
     s, res, sink = run("A", macro=macro, friendly=friendly, ai=ai)
 
+    entry = canonical_entry(s)
     check("A runs", res is not None)
-    entry = res.qualified[0] if res.qualified else None
     check("A friendly outcome VERIFIED",
           entry is not None and entry.track_outcomes[FRIENDLY_TRACK].verification_status == VERIFICATION_VERIFIED)
     check("A paid not confirmed", entry.is_confirmed_paid is False)
     check("A no paid opportunity type", OpportunityType.CONTRIBUTOR_BOUNTY not in entry.opportunity_types)
     check("A FRIENDLY_ONLY retained", OpportunityType.FRIENDLY_ONLY in entry.opportunity_types)
-    check("A sink not confirmed paid", sink and sink[0]["is_confirmed_paid"] is False)
+    # Phase 4: a friendly-only target is no longer a money opportunity.
+    check("A friendly-only not qualified", len(res.qualified) == 0)
+    check("A no money sink record", sink == [])
 
 
 # ── B. friendly reject policy must not invalidate an active paid bounty ───────
@@ -300,8 +309,11 @@ def test_E_verified_plus_suspected():
     ai = FakeAI(status=VERIFICATION_SUSPECTED, legitimacy=3, confirmed_paid=False)
     s, res, sink = run("E", macro=macro, friendly=friendly, ai=ai)
 
-    check("E one qualified entry", len(res.qualified) == 1)
-    entry = res.qualified[0]
+    # Phase 4: friendly VERIFIED no longer qualifies; the paid SUSPECTED track
+    # places the target in review instead.
+    check("E not qualified (money-only)", len(res.qualified) == 0)
+    check("E suspected", len(res.suspected_review) == 1)
+    entry = canonical_entry(s)
     check("E overall VERIFIED", entry.verification_status == VERIFICATION_VERIFIED)
     check("E requires_deep_review True", entry.requires_deep_review is True)
     check("E friendly VERIFIED", entry.track_outcomes[FRIENDLY_TRACK].verification_status == VERIFICATION_VERIFIED)
@@ -325,8 +337,12 @@ def test_F_fresh_paid_does_not_block_friendly():
         res = s.run_scan()
         # Discovery is channel-level (recall); the paid ROUTE must not run.
         check("F paid route skipped (no AI burn)", ai.calls == 0)
-        check("F friendly qualified", len(res.qualified) == 1)
-        check("F only friendly outcome", set(res.qualified[0].track_outcomes) == {FRIENDLY_TRACK})
+        # Phase 4: the friendly track still evaluated, but cannot qualify.
+        check("F friendly track evaluated",
+              FRIENDLY_TRACK in canonical_entry(s).track_outcomes)
+        check("F friendly-only not qualified", len(res.qualified) == 0)
+        check("F only friendly outcome",
+              set(canonical_entry(s).track_outcomes) == {FRIENDLY_TRACK})
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -375,9 +391,11 @@ def test_H_paid_prefilter_blocks_paid_route_no_ai_burn():
         finally:
             Candidate.to_macro_target = orig
 
-        check("H friendly qualified", len(res.qualified) == 1)
-        check("H friendly outcome present", FRIENDLY_TRACK in res.qualified[0].track_outcomes)
-        check("H paid track absent", "paid_repo" not in res.qualified[0].track_outcomes)
+        # Phase 4: friendly still evaluated (no paid AI burn) but never qualifies.
+        entry = canonical_entry(s)
+        check("H friendly outcome present", FRIENDLY_TRACK in entry.track_outcomes)
+        check("H paid track absent", "paid_repo" not in entry.track_outcomes)
+        check("H friendly-only not qualified", len(res.qualified) == 0)
         check("H to_macro_target NOT called", converted == [])
         check("H AI NOT called", ai.calls == 0)
     finally:
