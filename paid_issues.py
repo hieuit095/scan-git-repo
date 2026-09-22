@@ -13,6 +13,7 @@ from models import (
     Candidate,
     CandidateKind,
     AUTHORIZED_ISSUE_ASSOCIATIONS,
+    ClaimabilitySignal,
     ClaimabilityStatus,
     Evidence,
     EvidenceScope,
@@ -273,138 +274,231 @@ def authorized_negative_evidence(candidate: Candidate) -> List[Evidence]:
 # line/sentence-local and require work/bounty context, so a bare "assigned",
 # "reserved" or "closed" never matches on its own.
 
-WORK_CONTEXT = r"(?:work|bounty|reward|claim|task|issue|submission|competition|contributor)"
-_CLAIM_UNKNOWN = ClaimabilityStatus.UNKNOWN
+WORK_CONTEXT = r"(?:work|bounty|bounties|reward|rewards|claim|claims|task|issue|submission|competition|contributor|contributors)"
 
+# (pattern, needs_work_context_on_matched_line) — context-local by construction so
+# unrelated phrases ("this API is no longer available") never block a bounty.
 _UNAVAILABLE_RES = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
-        # structured platform fields (e.g. bounty-plaza, markdown-bold tolerant)
-        r"work\s+state[\s*:`\"']{0,8}(?:unavailable|closed|taken|claimed)\b",
-        r"competition\s+state[\s*:`\"']{0,8}(?:exclusive_claim|closed|claimed|unavailable)\b",
+    (re.compile(p, re.IGNORECASE), ctx)
+    for p, ctx in (
+        # structured platform fields (see parse_structured_claimability_state)
+        (r"work\s+state[\s*:`\"']{0,8}(?:unavailable|closed|taken|claimed)\b", False),
+        (r"competition\s+state[\s*:`\"']{0,8}(?:exclusive_claim|closed|claimed|unavailable)\b", False),
         # explicit statements
-        rf"\bnot\s+available\b[^\n]{{0,40}}\b{WORK_CONTEXT}\b|\b{WORK_CONTEXT}\b[^\n]{{0,40}}\bnot\s+available\b",
-        r"\bnot\s+accepting\s+(?:submissions|claims|applications|contributions)\b",
-        r"\balready\s+claimed\b",
-        r"\balready\s+assigned\b",
-        r"\bcurrently\s+assigned\b",
-        r"\bbounty\s+(?:is\s+)?reserved\b",
-        r"\breserved\s+for\s+@?[a-z0-9_-]+",
-        r"\bwork\s+in\s+progress\b",
-        rf"\bin\s+progress\b[^\n]{{0,30}}\b{WORK_CONTEXT}\b|\b{WORK_CONTEXT}\b[^\n]{{0,30}}\bin\s+progress\b",
-        r"\bcurrently\s+being\s+worked\s+on\b",
-        r"\bsomeone\s+is\s+working\s+on\s+this\b",
-        r"\bwinner\s+(?:has\s+been\s+)?selected\b",
-        r"\bsubmission\s+period\s+(?:has\s+)?ended\b",
-        r"\bclaiming\s+(?:is\s+)?closed\b",
-        r"\bapplications?\s+(?:are\s+)?closed\b",
-        r"\bno\s+longer\s+(?:available|accepting)\b",
+        (r"\bnot\s+available\b", True),
+        (r"\bnot\s+accepting\s+(?:submissions|claims|applications|contributions)\b", False),
+        (r"\balready\s+claimed\b", False),
+        (r"\balready\s+assigned\b", True),
+        (r"\bcurrently\s+assigned\b", True),
+        (r"\bbount(?:y|ies)\s+(?:is\s+)?reserved\b", False),
+        (r"\breserved\s+for\s+@?[a-z0-9_-]+", True),
+        (r"\bwork\s+in\s+progress\b", False),
+        (r"\bin\s+progress\b", True),
+        (r"\bcurrently\s+being\s+worked\s+on\b", False),
+        (r"\bsomeone\s+is\s+working\s+on\s+this\b", False),
+        (r"\bwinner\s+(?:has\s+been\s+)?selected\b", True),
+        (r"\bsubmission\s+period\s+(?:has\s+)?ended\b", False),
+        (r"\bclaiming\s+(?:is\s+)?closed\b", False),
+        (r"\bapplications?\s+(?:are\s+)?closed\b", True),
+        (r"\bno\s+longer\s+(?:available|accepting)\b", True),
     )
 ]
 
 _AVAILABLE_RES = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
-        r"work\s+state[\s*:`\"']{0,8}(?:available|open|unclaimed)\b",
-        r"\bavailable\s+to\s+work\s+on\b",
-        r"\bavailable\s+bount(?:y|ies)\b",
-        r"\bbount(?:y|ies)\s+(?:is|are)\s+available\b",
-        r"\bopen\s+for\s+claims?\b",
-        r"\bopen\s+for\s+contributors?\b",
-        r"\bopen\s+for\s+submissions?\b",
-        r"\bunclaimed\b",
-        r"\bclaim\s+this\s+bount(?:y|ies)\b",
-        r"\blooking\s+for\s+(?:a\s+)?contributors?\b",
-        r"\bup\s+for\s+grabs\b",
+    (re.compile(p, re.IGNORECASE), ctx)
+    for p, ctx in (
+        (r"work\s+state[\s*:`\"']{0,8}(?:available|open|unclaimed)\b", False),
+        (r"\bavailable\s+to\s+work\s+on\b", False),
+        (r"\bavailable\s+bount(?:y|ies)\b", False),
+        (r"\bbount(?:y|ies)\s+(?:is|are)\s+available\b", False),
+        (r"\bopen\s+for\s+claims?\b", False),
+        (r"\bopen\s+for\s+contributors?\b", False),
+        (r"\bopen\s+for\s+submissions?\b", False),
+        (r"\bunclaimed\b", False),
+        (r"\bclaim\s+this\s+bount(?:y|ies)\b", False),
+        (r"\blooking\s+for\s+(?:a\s+)?contributors?\b", False),
+        (r"\bup\s+for\s+grabs\b", False),
+        (r"\bstill\s+open\s+to\s+contributors?\b", False),
     )
 ]
 
 # Strong (but supporting-only) labels.
 _UNAVAILABLE_LABELS = frozenset({"claimed", "assigned", "in progress", "work in progress",
                                  "reserved", "taken", "in-progress"})
-_AVAILABLE_LABELS = frozenset({"bounty", "help wanted", "available", "up for grabs",
-                               "good first issue"})
+# Phase 7 recovery needs TWO independent labels: an opportunity label AND an
+# openness label (never a single bounty label).
+_BOUNTY_LABELS = frozenset({"bounty", "bounties", "reward", "paid"})
+_OPENNESS_LABELS = frozenset({"help wanted", "up for grabs", "good first issue", "available"})
+
+_STRUCTURED_FIELD_RE = re.compile(
+    r"(?:(?:current|curr)[_\s]+)?(work|competition|claim|solver|bounty)[_\s]*(?:state|status)"
+    r"[\s*:`\"'=—–-]{0,10}([a-z_ -]{2,24})",
+    re.IGNORECASE,
+)
+_STRUCTURED_UNAVAILABLE = frozenset({"unavailable", "closed", "taken", "claimed", "reserved",
+                                     "exclusive_claim", "in_progress", "wip", "solved"})
+_STRUCTURED_AVAILABLE = frozenset({"available", "open", "unclaimed", "claimable", "open_for_claims"})
 
 
-def _issue_texts(candidate: Candidate) -> List[tuple]:
-    """(text, authorized) pairs from the issue body and its full comments.
+def parse_structured_claimability_state(text: str) -> tuple:
+    """Parse structured claimability fields, tolerating markdown variations.
 
-    The body's authority follows the issue author's association; each comment
-    carries its own association.
+    Handles (observed live): "Current work state: unavailable",
+    "**  Current work state:** `unavailable`", "work_state = available",
+    "Work State — claimed". Returns (ClaimabilityStatus|None, matched claim).
     """
-    association = (candidate.issue_author_association or "").strip().upper()
-    body_authorized = association in AUTHORIZED_ISSUE_ASSOCIATIONS or any(
-        e.source_kind == "issue_body" and is_authorized_issue_evidence(e)
-        for e in candidate.evidences
-    )
-    pairs = [(candidate.body_content or "", body_authorized)]
+    if not text:
+        return None, ""
+    for match in _STRUCTURED_FIELD_RE.finditer(text):
+        raw = match.group(2).strip().strip("`*_ ").lower().replace(" ", "_").replace("-", "_")
+        if raw in _STRUCTURED_UNAVAILABLE:
+            return ClaimabilityStatus.UNAVAILABLE, match.group(0).strip()[:160]
+        if raw in _STRUCTURED_AVAILABLE:
+            return ClaimabilityStatus.CLAIMABLE, match.group(0).strip()[:160]
+    return None, ""
+
+
+def _line_is_work_context(line: str) -> bool:
+    return bool(re.search(WORK_CONTEXT, line or "", re.IGNORECASE)) or "@" in (line or "")
+
+
+def _match_in_text(text: str, table: List[tuple]) -> Optional[str]:
+    """First line-local match; context-flagged patterns need a work-context line."""
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for pattern, needs_context in table:
+            if pattern.search(line):
+                if needs_context and not _line_is_work_context(line):
+                    continue
+                return line[:200]
+    return None
+
+
+def _signal_authority(actor, association) -> EvidenceStrength:
+    if is_trusted_bounty_bot(actor):
+        return EvidenceStrength.AUTHORIZED
+    if (association or "").strip().upper() in AUTHORIZED_ISSUE_ASSOCIATIONS:
+        return EvidenceStrength.AUTHORIZED
+    return EvidenceStrength.WEAK
+
+
+def extract_claimability_signals(candidate: Candidate) -> List[ClaimabilitySignal]:
+    """Phase 7: all claimability signals from body + comments, with authority/time.
+
+    Sources: issue body (full text, timestamped by issue updatedAt) and each
+    retained comment (timestamped by last edit else creation). Labels/assignees
+    are structural factors handled by the resolver, not textual signals.
+    """
+    signals: List[ClaimabilitySignal] = []
+
+    def add(text, source_kind, actor, association, timestamp, source_url):
+        if not text or not text.strip():
+            return
+        status, claim = parse_structured_claimability_state(text)
+        if status is None:
+            claim = _match_in_text(text, _UNAVAILABLE_RES)
+            if claim:
+                status = ClaimabilityStatus.UNAVAILABLE
+            else:
+                claim = _match_in_text(text, _AVAILABLE_RES)
+                if claim:
+                    status = ClaimabilityStatus.CLAIMABLE
+        if status is None:
+            return
+        signals.append(ClaimabilitySignal(
+            status=status,
+            authority=_signal_authority(actor, association),
+            source_kind=source_kind,
+            source_url=source_url or "",
+            actor=actor or "",
+            actor_association=association or "",
+            timestamp=timestamp or "",
+            extracted_claim=claim or "",
+        ))
+
+    body_text = candidate.issue_body_full or candidate.body_content or ""
+    add(body_text, "issue_body", None, candidate.issue_author_association,
+        candidate.issue_updated_at, candidate.issue_url)
     for c in candidate.issue_comments:
-        pairs.append((c.body or "", is_authorized_issue_evidence(Evidence(
-            evidence_type=EvidenceType.NEGATIVE_POLICY.value,
-            source_kind="issue_comment", extracted_claim="",
-            actor=c.author, actor_association=c.author_association,
-        ))))
-    return pairs
+        add(c.body, "issue_comment", c.author, c.author_association,
+            c.effective_at or c.created_at, c.url)
+    return signals
 
 
-def evaluate_issue_claimability(candidate: Candidate) -> tuple:
-    """Phase 6: deterministic (ClaimabilityStatus, reason) for an issue.
+def resolve_current_claimability(
+    signals: List[ClaimabilitySignal], candidate: Candidate,
+) -> tuple:
+    """Phase 7: deterministic current-state resolution.
 
-    Precedence (fail-cautious):
-      1. GitHub state CLOSED                       -> UNAVAILABLE
-      2. authorized UNAVAILABLE language           -> UNAVAILABLE
-      3. authorized AVAILABLE language             -> CLAIMABLE (unauthorized
-         claims cannot veto it)
-      4. unauthorized UNAVAILABLE language only    -> CONFLICTED
-      5. strong unavailable label                  -> CONFLICTED (supporting only)
-      6. one or more assignees, no signals         -> CONFLICTED (assignment may
-         mean ownership, triage or active work)
-      7. nothing                                   -> UNKNOWN
+    Precedence:
+      1. GitHub CLOSED                                   -> UNAVAILABLE (absolute)
+      2. latest AUTHORITATIVE textual signal wins
+         - equal timestamps with conflicting states      -> CONFLICTED
+      3. unauthorized unavailable claim (unresolved)      -> CONFLICTED
+      4. unavailable label / assignee ambiguity           -> CONFLICTED
+      5. multi-signal recovery rule (documented below)    -> CLAIMABLE
+      6. otherwise                                        -> UNKNOWN
     """
     if (candidate.issue_state or "OPEN").strip().upper() == "CLOSED":
         return ClaimabilityStatus.UNAVAILABLE, "GitHub issue state is CLOSED"
 
-    auth_unavailable, unauth_unavailable = [], []
-    auth_available = []
-    for text, authorized in _issue_texts(candidate):
-        if not text:
-            continue
-        for pattern in _UNAVAILABLE_RES:
-            if pattern.search(text):
-                (auth_unavailable if authorized else unauth_unavailable).append(
-                    _first_match_line(text, pattern))
-                break
-        for pattern in _AVAILABLE_RES:
-            if pattern.search(text):
-                if authorized:
-                    auth_available.append(_first_match_line(text, pattern))
-                break
+    authoritative = [s for s in signals if s.is_authoritative]
+    unauthorized = [s for s in signals if not s.is_authoritative]
 
-    if auth_unavailable:
-        return ClaimabilityStatus.UNAVAILABLE, f"Authoritative unavailable state: {auth_unavailable[0][:120]}"
-    if auth_available:
-        reason = f"Authoritative available state: {auth_available[0][:120]}"
-        if unauth_unavailable:
-            reason += f" (unauthorized claim ignored: {unauth_unavailable[0][:60]})"
-        return ClaimabilityStatus.CLAIMABLE, reason
-    if unauth_unavailable:
-        return ClaimabilityStatus.CONFLICTED, (
-            f"Unauthorized comment claims unavailability: {unauth_unavailable[0][:120]}")
+    if authoritative:
+        latest_ts = max(s.timestamp or "" for s in authoritative)
+        latest = [s for s in authoritative if (s.timestamp or "") == latest_ts]
+        statuses = {s.status for s in latest}
+        who = latest[0]
+        label = f"{who.actor or 'issue author'} ({who.actor_association or 'OWNER'}) {who.source_kind}"
+        stamp = f" at {latest_ts}" if latest_ts else " (no timestamp)"
+        if len(statuses) > 1:
+            return ClaimabilityStatus.CONFLICTED, (
+                f"conflicting authoritative claimability signals{stamp}: "
+                f"{sorted(s.status.value for s in latest)}")
+        if who.status == ClaimabilityStatus.UNAVAILABLE:
+            return ClaimabilityStatus.UNAVAILABLE, (
+                f"latest authoritative {label}{stamp}: {who.extracted_claim}")
+        return ClaimabilityStatus.CLAIMABLE, (
+            f"latest authoritative {label}{stamp}: {who.extracted_claim}")
 
     labels = {(lb or "").strip().lower() for lb in candidate.issue_labels}
+
+    if any(s.status == ClaimabilityStatus.UNAVAILABLE for s in unauthorized):
+        claim = next(s.extracted_claim for s in unauthorized
+                     if s.status == ClaimabilityStatus.UNAVAILABLE)
+        return ClaimabilityStatus.CONFLICTED, (
+            f"unauthorized comment claims unavailability: {claim} "
+            f"(no later authoritative state resolves it)")
+
     if labels & _UNAVAILABLE_LABELS:
         return ClaimabilityStatus.CONFLICTED, (
-            f"Unavailable-looking label present: {sorted(labels & _UNAVAILABLE_LABELS)}")
-    if labels & _AVAILABLE_LABELS:
-        return ClaimabilityStatus.CONFLICTED, (
-            f"Available-looking label only (supporting): {sorted(labels & _AVAILABLE_LABELS)}")
+            f"unavailable-looking label present: {sorted(labels & _UNAVAILABLE_LABELS)}")
 
     if candidate.issue_assignees:
         return ClaimabilityStatus.CONFLICTED, (
             f"Issue is assigned ({', '.join(candidate.issue_assignees[:3])}); "
             f"ownership/active work unclear")
 
+    # Safe recall recovery: two INDEPENDENT label families, still unassigned/open.
+    recovery_labels = sorted((labels & _BOUNTY_LABELS) | (labels & _OPENNESS_LABELS))
+    if (labels & _BOUNTY_LABELS) and (labels & _OPENNESS_LABELS):
+        return ClaimabilityStatus.CLAIMABLE, (
+            f"OPEN + unassigned + labels{sorted(labels)} + no negative state "
+            f"(recovery via independent labels {recovery_labels})")
+
     return ClaimabilityStatus.UNKNOWN, "No deterministic claimability signal"
+
+
+def evaluate_issue_claimability(candidate: Candidate) -> tuple:
+    """Phase 6/7: canonical (ClaimabilityStatus, reason).
+
+    Thin composition: extract signals (regex) -> resolve current state (precedence
+    and time). Payment is a separate domain and is never touched here.
+    """
+    return resolve_current_claimability(extract_claimability_signals(candidate), candidate)
 
 
 def has_explicit_negative_issue_evidence(candidate: Candidate) -> bool:
@@ -442,6 +536,7 @@ def _result(
     deep_review: bool,
     claimability: ClaimabilityStatus = ClaimabilityStatus.UNKNOWN,
     claim_reason: str = "",
+    payment_verified: bool = False,
 ) -> VerificationResult:
     texts = [candidate.body_content] + [e.extracted_claim for e in candidate.evidences]
     return VerificationResult(
@@ -462,6 +557,7 @@ def _result(
         requires_deep_review=deep_review,
         claimability_status=claimability.value,
         claimability_reason=claim_reason,
+        payment_verified=payment_verified,
     )
 
 
@@ -523,26 +619,34 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
     if candidate.candidate_kind != CandidateKind.ISSUE:
         raise ValueError(f"Expected CandidateKind.ISSUE, got {candidate.candidate_kind}")
 
+    # Phase 7: payment and claimability are independent domains. Payment is
+    # evaluated first so the funnel's payment_verified population is honest even
+    # when an issue is ruled unavailable. Claimability still owns the final sink.
+    status, opp_stripped, deep_review, reason, score = verify_paid_issue_payment(candidate)
+    payment_ok = status == VERIFICATION_VERIFIED
     claimability, claim_reason = evaluate_issue_claimability(candidate)
 
     if claimability == ClaimabilityStatus.UNAVAILABLE:
         return _result(candidate, VERIFICATION_NONE, [], 1,
                         f"Not claimable: {claim_reason}", False,
-                        claimability=claimability, claim_reason=claim_reason)
+                        claimability=claimability, claim_reason=claim_reason,
+                        payment_verified=payment_ok)
 
-    status, opp_stripped, deep_review, reason, score = verify_paid_issue_payment(candidate)
     if status != VERIFICATION_VERIFIED:
         return _result(candidate, status, opp_stripped, score, reason, deep_review,
-                       claimability=claimability, claim_reason=claim_reason)
+                       claimability=claimability, claim_reason=claim_reason,
+                       payment_verified=payment_ok)
 
     if claimability == ClaimabilityStatus.CLAIMABLE:
         opp = opp_stripped + ([OpportunityType.ISSUE_BOUNTY]
                               if OpportunityType.ISSUE_BOUNTY not in opp_stripped else [])
         return _result(candidate, VERIFICATION_VERIFIED, opp, score,
                        f"{reason} | Claimable: {claim_reason}", False,
-                       claimability=claimability, claim_reason=claim_reason)
+                       claimability=claimability, claim_reason=claim_reason,
+                       payment_verified=payment_ok)
 
     # CONFLICTED or UNKNOWN: payment is proven but work availability is not.
     return _result(candidate, VERIFICATION_SUSPECTED, opp_stripped, score,
                    f"Payment verified but claimability is {claimability.value}: {claim_reason}",
-                   True, claimability=claimability, claim_reason=claim_reason)
+                   True, claimability=claimability, claim_reason=claim_reason,
+                   payment_verified=payment_ok)

@@ -474,6 +474,20 @@ class CandidateUnion:
         language = c1.language or c2.language
         funding_data = c1.funding_data or c2.funding_data
 
+        # Phase 6/7: issue verification inputs (claimability + authority) must
+        # survive the merge — production sees one issue via many query variants.
+        issue_body_full = (c1.issue_body_full
+                           if len(c1.issue_body_full) >= len(c2.issue_body_full) else c2.issue_body_full)
+        issue_comments = list(c1.issue_comments)
+        known_comments = {(cm.url or cm.body[:80]) for cm in issue_comments}
+        for cm in c2.issue_comments:
+            key = cm.url or cm.body[:80]
+            if key not in known_comments:
+                known_comments.add(key)
+                issue_comments.append(cm)
+        issue_assignees = list(dict.fromkeys(c1.issue_assignees + c2.issue_assignees))
+        issue_labels = list(dict.fromkeys(c1.issue_labels + c2.issue_labels))
+
         return Candidate(
             candidate_id=c1.candidate_id or c2.candidate_id,
             candidate_kind=c1.candidate_kind,
@@ -483,6 +497,12 @@ class CandidateUnion:
             issue_node_id=issue_node_id,
             issue_number=issue_num,
             issue_state=issue_state,
+            issue_updated_at=select_newest_iso_timestamp(c1.issue_updated_at, c2.issue_updated_at),
+            issue_body_full=issue_body_full,
+            issue_author_association=c1.issue_author_association or c2.issue_author_association,
+            issue_assignees=issue_assignees,
+            issue_labels=issue_labels,
+            issue_comments=issue_comments,
             issue_title=issue_title,
             issue_url=issue_url,
             language=language,
@@ -667,9 +687,23 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         body, source_kind="issue_body", source_url=url or None,
         actor=author, actor_association=assoc, timestamp=created,
     ))
-    for c in ((node.get("comments") or {}).get("nodes") or []):
-        if not isinstance(c, dict):
-            continue
+
+    # Phase 7: bounded dual window (earliest + latest), deduped by url/body.
+    # Payment proof may live in an early comment; claimability needs the latest.
+    comment_nodes: List[Dict[str, Any]] = []
+    seen_comments = set()
+    for key in ("firstComments", "latestComments", "comments"):
+        for c in ((node.get(key) or {}).get("nodes") or []):
+            if not isinstance(c, dict):
+                continue
+            ckey = c.get("url") or (c.get("createdAt"), (c.get("body") or "")[:80])
+            if ckey in seen_comments:
+                continue
+            seen_comments.add(ckey)
+            comment_nodes.append(c)
+
+    issue_comments = []
+    for c in comment_nodes:
         cbody = c.get("body") or ""
         if not cbody.strip():
             continue
@@ -679,6 +713,14 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
             actor_association=c.get("authorAssociation"),
             timestamp=c.get("createdAt"),
         ))
+        issue_comments.append(IssueComment(
+            body=cbody,
+            author=(c.get("author") or {}).get("login"),
+            author_association=c.get("authorAssociation"),
+            url=c.get("url"),
+            created_at=c.get("createdAt"),
+            effective_at=c.get("lastEditedAt") or c.get("createdAt"),
+        ))
 
     title_hit = bool(title and ("bounty" in title.lower() or "reward" in title.lower()))
     label_names = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
@@ -687,21 +729,6 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         (a or {}).get("login") for a in ((node.get("assignees") or {}).get("nodes") or [])
         if isinstance(a, dict) and (a or {}).get("login")
     ]
-    issue_comments = []
-    for c in ((node.get("comments") or {}).get("nodes") or []):
-        if not isinstance(c, dict):
-            continue
-        cbody = c.get("body") or ""
-        if not cbody.strip():
-            continue
-        issue_comments.append(IssueComment(
-            body=cbody,
-            author=(c.get("author") or {}).get("login"),
-            author_association=c.get("authorAssociation"),
-            url=c.get("url"),
-            created_at=c.get("createdAt"),
-        ))
-
     now_str = datetime.now(timezone.utc).isoformat()
     cand = Candidate(
         candidate_id=f"ISSUE_{number}" if number else f"ISSUE_{issue_id or 'unknown'}",
@@ -712,6 +739,8 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         issue_node_id=issue_id,
         issue_number=number,
         issue_state=state,
+        issue_updated_at=updated,
+        issue_body_full=body,
         issue_author_association=assoc,
         issue_assignees=assignees,
         issue_labels=label_names,

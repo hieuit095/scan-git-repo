@@ -795,6 +795,26 @@ class DiscoveryProvenance(BaseModel):
     source_ref: Optional[str] = Field(default=None, description="External or batch identifier if present")
 
 
+class ClaimabilitySignal(BaseModel):
+    """Phase 7: one piece of claimability state with its authority and time.
+
+    Deliberately NOT an EvidenceType: payment proof and work availability are
+    separate domains. Claimability never contributes to paid evidence.
+    """
+    status: ClaimabilityStatus
+    authority: EvidenceStrength = EvidenceStrength.WEAK
+    source_kind: str = ""
+    source_url: str = ""
+    actor: str = ""
+    actor_association: str = ""
+    timestamp: str = ""
+    extracted_claim: str = ""
+
+    @property
+    def is_authoritative(self) -> bool:
+        return self.authority in (EvidenceStrength.AUTHORIZED, EvidenceStrength.PLATFORM_CONFIRMED)
+
+
 class IssueComment(BaseModel):
     """Phase 6: full issue comment text plus its author authority.
 
@@ -806,6 +826,8 @@ class IssueComment(BaseModel):
     author_association: Optional[str] = None
     url: Optional[str] = None
     created_at: Optional[str] = None
+    # Effective time of the comment text (last edit if the platform provides it).
+    effective_at: Optional[str] = None
 
 
 class ActivityMetrics(BaseModel):
@@ -860,6 +882,10 @@ class Candidate(BaseModel):
     issue_title: Optional[str] = None
     issue_url: Optional[str] = None
     issue_state: Optional[str] = Field(default=None, description="GitHub issue state: OPEN or CLOSED")
+    issue_updated_at: Optional[str] = Field(
+        default=None, description="Phase 7: issue updatedAt — best available timestamp for the body")
+    issue_body_full: str = Field(
+        default="", description="Phase 7: full (untruncated) issue body, verification input only")
     issue_author_association: Optional[str] = Field(
         default=None, description="Phase 6: issue author's GitHub association (body authority)")
     issue_assignees: List[str] = Field(
@@ -1380,6 +1406,8 @@ class TrackOutcome(BaseModel):
     # Phase 6: claimability is a separate dimension from payment proof.
     claimability_status: ClaimabilityStatus = ClaimabilityStatus.UNKNOWN
     claimability_reason: str = ""
+    # Phase 7: payment state recorded independently so the claimability funnel is exact.
+    payment_verified: bool = False
 
 
 def _known(value: str) -> int:
@@ -1755,6 +1783,8 @@ class VerificationResult(BaseModel):
     # Phase 6: claimability is reported separately from payment verification.
     claimability_status: str = ClaimabilityStatus.UNKNOWN.value
     claimability_reason: str = ""
+    # Phase 7: payment-verification flag, independent of claimability.
+    payment_verified: bool = False
 
     @property
     def is_confirmed_paid(self) -> bool:

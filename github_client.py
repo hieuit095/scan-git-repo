@@ -151,12 +151,25 @@ query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
         }
         labels(first: 10) { nodes { name } }
         assignees(first: 10) { nodes { login } }
-        comments(first: 20) {
+        # Phase 7: bounded dual window — earliest comments for payment proof
+        # (e.g. an early /bounty command), latest comments for CURRENT claimability.
+        firstComments: comments(first: 10) {
           nodes {
             author { login }
             authorAssociation
             body
             createdAt
+            lastEditedAt
+            url
+          }
+        }
+        latestComments: comments(last: 20) {
+          nodes {
+            author { login }
+            authorAssociation
+            body
+            createdAt
+            lastEditedAt
             url
           }
         }

@@ -740,6 +740,14 @@ class Scanner:
                     m["discovered_dominant_repo_share"],
                 )
                 logger.info(
+                    "[CLAIMABILITY] paid_issue funnel: payment_verified=%d claimable=%d "
+                    "unavailable=%d conflicted=%d unknown=%d qualified=%d "
+                    "(claimable/payment_verified=%.3f qualified/payment_verified=%.3f)",
+                    m["payment_verified"], m["claimable"], m["unavailable"],
+                    m["conflicted"], m["unknown"], m["qualified"],
+                    m["claimable_per_payment_verified"], m["qualified_per_payment_verified"],
+                )
+                logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
                     "max_verified_from_single_repo=%d verified_dominant_repo_share=%.3f "
                     "qualified=%d qualified_unique_repos=%d",
@@ -1004,6 +1012,35 @@ class Scanner:
                 entry_metrics["qualified_dominant_repo_share"] = (
                     round(qtop[0][1] / sum(qualified_repos.values()), 3)
                     if qtop and sum(qualified_repos.values()) else 0.0)
+
+                # Phase 7: claimability funnel over unique targets.
+                funnel = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    if entry is None:
+                        continue
+                    outcome = entry.track_outcomes.get(track)
+                    if outcome is None:
+                        continue
+                    if outcome.payment_verified:
+                        funnel["payment_verified"] += 1
+                    else:
+                        continue
+                    claim = outcome.claimability_status
+                    claim_value = claim.value if hasattr(claim, "value") else str(claim)
+                    if claim_value in ("claimable", "unavailable", "conflicted", "unknown"):
+                        funnel[claim_value] += 1
+                    if is_qualifying_money_outcome(outcome):
+                        funnel["qualified"] += 1
+                pay = funnel["payment_verified"]
+                for key in ("payment_verified", "claimable", "unavailable", "conflicted",
+                            "unknown", "qualified"):
+                    entry_metrics[key] = funnel[key]
+                # Counts/ratios below are scoped to the payment-verified population.
+                entry_metrics["claimable_per_payment_verified"] = (
+                    round(funnel["claimable"] / pay, 3) if pay else 0.0)
+                entry_metrics["qualified_per_payment_verified"] = (
+                    round(funnel["qualified"] / pay, 3) if pay else 0.0)
             metrics[track] = entry_metrics
         return metrics
 
@@ -1345,6 +1382,7 @@ class Scanner:
             roi_summary=result.roi_summary,
             claimability_status=result.claimability_status,
             claimability_reason=result.claimability_reason,
+            payment_verified=result.payment_verified,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 
