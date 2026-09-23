@@ -1208,6 +1208,244 @@ def test_P6_semantic_metrics_present():
         check(f"P6 metric {key}", key in m)
 
 
+# ── Phase 11.3: Value-gated semantic routing tests ───────────────────────────
+
+def test_113_routing_matrix():
+    """Phase 11.3 §5: explicit test of the 10-case routing matrix."""
+    # 1. false, UNKNOWN, FRESH -> NO
+    c1 = cand(issue_node(title="Fix bug", created=iso(10)))
+    d1 = verify_paid_issue_candidate(c1)
+    check("113 matrix 1 false/unknown/fresh", not d1.payment_verified and d1.claimability_status == "unknown")
+    check("113 matrix 1 NO", should_run_semantic_review(c1, d1) is False)
+
+    # 2. false, CONFLICTED, STALE -> NO
+    c2 = cand(issue_node(title="Fix bug", created=iso(700), labels=["help wanted"], assignees=["dev"]))
+    d2 = verify_paid_issue_candidate(c2)
+    check("113 matrix 2 false/conflicted/stale", not d2.payment_verified and d2.claimability_status == "conflicted" and d2.freshness_status.value == "stale")
+    check("113 matrix 2 NO", should_run_semantic_review(c2, d2) is False)
+
+    # 3. false, CLAIMABLE, FRESH -> NO
+    c3 = cand(issue_node(title="Fix bug", created=iso(10), labels=list(LIVE)))
+    d3 = verify_paid_issue_candidate(c3)
+    check("113 matrix 3 false/claimable/fresh", not d3.payment_verified and d3.claimability_status == "claimable")
+    check("113 matrix 3 NO", should_run_semantic_review(c3, d3) is False)
+
+    # 4. true, UNKNOWN, FRESH -> YES
+    c4 = cand(issue_node(title="$500 bounty", created=iso(10)))
+    d4 = verify_paid_issue_candidate(c4)
+    check("113 matrix 4 true/unknown/fresh", d4.payment_verified and d4.claimability_status == "unknown" and d4.freshness_status.value == "fresh")
+    check("113 matrix 4 YES", should_run_semantic_review(c4, d4) is True)
+
+    # 5. true, CONFLICTED, FRESH -> YES
+    c5 = cand(issue_node(title="$500 bounty", created=iso(10), labels=["help wanted"], assignees=["dev"]))
+    d5 = verify_paid_issue_candidate(c5)
+    check("113 matrix 5 true/conflicted/fresh", d5.payment_verified and d5.claimability_status == "conflicted" and d5.freshness_status.value == "fresh")
+    check("113 matrix 5 YES", should_run_semantic_review(c5, d5) is True)
+
+    # 6. true, CLAIMABLE, STALE -> YES
+    c6 = cand(issue_node(title="$500 bounty", created=iso(700), labels=list(LIVE)))
+    d6 = verify_paid_issue_candidate(c6)
+    check("113 matrix 6 true/claimable/stale", d6.payment_verified and d6.claimability_status == "claimable" and d6.freshness_status.value == "stale")
+    check("113 matrix 6 YES", should_run_semantic_review(c6, d6) is True)
+
+    # 7. true, CLAIMABLE, UNKNOWN -> YES
+    d7 = d6.model_copy(update={"freshness_status": FreshnessStatus.UNKNOWN, "verification_status": VERIFICATION_VERIFIED})
+    check("113 matrix 7 true/claimable/unknown", d7.payment_verified and d7.claimability_status == "claimable" and d7.freshness_status.value == "unknown")
+    check("113 matrix 7 YES", should_run_semantic_review(c6, d7) is True)
+
+    # 8. true, CLAIMABLE, FRESH -> NO (already fully qualified)
+    c8 = cand(issue_node(title="$500 bounty", created=iso(10), labels=list(LIVE)))
+    d8 = verify_paid_issue_candidate(c8)
+    check("113 matrix 8 true/claimable/fresh", d8.payment_verified and d8.claimability_status == "claimable" and d8.freshness_status.value == "fresh")
+    check("113 matrix 8 NO", should_run_semantic_review(c8, d8) is False)
+
+    # 9. negative, any, any -> NO
+    c9 = cand(issue_node(title="Bug report", body="No bounty is offered for this issue"))
+    d9 = verify_paid_issue_candidate(c9)
+    check("113 matrix 9 negative", d9.payment_state == "negative")
+    check("113 matrix 9 NO", should_run_semantic_review(c9, d9) is False)
+
+    # 10. CLOSED, any, any -> NO
+    c10 = cand(issue_node(title="$500 bounty", state="CLOSED"))
+    d10 = verify_paid_issue_candidate(c10)
+    check("113 matrix 10 CLOSED", should_run_semantic_review(c10, d10) is False)
+
+
+def test_113_A_unpaid_unknown_no_call():
+    c = cand(issue_node(title="Regular issue", created=iso(5)))
+    det = verify_paid_issue_candidate(c)
+    check("113A unpaid", det.payment_verified is False)
+    check("113A unknown", det.claimability_status == "unknown")
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+    _, _, final, _ = apply(issue_node(title="Regular issue", created=iso(5)), rev)
+    check("113A no call made", len(calls) == 0)
+    check("113A router returns False", should_run_semantic_review(c, det) is False)
+
+
+def test_113_B_unpaid_conflicted_no_call():
+    node = issue_node(title="Fix formatting", labels=["help wanted"], assignees=["dev1"])
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113B unpaid", det.payment_verified is False)
+    check("113B conflicted", det.claimability_status == "conflicted")
+    check("113B router returns False", should_run_semantic_review(c, det) is False)
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+    _, _, _, _ = apply(node, rev)
+    check("113B no call made", len(calls) == 0)
+
+
+def test_113_C_unpaid_stale_no_call():
+    node = issue_node(title="Old documentation bug", created=iso(800))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113C unpaid", det.payment_verified is False)
+    check("113C stale", det.freshness_status.value == "stale")
+    check("113C router returns False", should_run_semantic_review(c, det) is False)
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+    _, _, _, _ = apply(node, rev)
+    check("113C no call made", len(calls) == 0)
+
+
+def test_113_D_paid_unknown_reviews():
+    node = issue_node(title="$500 bounty", created=iso(5))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113D paid verified", det.payment_verified is True)
+    check("113D unknown claimability", det.claimability_status == "unknown")
+    check("113D review required", should_run_semantic_review(c, det) is True)
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+    _, _, _, _ = apply(node, rev)
+    check("113D call was made", len(calls) == 1)
+
+
+def test_113_E_paid_stale_reviews():
+    node = issue_node(title="$500 bounty", created=iso(700), labels=list(LIVE))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113E paid verified", det.payment_verified is True)
+    check("113E stale freshness", det.freshness_status.value == "stale")
+    check("113E review required", should_run_semantic_review(c, det) is True)
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+    _, _, _, _ = apply(node, rev)
+    check("113E call was made", len(calls) == 1)
+
+
+def test_113_F_payment_negative_no_review():
+    node = issue_node(title="Issue title", body="No monetary reward or bounty offered")
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113F payment negative", det.payment_state == "negative")
+    check("113F router returns False", should_run_semantic_review(c, det) is False)
+
+
+def test_113_G_closed_no_review():
+    node = issue_node(title="$500 bounty", state="CLOSED")
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113G closed router returns False", should_run_semantic_review(c, det) is False)
+
+
+def test_113_H_cost_saving_fixture():
+    """Phase 11.3 §6 & §18H: 18 unpaid + 2 paid fixture -> provider called <= 2 times."""
+    nodes = []
+    # 18 unpaid ambiguous candidates
+    for i in range(18):
+        nodes.append(issue_node(title=f"Unpaid task {i}", body=f"Description {i}",
+                                num=1000 + i, node_id=f"I_UNPAID_{i}", created=iso(10)))
+    # 2 paid ambiguous candidates
+    nodes.append(issue_node(title="$500 bounty task A", body="Needs solution",
+                            num=2001, node_id="I_PAID_1", created=iso(10)))
+    nodes.append(issue_node(title="$250 bounty task B", body="Needs solution",
+                            num=2002, node_id="I_PAID_2", created=iso(700), labels=list(LIVE)))
+
+    check("113H total nodes 20", len(nodes) == 20)
+    calls = []
+    rev = reviewer(make_config(), jev=lambda t, q: calls.append(t) or jev_answers())
+
+    for n in nodes:
+        c = cand(n)
+        det = verify_paid_issue_candidate(c)
+        if should_run_semantic_review(c, det):
+            rev.review(c, det)
+
+    check("113H JEV calls exactly 2", len(calls) == 2)
+    check("113H calls <= 2", len(calls) <= 2)
+    check("113H only paid candidates called", all("$" in prompt for prompt in calls))
+
+
+def test_113_I_semantic_disabled_zero_calls():
+    """Phase 11.3 §18I: when semantic_review_enabled is False, zero calls occur."""
+    cfg = make_config(semantic_review_enabled=False)
+    calls = []
+    rev = SemanticReviewer(cfg, jev_call=lambda t, q: calls.append(t) or jev_answers())
+    node = issue_node(title="$500 bounty", created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113I enabled is False", rev.enabled is False)
+    if rev.enabled and should_run_semantic_review(c, det):
+        rev.review(c, det)
+    check("113I zero calls", len(calls) == 0)
+
+
+def test_113_J_cache_behavior_unchanged():
+    """Phase 11.3 §18J: cache behavior for remaining paid candidate unchanged."""
+    cfg = make_config()
+    calls = []
+    rev = reviewer(cfg, jev=lambda t, q: calls.append(t) or jev_answers())
+    node = issue_node(title="$500 bounty", created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("113J paid candidate eligible", should_run_semantic_review(c, det) is True)
+    rev.review(c, det)
+    rev.review(c, det)
+    check("113J one provider call", len(calls) == 1)
+    check("113J cache hit counted", rev.metrics["semantic_cache_hits"] == 1)
+    check("113J cache miss counted", rev.metrics["semantic_cache_misses"] == 1)
+
+
+def test_113_production_path_mixed_batch():
+    """Phase 11.3 §19: production scan with CandidateUnion -> deterministic -> router -> JEV -> sink.
+    Mixed batch: 2 unpaid ambiguous + 1 paid ambiguous + 1 paid stale.
+    """
+    node_unpaid_1 = issue_node(title="Unpaid ambiguous issue 1", body="Can someone take this?",
+                               num=3001, node_id="I_U_1", created=iso(5))
+    node_unpaid_2 = issue_node(title="Unpaid conflicted issue 2", labels=["help wanted"], assignees=["dev2"],
+                               num=3002, node_id="I_U_2", created=iso(5))
+    node_paid_ambiguous = issue_node(title="$300 bounty", comments=[cmt("Looking for someone to take this task", iso(2))],
+                                     num=3003, node_id="I_P_3", created=iso(5))
+    node_paid_stale = issue_node(title="$600 bounty", created=iso(700), labels=list(LIVE),
+                                 comments=[cmt("Bounty active and continued!", iso(2))],
+                                 num=3004, node_id="I_P_4")
+
+    nodes = [node_unpaid_1, node_unpaid_2, node_paid_ambiguous, node_paid_stale]
+
+    def jev_handler(text, questions):
+        if "3003" in text or "$300" in text:
+            cmt_url = node_paid_ambiguous["latestComments"]["nodes"][0]["url"]
+            return jev_grounded(f"comment:{cmt_url}", transition="claimability")
+        elif "3004" in text or "$600" in text:
+            cmt_url = node_paid_stale["latestComments"]["nodes"][0]["url"]
+            return jev_grounded(f"comment:{cmt_url}", transition="revival")
+        return jev_answers()
+
+    s, res, sink = scan("113_prod", nodes, jev=jev_handler)
+    m = res.track_metrics[TRACK_PAID_ISSUE]
+
+    check("113 prod exactly 2 JEV calls (unpaid skipped)", m.get("jev_calls", 0) == 2)
+    check("113 prod exactly 2 reviews", m.get("semantic_reviewed", 0) == 2)
+    check("113 prod exactly 2 qualified", len(res.qualified) == 2)
+    check("113 prod sink has 2 entries", len(sink) == 2)
+    sink_ids = {e.get("canonical_id") for e in sink}
+    check("113 prod paid ambiguous qualified", "github:issue:I_P_3" in sink_ids)
+    check("113 prod paid stale qualified", "github:issue:I_P_4" in sink_ids)
+    check("113 prod unpaid not in sink", "github:issue:I_U_1" not in sink_ids and "github:issue:I_U_2" not in sink_ids)
+
+
 if __name__ == "__main__":
     test_A_obvious_case_needs_no_semantic_review()
     test_B_semantic_promotes_claimability()
@@ -1263,4 +1501,16 @@ if __name__ == "__main__":
     test_112_cached_decision_revalidated_and_reconciles_same()
     test_112_llm_grounding_counts_separately()
     test_112_production_precision_chain()
+    test_113_routing_matrix()
+    test_113_A_unpaid_unknown_no_call()
+    test_113_B_unpaid_conflicted_no_call()
+    test_113_C_unpaid_stale_no_call()
+    test_113_D_paid_unknown_reviews()
+    test_113_E_paid_stale_reviews()
+    test_113_F_payment_negative_no_review()
+    test_113_G_closed_no_review()
+    test_113_H_cost_saving_fixture()
+    test_113_I_semantic_disabled_zero_calls()
+    test_113_J_cache_behavior_unchanged()
+    test_113_production_path_mixed_batch()
     print("ALL PHASE 11 SEMANTIC DECISION LAYER TESTS PASSED")

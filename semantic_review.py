@@ -319,7 +319,13 @@ def build_semantic_packet(
 # ── Routing (§8, §11) ─────────────────────────────────────────────────────────
 
 def should_run_semantic_review(candidate: Candidate, det: VerificationResult) -> bool:
-    """One centralized routing decision: only genuinely ambiguous issues."""
+    """One centralized routing decision: only genuinely ambiguous issues.
+
+    Phase 11.3: gated on verified payment. Semantic review runs ONLY when the
+    semantic result can materially affect the paid-issue production decision.
+    Since all allowed production transitions require det.payment_verified == True,
+    unpaid candidates cannot be reviewed.
+    """
     state = (candidate.issue_state or "OPEN").strip().upper()
     if state == "CLOSED":
         return False                                    # trivially decided
@@ -329,6 +335,9 @@ def should_run_semantic_review(candidate: Candidate, det: VerificationResult) ->
         return False                                    # trivially decided
     if det.verification_status == VERIFICATION_NONE:
         return False
+    if not det.payment_verified:
+        return False                                    # Phase 11.3: no payment verified -> no paid-issue semantic review
+
     # Already fully qualified -> JEV adds nothing.
     fresh = det.freshness_status
     fresh_value = fresh.value if hasattr(fresh, "value") else str(fresh)
@@ -340,10 +349,9 @@ def should_run_semantic_review(candidate: Candidate, det: VerificationResult) ->
     claim = det.claimability_status
     if claim in (ClaimabilityStatus.UNKNOWN.value, ClaimabilityStatus.CONFLICTED.value):
         return True                                     # claimability ambiguity
-    if det.payment_verified and fresh_value in (FreshnessStatus.UNKNOWN.value,
-                                               FreshnessStatus.STALE.value):
+    if fresh_value in (FreshnessStatus.UNKNOWN.value, FreshnessStatus.STALE.value):
         return True                                     # liveness ambiguity (stale/unknown)
-    if det.payment_verified and any(e.supports_paid_claim for e in candidate.evidences):
+    if any(e.supports_paid_claim for e in candidate.evidences):
         return True                                     # possible quoted/third-party context
     return False
 
