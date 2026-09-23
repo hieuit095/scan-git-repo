@@ -37,6 +37,8 @@ from models import (
     Candidate,
     ClaimabilityStatus,
     Evidence,
+    EvidenceStrength,
+    EvidenceType,
     FreshnessStatus,
     FreshnessStatus as _FS,
     PaymentSignal,
@@ -318,13 +320,39 @@ def build_semantic_packet(
 
 # ── Routing (§8, §11) ─────────────────────────────────────────────────────────
 
-def should_run_semantic_review(candidate: Candidate, det: VerificationResult) -> bool:
-    """One centralized routing decision: only genuinely ambiguous issues.
+def needs_payment_context_semantic_guard(candidate: Candidate, det: VerificationResult) -> bool:
+    """Phase 11.3.1 §6: protect qualified output precision.
 
-    Phase 11.3: gated on verified payment. Semantic review runs ONLY when the
-    semantic result can materially affect the paid-issue production decision.
-    Since all allowed production transitions require det.payment_verified == True,
-    unpaid candidates cannot be reviewed.
+    Returns True if winning payment evidence comes from free-text prose
+    (issue title, body, or comment) that semantic review could invalidate as
+    quoted or third-party context. Returns False for structurally unambiguous
+    first-party / platform-confirmed evidence (/bounty command, trusted platform bot).
+    """
+    win = det.winning_payment_evidence
+    if win is None:
+        return True                                     # uncertain -> prefer review to protect qualified sink
+
+    # Structurally unambiguous payment evidence is safe from quoted prose false positives
+    if win.evidence_type == EvidenceType.BOUNTY_COMMAND.value:
+        return False
+    if win.evidence_type == EvidenceType.PLATFORM_BOT_CONFIRMATION.value:
+        return False
+    if win.evidence_strength == EvidenceStrength.PLATFORM_CONFIRMED:
+        return False
+
+    # Free-text evidence (EXPLICIT_REWARD in issue_body, issue_title, issue_comment) needs guard
+    if win.evidence_type == EvidenceType.EXPLICIT_REWARD.value:
+        return True
+
+    return True                                         # default: prefer review for final output safety
+
+
+def should_run_semantic_review(candidate: Candidate, det: VerificationResult) -> bool:
+    """One centralized routing decision: only genuinely ambiguous issues or
+    qualified outputs whose payment context requires semantic precision verification.
+
+    Phase 11.3: value-gated on verified payment (unpaid candidates never reviewed).
+    Phase 11.3.1: qualified output precision guard against quoted/third-party payment context.
     """
     state = (candidate.issue_state or "OPEN").strip().upper()
     if state == "CLOSED":
@@ -338,21 +366,27 @@ def should_run_semantic_review(candidate: Candidate, det: VerificationResult) ->
     if not det.payment_verified:
         return False                                    # Phase 11.3: no payment verified -> no paid-issue semantic review
 
-    # Already fully qualified -> JEV adds nothing.
     fresh = det.freshness_status
     fresh_value = fresh.value if hasattr(fresh, "value") else str(fresh)
-    if (det.verification_status == VERIFICATION_VERIFIED
-            and det.claimability_status == ClaimabilityStatus.CLAIMABLE.value
-            and fresh_value in {s.value for s in QUALIFYING_FRESHNESS}):
-        return False
-
     claim = det.claimability_status
+
+    # Category A: Ambiguity reviews (claimability or freshness unresolved)
     if claim in (ClaimabilityStatus.UNKNOWN.value, ClaimabilityStatus.CONFLICTED.value):
         return True                                     # claimability ambiguity
     if fresh_value in (FreshnessStatus.UNKNOWN.value, FreshnessStatus.STALE.value):
         return True                                     # liveness ambiguity (stale/unknown)
-    if any(e.supports_paid_claim for e in candidate.evidences):
-        return True                                     # possible quoted/third-party context
+
+    # Category B: Final output precision guard for candidates about to become QUALIFIED.
+    # If the candidate appears fully qualified (VERIFIED + CLAIMABLE + FRESH/REVIVED),
+    # run semantic review only if payment evidence could be quoted or third-party context.
+    is_fully_qualified = (
+        det.verification_status == VERIFICATION_VERIFIED
+        and claim == ClaimabilityStatus.CLAIMABLE.value
+        and fresh_value in {s.value for s in QUALIFYING_FRESHNESS}
+    )
+    if is_fully_qualified:
+        return needs_payment_context_semantic_guard(candidate, det)
+
     return False
 
 

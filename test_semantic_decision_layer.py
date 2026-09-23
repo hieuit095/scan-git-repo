@@ -42,6 +42,7 @@ from semantic_review import (
     parse_llm_semantic_json,
     should_escalate_to_llm,
     should_run_semantic_review,
+    needs_payment_context_semantic_guard,
     validate_semantic_spans,
 )
 
@@ -138,7 +139,8 @@ def apply(node, rev, family="actionable_paid", config=None):
 # ── A. obvious case: JEV not required ────────────────────────────────────────
 
 def test_A_obvious_case_needs_no_semantic_review():
-    node = issue_node(title="$500 bounty", labels=list(LIVE))
+    # Structured /bounty command is unambiguous and needs no semantic review
+    node = issue_node(body="/bounty $500", labels=list(LIVE))
     c = cand(node)
     det = verify_paid_issue_candidate(c)
     check("A deterministically verified", det.verification_status == VERIFICATION_VERIFIED)
@@ -1253,11 +1255,15 @@ def test_113_routing_matrix():
     check("113 matrix 7 true/claimable/unknown", d7.payment_verified and d7.claimability_status == "claimable" and d7.freshness_status.value == "unknown")
     check("113 matrix 7 YES", should_run_semantic_review(c6, d7) is True)
 
-    # 8. true, CLAIMABLE, FRESH -> NO (already fully qualified)
-    c8 = cand(issue_node(title="$500 bounty", created=iso(10), labels=list(LIVE)))
+    # 8. true, CLAIMABLE, FRESH -> NO for structured command, YES for free-text prose
+    c8 = cand(issue_node(body="/bounty $500", created=iso(10), labels=list(LIVE)))
     d8 = verify_paid_issue_candidate(c8)
     check("113 matrix 8 true/claimable/fresh", d8.payment_verified and d8.claimability_status == "claimable" and d8.freshness_status.value == "fresh")
     check("113 matrix 8 NO", should_run_semantic_review(c8, d8) is False)
+
+    c8_free = cand(issue_node(title="$500 bounty", created=iso(10), labels=list(LIVE)))
+    d8_free = verify_paid_issue_candidate(c8_free)
+    check("113 matrix 8 free-text YES", should_run_semantic_review(c8_free, d8_free) is True)
 
     # 9. negative, any, any -> NO
     c9 = cand(issue_node(title="Bug report", body="No bounty is offered for this issue"))
@@ -1446,6 +1452,132 @@ def test_113_production_path_mixed_batch():
     check("113 prod unpaid not in sink", "github:issue:I_U_1" not in sink_ids and "github:issue:I_U_2" not in sink_ids)
 
 
+# ── Phase 11.3.1: Qualified output semantic precision guard tests ─────────────
+
+def test_1131_routing_outcomes_A_through_F():
+    """Phase 11.3.1 §9: mandatory verification of routing outcomes A through F."""
+    # A: unpaid + unknown -> NO JEV
+    cA = cand(issue_node(title="Regular bug", created=iso(10)))
+    dA = verify_paid_issue_candidate(cA)
+    check("1131 outcome A unpaid/unknown", dA.payment_verified is False and dA.claimability_status == "unknown")
+    check("1131 outcome A NO JEV", should_run_semantic_review(cA, dA) is False)
+
+    # B: paid + unknown claimability -> JEV
+    cB = cand(issue_node(title="$500 bounty", created=iso(10)))
+    dB = verify_paid_issue_candidate(cB)
+    check("1131 outcome B paid/unknown", dB.payment_verified is True and dB.claimability_status == "unknown")
+    check("1131 outcome B JEV", should_run_semantic_review(cB, dB) is True)
+
+    # C: paid + claimable + stale -> JEV
+    cC = cand(issue_node(title="$500 bounty", created=iso(700), labels=list(LIVE)))
+    dC = verify_paid_issue_candidate(cC)
+    check("1131 outcome C paid/claimable/stale", dC.payment_verified is True and dC.claimability_status == "claimable" and dC.freshness_status.value == "stale")
+    check("1131 outcome C JEV", should_run_semantic_review(cC, dC) is True)
+
+    # D: fully qualified + free-text issue body -> JEV precision guard
+    cD = cand(issue_node(title="Issue title", body="$500 reward for this fix", created=iso(10), labels=list(LIVE)))
+    dD = verify_paid_issue_candidate(cD)
+    check("1131 outcome D fully qualified body", dD.verification_status == VERIFICATION_VERIFIED and dD.claimability_status == "claimable" and dD.freshness_status.value == "fresh")
+    check("1131 outcome D body source kind", dD.winning_payment_evidence.source_kind == "issue_body")
+    check("1131 outcome D JEV precision guard", should_run_semantic_review(cD, dD) is True)
+
+    # E: fully qualified + ambiguous free-text comment -> JEV precision guard
+    cE = cand(issue_node(title="Plain title", created=iso(10), labels=list(LIVE),
+                         comments=[cmt("$500 bounty for this task", iso(5), assoc="OWNER")]))
+    dE = verify_paid_issue_candidate(cE)
+    check("1131 outcome E fully qualified comment", dE.verification_status == VERIFICATION_VERIFIED and dE.claimability_status == "claimable")
+    check("1131 outcome E comment source kind", dE.winning_payment_evidence.source_kind == "issue_comment")
+    check("1131 outcome E JEV precision guard", should_run_semantic_review(cE, dE) is True)
+
+    # F: fully qualified + trusted structured bot/platform command -> NO JEV
+    cF = cand(issue_node(title="Plain title", body="/bounty $500", created=iso(10), labels=list(LIVE)))
+    dF = verify_paid_issue_candidate(cF)
+    check("1131 outcome F fully qualified structured", dF.verification_status == VERIFICATION_VERIFIED and dF.claimability_status == "claimable")
+    check("1131 outcome F bounty command type", dF.payment_evidence_type == "bounty_command")
+    check("1131 outcome F NO JEV", should_run_semantic_review(cF, dF) is False)
+
+
+def test_1131_production_regression_case():
+    """Phase 11.3.1 §10: confirm pre-fix bypass is resolved on adversarial quoted reward."""
+    quote = ('Quoting the original upstream issue: "Reward $500 for this fix" '
+             '— that sentence belongs to the other project, not to this issue.')
+    node = issue_node(body=quote, labels=list(LIVE), created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("1131 regression deterministically paid", det.payment_verified is True)
+    check("1131 regression claimable", det.claimability_status == "claimable")
+    check("1131 regression fresh", det.freshness_status.value == "fresh")
+    check("1131 regression fully qualified pre-semantic", det.verification_status == VERIFICATION_VERIFIED)
+    check("1131 regression routes to JEV (was False pre-fix)", should_run_semantic_review(c, det) is True)
+
+
+def test_1131_production_path_false_positive_suppression():
+    """Phase 11.3.1 §11: end-to-end production path test proving quoted reward cannot reach sink.
+    Drive: GitHub-shaped node -> discovery -> CandidateUnion -> deterministic paid verifier ->
+    should_run_semantic_review -> JEV fake using REAL noul + choice shape -> source validation ->
+    third-party suppression -> TrackOutcome -> money gate -> sink.
+    """
+    quote = ('Quoting the original upstream issue: "Reward $500 for this fix" '
+             '— that sentence belongs to the other project, not to this issue.')
+    node = issue_node(body=quote, labels=list(LIVE), num=9901, node_id="I_NODE_9901", created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("1131 prod fp initial candidate verified", det.payment_verified is True)
+    check("1131 prod fp router sends to JEV", should_run_semantic_review(c, det) is True)
+
+    jev = lambda t, q: jev_grounded(
+        "winning_payment_evidence", transition="third_party_context",
+        third_party_or_quoted_context=0.97)
+    s, res, sink = scan("1131_fp", [node], jev=jev)
+    check("1131 prod fp final not qualified", len(res.qualified) == 0)
+    check("1131 prod fp sink empty", sink == [])
+    entry = s._canonical_entries.get("github:issue:I_NODE_9901")
+    if entry:
+        out = entry.track_outcomes.get(TRACK_PAID_ISSUE)
+        check("1131 prod fp outcome suppressed", out is not None and out.verification_status == VERIFICATION_SUSPECTED)
+        check("1131 prod fp outcome not confirmed paid", out.is_confirmed_paid is False)
+
+
+def test_1131_positive_qualified_control():
+    """Phase 11.3.1 §12: positive qualified control proving guard does not become blanket rejection."""
+    node = issue_node(body="$500 bounty for fixing this issue", labels=list(LIVE),
+                      num=9902, node_id="I_NODE_9902", assoc="OWNER", created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("1131 pos verified", det.payment_verified is True)
+    check("1131 pos routed to precision guard", should_run_semantic_review(c, det) is True)
+
+    jev = lambda t, q: jev_grounded(
+        "winning_payment_evidence", transition="third_party_context",
+        third_party_or_quoted_context=0.05)
+    s, res, sink = scan("1131_pos", [node], jev=jev)
+    check("1131 pos qualified", len(res.qualified) == 1)
+    check("1131 pos sink has 1 entry", len(sink) == 1)
+    check("1131 pos sink outcome verified",
+          sink[0]["track_outcomes"][TRACK_PAID_ISSUE]["verification_status"] == VERIFICATION_VERIFIED)
+    check("1131 pos sink outcome confirmed paid",
+          sink[0]["track_outcomes"][TRACK_PAID_ISSUE]["is_confirmed_paid"] is True)
+
+
+def test_1131_structured_evidence_control():
+    """Phase 11.3.1 §13: structured evidence control proving structured commands skip JEV (call count = 0)."""
+    node = issue_node(body="/bounty $500", labels=list(LIVE),
+                      num=9903, node_id="I_NODE_9903", assoc="OWNER", created=iso(10))
+    c = cand(node)
+    det = verify_paid_issue_candidate(c)
+    check("1131 struct verified", det.payment_verified is True)
+    check("1131 struct router skips JEV", should_run_semantic_review(c, det) is False)
+
+    calls = []
+    jev = lambda t, q: calls.append(t) or jev_answers()
+    s, res, sink = scan("1131_struct", [node], jev=jev)
+    check("1131 struct zero JEV calls", len(calls) == 0)
+    check("1131 struct qualified", len(res.qualified) == 1)
+    check("1131 struct sink has 1 entry", len(sink) == 1)
+    check("1131 struct sink outcome verified",
+          sink[0]["track_outcomes"][TRACK_PAID_ISSUE]["verification_status"] == VERIFICATION_VERIFIED)
+
+
 if __name__ == "__main__":
     test_A_obvious_case_needs_no_semantic_review()
     test_B_semantic_promotes_claimability()
@@ -1513,4 +1645,9 @@ if __name__ == "__main__":
     test_113_I_semantic_disabled_zero_calls()
     test_113_J_cache_behavior_unchanged()
     test_113_production_path_mixed_batch()
+    test_1131_routing_outcomes_A_through_F()
+    test_1131_production_regression_case()
+    test_1131_production_path_false_positive_suppression()
+    test_1131_positive_qualified_control()
+    test_1131_structured_evidence_control()
     print("ALL PHASE 11 SEMANTIC DECISION LAYER TESTS PASSED")
