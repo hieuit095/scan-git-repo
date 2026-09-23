@@ -10,6 +10,7 @@ import json
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -57,10 +58,13 @@ def cmt(body, at, assoc="OWNER", login="owner", edited=None):
 
 def issue_node(title="Issue", body="", state="OPEN", assoc="OWNER", login="owner",
                comments=None, labels=None, assignees=None, num=7, node_id="I_NODE_7",
-               created="2026-01-01T00:00:00Z", updated=NOW, edited=None):
+               created=None, updated=NOW, edited=None):
     return {
         "id": node_id, "number": num, "title": title, "url": f"{REPO}/issues/{num}",
-        "body": body, "state": state, "createdAt": created, "updatedAt": updated,
+        "body": body, "state": state,
+        # Phase 10: recent creation keeps this suite focused on payment state.
+        "createdAt": created or (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+        "updatedAt": updated,
         "lastEditedAt": edited, "closedAt": None,
         "author": {"login": login}, "authorAssociation": assoc,
         "repository": {"id": "R_ACME", "nameWithOwner": "acme/project", "url": REPO,
@@ -397,7 +401,7 @@ def test_P1_title_payment_qualified_reaches_sink():
 
 
 def test_P2_latest_withdrawal_rejected():
-    node = issue_node(title="$500 bounty",
+    node = issue_node(title="$500 bounty", created="2026-01-01T00:00:00Z",
                       comments=[cmt("Reward: $500", "2026-01-01T00:00:00Z"),
                                 cmt("Bounty withdrawn", "2026-01-10T00:00:00Z")],
                       labels=["bounty", "help wanted"])
@@ -453,6 +457,7 @@ def test_P6_metrics_breakdown():
                    comments=[cmt("Reward: $500", "2026-01-01T00:00:00Z")],
                    labels=["bounty", "help wanted"]),
         issue_node(num=4, node_id="I_NODE_4", body="$500 reward",
+                   created="2026-01-01T00:00:00Z",
                    comments=[cmt("Bounty withdrawn", "2026-01-10T00:00:00Z")]),
         issue_node(num=5, node_id="I_NODE_5", labels=["bounty", "help wanted"]),
     ]

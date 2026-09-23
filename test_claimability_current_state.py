@@ -8,7 +8,7 @@ import json
 import shutil
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -64,11 +64,13 @@ def cmt(body, at, assoc="OWNER", login="owner"):
 
 def issue_node(body=REWARD, state="OPEN", comments=None, assignees=None, labels=None,
                assoc="OWNER", login="owner", updated=None, num=7, node_id="I_NODE_7",
-               url=None):
+               url=None, created=None):
     return {
         "id": node_id, "number": num, "title": f"Issue {num}",
         "url": url or f"{REPO}/issues/{num}", "body": body, "state": state,
-        "createdAt": "2026-01-01T00:00:00Z", "updatedAt": updated or NOW, "closedAt": None,
+        # Phase 10: recent creation keeps this suite focused on claimability.
+        "createdAt": created or (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+        "updatedAt": updated or NOW, "closedAt": None,
         "author": {"login": login}, "authorAssociation": assoc,
         "repository": {"id": NODE, "nameWithOwner": "acme/project", "url": REPO,
                        "stargazerCount": 10, "primaryLanguage": {"name": "Python"}},

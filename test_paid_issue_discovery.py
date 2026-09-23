@@ -8,6 +8,7 @@ import json
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -76,10 +77,14 @@ CLAIMABLE = "\nAvailable to work on"
 
 
 def issue_cand(evidences=None, state="OPEN", number=1, node="I_1", opp=None, **kw):
+    # Phase 10: fixtures carry recent timestamps so these tests keep exercising
+    # payment/claimability rules (freshness has its own suite).
+    recent = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
     return Candidate(
         candidate_id=f"ISSUE_{number}", candidate_kind=CandidateKind.ISSUE,
         repo_name_with_owner="o/r", repo_url="https://github.com/o/r",
         issue_node_id=node, issue_number=number, issue_state=state,
+        issue_created_at=recent, issue_updated_at=recent,
         issue_author_association="OWNER",
         issue_title=kw.get("title", "Fix bug"),
         issue_url=f"https://github.com/o/r/issues/{number}",

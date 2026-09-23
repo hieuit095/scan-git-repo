@@ -7,6 +7,7 @@ Discovery stays high-recall; verification stays strict.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from models import (
@@ -19,9 +20,11 @@ from models import (
     EvidenceScope,
     EvidenceStrength,
     EvidenceType,
+    FreshnessStatus,
     OpportunityType,
     PAID_EVIDENCE_SCOPES,
     PaymentSignal,
+    QUALIFYING_FRESHNESS,
     VERIFICATION_VERIFIED,
     VERIFICATION_SUSPECTED,
     VERIFICATION_NONE,
@@ -237,6 +240,13 @@ _THIRD_PARTY_REPORT_RES = [
         r"\bfield\s+note\b",
         r"\bobserved\s+(?:output|in\s+source)\b",
         r"\bsearch\s+result\b[^\n]{0,40}\b(?:bounty|reward)\b",
+        # Phase 10: local third-party context only — a bare "report"/"example"/
+        # "documentation" word is NOT suppressed on its own.
+        r"\b(?:this\s+|the\s+)?report\s+describes\b",
+        r"\banother\s+(?:repo|repository|project|issue)\b",
+        r"\bexample\s+(?:output|reward|bounty|text)\b",
+        r"\bdocumentation\s+shows\b",
+        r"\bdocs?\s+show\b",
     )
 ]
 
@@ -598,6 +608,145 @@ def evaluate_issue_claimability(candidate: Candidate) -> tuple:
     return resolve_current_claimability(extract_claimability_signals(candidate), candidate)
 
 
+DEFAULT_PAID_ISSUE_FRESH_DAYS = 180
+DEFAULT_PAID_ISSUE_STALE_DAYS = 365
+
+
+def _parse_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str) or not value.strip():
+        return None
+    clean = value.strip()
+    try:
+        dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(clean, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _age_days(value: Optional[str], now: datetime) -> Optional[int]:
+    """Whole (truncated) days since `value`. Day granularity keeps the configured
+    boundaries exact: an age of exactly `fresh_days` is FRESH, exactly
+    `stale_days` is still UNKNOWN."""
+    dt = _parse_ts(value)
+    if dt is None:
+        return None
+    return int((now - dt).total_seconds() // 86400.0)
+
+
+def _latest_authoritative_activity(candidate: Candidate) -> tuple:
+    """(timestamp, description) for the newest AUTHORIZED opportunity signal.
+
+    Only maintainer-level statements (payment authority or claimability
+    authority) count as evidence that the opportunity is alive; random
+    commenter activity never does.
+    """
+    candidates: List[tuple] = []
+    for s in extract_payment_signals(candidate):
+        if s.is_authoritative and s.timestamp:
+            candidates.append((s.timestamp,
+                               f"{s.actor_association or 'authorized'} {s.state} payment statement"))
+    for s in extract_claimability_signals(candidate):
+        if s.is_authoritative and s.timestamp:
+            candidates.append((s.timestamp,
+                               f"{s.actor_association or 'authorized'} "
+                               f"{s.status.value} availability statement"))
+    if not candidates:
+        return None, ""
+    best = max(candidates, key=lambda t: (_parse_ts(t[0]) or datetime.min.replace(tzinfo=timezone.utc),
+                                          t[1]))
+    return best[0], best[1]
+
+
+def _latest_relevant_activity(candidate: Candidate) -> Optional[str]:
+    """Newest deterministic timestamp about this issue (diagnostic only)."""
+    stamps = [
+        candidate.issue_created_at,
+        candidate.issue_body_effective_at,
+        candidate.issue_updated_at,
+    ]
+    for c in candidate.issue_comments:
+        stamps.append(c.effective_at or c.created_at)
+    auth_ts, _ = _latest_authoritative_activity(candidate)
+    stamps.append(auth_ts)
+    valid = [s for s in stamps if _parse_ts(s) is not None]
+    if not valid:
+        return None
+    return max(valid, key=lambda s: _parse_ts(s))
+
+
+def evaluate_issue_freshness(
+    candidate: Candidate,
+    fresh_days: int = DEFAULT_PAID_ISSUE_FRESH_DAYS,
+    stale_days: int = DEFAULT_PAID_ISSUE_STALE_DAYS,
+    now: Optional[datetime] = None,
+) -> tuple:
+    """Phase 10: (FreshnessStatus, reason, last_relevant_activity_at).
+
+    Age is measured from the OPPORTUNITY's creation, so general/random activity
+    can never make an old offer look live; only an authoritative current-state
+    statement within `fresh_days` revives it. Freshness never replaces payment
+    or claimability — it only says whether the offer is live right now.
+    """
+    now = now or datetime.now(timezone.utc)
+    last_activity = _latest_relevant_activity(candidate)
+    last_activity_days = _age_days(last_activity, now)
+
+    created = candidate.issue_created_at or candidate.issue_body_effective_at
+    age = _age_days(created, now)
+    if age is None:
+        # Cannot measure opportunity age; general comment activity is NOT a
+        # substitute (it proves someone wrote, not that the offer is live).
+        return (FreshnessStatus.UNKNOWN,
+                "UNKNOWN: no deterministic issue timestamp available", "", -1)
+
+    activity_note = (f", last relevant activity {last_activity_days} days ago"
+                     if last_activity_days is not None else ", no relevant activity timestamp")
+
+    if age <= fresh_days:
+        return (FreshnessStatus.FRESH,
+                f"FRESH: opportunity is {age} days old (<= {fresh_days}d){activity_note}",
+                last_activity or "", age)
+
+    auth_ts, auth_desc = _latest_authoritative_activity(candidate)
+    auth_days = _age_days(auth_ts, now)
+    if auth_days is not None and auth_days <= fresh_days:
+        return (FreshnessStatus.REVIVED,
+                f"REVIVED: {auth_desc} at {auth_ts} ({auth_days} days ago) "
+                f"revives a {age}-day-old opportunity",
+                last_activity or auth_ts or "", age)
+
+    if age <= stale_days:
+        return (FreshnessStatus.UNKNOWN,
+                f"UNKNOWN: opportunity is {age} days old, no authoritative activity "
+                f"within {fresh_days}d{activity_note}",
+                last_activity or "", age)
+
+    last_auth_note = (f"no authoritative opportunity activity for {auth_days} days"
+                      if auth_days is not None else "no authoritative opportunity activity")
+    return (FreshnessStatus.STALE,
+            f"STALE: opportunity is {age} days old (> {stale_days}d) and "
+            f"{last_auth_note}",
+            last_activity or "", age)
+
+
+def age_bucket(age_days: int) -> str:
+    """Phase 10: diagnostic bucket for the OPPORTUNITY age (never a gate)."""
+    if age_days is None or age_days < 0:
+        return "unknown"
+    if age_days <= 30:
+        return "0-30d"
+    if age_days <= 90:
+        return "31-90d"
+    if age_days <= 180:
+        return "91-180d"
+    if age_days <= 365:
+        return "181-365d"
+    return ">365d"
+
+
 def has_explicit_negative_issue_evidence(candidate: Candidate) -> bool:
     if candidate.signals.is_discontinued:
         return True
@@ -652,6 +801,10 @@ def _result(
     payment_state: str = "",
     payment_source: str = "",
     winning: Optional[PaymentSignal] = None,
+    freshness: FreshnessStatus = FreshnessStatus.UNKNOWN,
+    fresh_reason: str = "",
+    last_activity: Optional[str] = None,
+    fresh_age: int = -1,
 ) -> VerificationResult:
     texts = [candidate.body_content] + [e.extracted_claim for e in candidate.evidences]
     win_ev = winning.evidence if winning is not None else None
@@ -682,6 +835,10 @@ def _result(
         payment_timestamp=win_ev.timestamp or "" if win_ev else "",
         payment_claim=win_ev.extracted_claim or "" if win_ev else "",
         payment_source_url=win_ev.source_url or "" if win_ev else "",
+        freshness_status=freshness,
+        freshness_reason=fresh_reason,
+        last_relevant_activity_at=last_activity or "",
+        freshness_age_days=fresh_age,
     )
 
 
@@ -896,7 +1053,11 @@ def verify_paid_issue_payment(candidate: Candidate) -> tuple:
             score, state, source, winner)
 
 
-def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
+def verify_paid_issue_candidate(
+    candidate: Candidate,
+    fresh_days: int = DEFAULT_PAID_ISSUE_FRESH_DAYS,
+    stale_days: int = DEFAULT_PAID_ISSUE_STALE_DAYS,
+) -> VerificationResult:
     """Canonical issue-bounty decision (Phase 3B.1 payment + Phase 6 claimability).
 
     Two separate questions, combined deterministically:
@@ -922,32 +1083,50 @@ def verify_paid_issue_candidate(candidate: Candidate) -> VerificationResult:
         verify_paid_issue_payment(candidate)
     payment_ok = status == VERIFICATION_VERIFIED
     claimability, claim_reason = evaluate_issue_claimability(candidate)
+    freshness, fresh_reason, last_activity, fresh_age = evaluate_issue_freshness(
+        candidate, fresh_days, stale_days)
+
+    def _fresh_kwargs():
+        return dict(freshness=freshness, fresh_reason=fresh_reason,
+                    last_activity=last_activity, fresh_age=fresh_age)
 
     if claimability == ClaimabilityStatus.UNAVAILABLE:
         return _result(candidate, VERIFICATION_NONE, [], 1,
                         f"Not claimable: {claim_reason}", False,
                         claimability=claimability, claim_reason=claim_reason,
                         payment_verified=payment_ok, payment_state=pay_state,
-                        payment_source=pay_source, winning=winner)
+                        payment_source=pay_source, winning=winner, **_fresh_kwargs())
 
     if status != VERIFICATION_VERIFIED:
         return _result(candidate, status, opp_stripped, score, reason, deep_review,
                        claimability=claimability, claim_reason=claim_reason,
                        payment_verified=payment_ok, payment_state=pay_state,
-                       payment_source=pay_source, winning=winner)
+                       payment_source=pay_source, winning=winner, **_fresh_kwargs())
 
     if claimability == ClaimabilityStatus.CLAIMABLE:
         opp = opp_stripped + ([OpportunityType.ISSUE_BOUNTY]
                               if OpportunityType.ISSUE_BOUNTY not in opp_stripped else [])
-        return _result(candidate, VERIFICATION_VERIFIED, opp, score,
-                       f"{reason} | Claimable: {claim_reason}", False,
+        # Phase 10: paid + claimable is not enough — the offer must be live now.
+        if freshness in QUALIFYING_FRESHNESS:
+            return _result(candidate, VERIFICATION_VERIFIED, opp, score,
+                           f"{reason} | Claimable: {claim_reason} | {fresh_reason}", False,
+                           claimability=claimability, claim_reason=claim_reason,
+                           payment_verified=payment_ok, payment_state=pay_state,
+                           payment_source=pay_source, winning=winner, **_fresh_kwargs())
+        # Phase 10: not currently actionable. STALE is a decided outcome (the
+        # historical payment evidence stays intact, the record is not nullified);
+        # UNKNOWN needs review.
+        stale = freshness == FreshnessStatus.STALE
+        return _result(candidate, VERIFICATION_SUSPECTED, opp, score,
+                       f"{reason} | Claimable: {claim_reason} | Not currently actionable — "
+                       f"{fresh_reason}", not stale,
                        claimability=claimability, claim_reason=claim_reason,
                        payment_verified=payment_ok, payment_state=pay_state,
-                       payment_source=pay_source, winning=winner)
+                       payment_source=pay_source, winning=winner, **_fresh_kwargs())
 
     # CONFLICTED or UNKNOWN: payment is proven but work availability is not.
     return _result(candidate, VERIFICATION_SUSPECTED, opp_stripped, score,
                    f"Payment verified but claimability is {claimability.value}: {claim_reason} | {reason}",
                    True, claimability=claimability, claim_reason=claim_reason,
                    payment_verified=payment_ok, payment_state=pay_state,
-                   payment_source=pay_source, winning=winner)
+                   payment_source=pay_source, winning=winner, **_fresh_kwargs())

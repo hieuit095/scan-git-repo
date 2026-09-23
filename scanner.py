@@ -71,7 +71,7 @@ from models import (
     target_entry_identity,
     target_entry_identity_keys,
 )
-from paid_issues import verify_paid_issue_candidate
+from paid_issues import verify_paid_issue_candidate, age_bucket
 from friendly_repos import verify_friendly_repository
 from security_bounties import verify_security_bounty
 from grants import verify_developer_grant
@@ -763,6 +763,13 @@ class Scanner:
                     m["claimable_actionable_paid"], m["qualified_actionable_paid"],
                 )
                 logger.info(
+                    "[FRESHNESS] paid_issue: fresh=%d revived=%d stale=%d "
+                    "fresh_payment_and_claimable=%d qualified=%d buckets=%s",
+                    m["fresh"], m["revived"], m["stale"],
+                    m["fresh_payment_and_claimable"], m["qualified"],
+                    m["freshness_age_buckets"],
+                )
+                logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
                     "max_verified_from_single_repo=%d verified_dominant_repo_share=%.3f "
                     "qualified=%d qualified_unique_repos=%d",
@@ -1102,6 +1109,33 @@ class Scanner:
                     if is_qualifying_money_outcome(outcome):
                         act["qualified"] += 1
                 entry_metrics["payment_and_claimable"] = intersect
+                # Phase 10: freshness funnel + age distribution (unique targets).
+                fresh_n = revived_n = stale_n = fresh_intersect = 0
+                buckets = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    outcome = entry.track_outcomes.get(track) if entry else None
+                    if outcome is None:
+                        continue
+                    fstat = outcome.freshness_status
+                    fvalue = fstat.value if hasattr(fstat, "value") else str(fstat)
+                    if fvalue == "fresh":
+                        fresh_n += 1
+                    elif fvalue == "revived":
+                        revived_n += 1
+                    elif fvalue == "stale":
+                        stale_n += 1
+                    if (fvalue in ("fresh", "revived") and outcome.payment_verified
+                            and outcome.claimability_status == ClaimabilityStatus.CLAIMABLE):
+                        fresh_intersect += 1
+                    buckets[age_bucket(outcome.freshness_age_days)] += 1
+                entry_metrics["fresh"] = fresh_n
+                entry_metrics["revived"] = revived_n
+                entry_metrics["stale"] = stale_n
+                entry_metrics["fresh_payment_and_claimable"] = fresh_intersect
+                for label in ("0-30d", "31-90d", "91-180d", "181-365d", ">365d", "unknown"):
+                    entry_metrics[f"age_{label.replace('>', 'gt_').replace('-', '_')}"] = buckets[label]
+                entry_metrics["freshness_age_buckets"] = dict(sorted(buckets.items()))
                 entry_metrics["discovered_actionable_paid"] = act["discovered"]
                 entry_metrics["payment_verified_actionable_paid"] = act["payment_verified"]
                 entry_metrics["claimable_actionable_paid"] = act["claimable"]
@@ -1110,6 +1144,10 @@ class Scanner:
                 for name, value in (("payment_verified", funnel["payment_verified"]),
                                     ("claimable_all", entry_metrics["claimable_all"]),
                                     ("payment_and_claimable", intersect),
+                                    ("fresh_payment_and_claimable", fresh_intersect),
+                                    ("fresh", fresh_n),
+                                    ("revived", revived_n),
+                                    ("stale", stale_n),
                                     ("qualified", funnel["qualified"])):
                     entry_metrics[f"{name}_per_discovered"] = (
                         round(value / undiscovered, 3) if undiscovered else 0.0)
@@ -1430,7 +1468,11 @@ class Scanner:
         if stats is not None:
             stats["analyzed"] = stats.get("analyzed", 0) + 1
 
-        result = verify_paid_issue_candidate(candidate)
+        result = verify_paid_issue_candidate(
+            candidate,
+            fresh_days=self._config.paid_issue_fresh_days,
+            stale_days=self._config.paid_issue_stale_days,
+        )
         canonical = self._entry_identity(candidate)
         self._record_scanned_target(
             candidate.target_url,
@@ -1471,6 +1513,10 @@ class Scanner:
             payment_timestamp=result.payment_timestamp,
             payment_claim=result.payment_claim,
             from_actionable_paid=actionable,
+            freshness_status=result.freshness_status,
+            freshness_reason=result.freshness_reason,
+            last_relevant_activity_at=result.last_relevant_activity_at,
+            freshness_age_days=result.freshness_age_days,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

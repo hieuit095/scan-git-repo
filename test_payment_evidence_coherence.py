@@ -10,6 +10,7 @@ import json
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -59,11 +60,13 @@ def cmt(body, at, assoc="OWNER", login="owner"):
 
 def issue_node(title="Issue", body="", state="OPEN", assoc="OWNER", login="owner",
                comments=None, labels=None, assignees=None, num=7, node_id="I_NODE_7",
-               created="2026-01-01T00:00:00Z", updated="2026-06-01T00:00:00Z", edited=None):
+               created=None, updated="2026-06-01T00:00:00Z", edited=None):
     return {
         "id": node_id, "number": num, "title": title, "url": f"{REPO}/issues/{num}",
-        "body": body, "state": state, "createdAt": created, "updatedAt": updated,
-        "lastEditedAt": edited, "closedAt": None,
+        "body": body, "state": state,
+        # Phase 10: recent creation keeps output-amount cases on the qualifying path.
+        "createdAt": created or (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+        "updatedAt": updated, "lastEditedAt": edited, "closedAt": None,
         "author": {"login": login}, "authorAssociation": assoc,
         "repository": {"id": "R_ACME", "nameWithOwner": "acme/project", "url": REPO,
                        "stargazerCount": 10, "primaryLanguage": {"name": "Python"}},
@@ -114,7 +117,9 @@ def test_A2_amount_helper_is_claim_local():
 # ── B. newer payout beats historical amount ──────────────────────────────────
 
 def test_B_newer_payment_wins_amount():
-    node = issue_node(body="$100 bounty",
+    # Phase 10: explicit creation date keeps the body older than the comment, so
+    # the comment really is the newest payment statement (the fixture's intent).
+    node = issue_node(body="$100 bounty", created="2026-01-01T00:00:00Z",
                       comments=[cmt("$500 bounty reopened — available to work on",
                                     "2026-01-10T00:00:00Z")])
     r = verify(node)
@@ -127,7 +132,8 @@ def test_B_newer_payment_wins_amount():
 # ── C. withdrawn latest exposes no stale amount ──────────────────────────────
 
 def test_C_withdrawn_latest_has_no_current_amount():
-    node = issue_node(body="$500 reward",
+    # Phase 10: explicit creation date keeps the body older than the withdrawal.
+    node = issue_node(body="$500 reward", created="2026-01-01T00:00:00Z",
                       comments=[cmt("Bounty withdrawn", "2026-01-10T00:00:00Z")])
     r = verify(node)
     check("C NONE", r.verification_status == VERIFICATION_NONE)

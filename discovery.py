@@ -126,6 +126,15 @@ def select_newest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optio
         return ts1 or ts2 or None
 
 
+def select_oldest_iso_timestamp(ts1: Optional[str], ts2: Optional[str]) -> Optional[str]:
+    """Phase 10: the earlier of two valid ISO timestamps (issue creation never
+    moves forward, so the oldest observation is the true creation time)."""
+    newer = select_newest_iso_timestamp(ts1, ts2)
+    if newer is None:
+        return None
+    return ts2 if newer == ts1 else ts1
+
+
 # ── Task 1: Discovery Channel Contract ────────────────────────────────────────
 
 class DiscoveryQueryProgress(BaseModel):
@@ -513,6 +522,7 @@ class CandidateUnion:
             issue_number=issue_num,
             issue_state=issue_state,
             issue_updated_at=select_newest_iso_timestamp(c1.issue_updated_at, c2.issue_updated_at),
+            issue_created_at=select_oldest_iso_timestamp(c1.issue_created_at, c2.issue_created_at),
             issue_body_full=issue_body_full,
             issue_body_effective_at=issue_body_effective_at,
             issue_author_association=c1.issue_author_association or c2.issue_author_association,
@@ -776,6 +786,7 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         issue_number=number,
         issue_state=state,
         issue_updated_at=updated,
+        issue_created_at=created,
         issue_body_effective_at=body_effective,
         issue_body_full=body,
         issue_author_association=assoc,

@@ -29,6 +29,17 @@ FREE_MODELS = [
 ]
 
 
+def _env_int(name: str, default: int) -> int:
+    """Phase 10: env-configurable integer with a safe fallback."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 class ScanConfig(BaseModel):
     github_tokens: List[str] = Field(..., min_length=1)
     minimax_api_key: str = Field(default="", validate_default=False)
@@ -55,6 +66,22 @@ class ScanConfig(BaseModel):
     continuous_mode: bool = Field(default=False)
     max_split_depth: int = Field(default=3, ge=1)
     review_retry_ttl_seconds: int = Field(default=3600, ge=0, description="Retry TTL for SUSPECTED targets requiring review")
+    # Phase 10: paid-issue opportunity liveness thresholds (days).
+    # Defaults may be overridden by PAID_ISSUE_FRESH_DAYS / PAID_ISSUE_STALE_DAYS.
+    paid_issue_fresh_days: int = Field(
+        default_factory=lambda: _env_int("PAID_ISSUE_FRESH_DAYS", 180), ge=1,
+        description="Opportunity age at or below this is FRESH")
+    paid_issue_stale_days: int = Field(
+        default_factory=lambda: _env_int("PAID_ISSUE_STALE_DAYS", 365), ge=1,
+        description="Opportunity age above this is STALE")
+
+    @field_validator("paid_issue_stale_days")
+    @classmethod
+    def _stale_gte_fresh(cls, v: int, info: object) -> int:
+        fresh = info.data.get("paid_issue_fresh_days", 180) if hasattr(info, "data") else 180
+        if v < fresh:
+            raise ValueError("paid_issue_stale_days must be >= paid_issue_fresh_days")
+        return v
 
     @field_validator("minimax_api_key", mode="before")
     @classmethod
@@ -408,6 +435,19 @@ EVIDENCE_TYPE_SCOPE: Dict[str, "EvidenceScope"] = {
 PAID_EVIDENCE_SCOPES = frozenset({
     EvidenceScope.GENERAL, EvidenceScope.PAID_REPO, EvidenceScope.PAID_ISSUE,
 })
+
+
+class FreshnessStatus(str, Enum):
+    """Phase 10: is the OPPORTUNITY currently live? Separate from payment and
+    claimability — it never replaces either, it only gates actionability."""
+    FRESH = "fresh"
+    STALE = "stale"
+    REVIVED = "revived"
+    UNKNOWN = "unknown"
+
+
+# Phase 10: only these states make a paid issue actionable right now.
+QUALIFYING_FRESHNESS = frozenset({FreshnessStatus.FRESH, FreshnessStatus.REVIVED})
 
 
 EVIDENCE_AUTHORITY_RANK: Dict[str, int] = {
@@ -904,6 +944,8 @@ class Candidate(BaseModel):
     issue_state: Optional[str] = Field(default=None, description="GitHub issue state: OPEN or CLOSED")
     issue_updated_at: Optional[str] = Field(
         default=None, description="Phase 7: issue updatedAt — scan freshness/history metadata")
+    issue_created_at: Optional[str] = Field(
+        default=None, description="Phase 10: issue createdAt — opportunity age basis")
     issue_body_effective_at: Optional[str] = Field(
         default=None,
         description="Phase 8: when the current body text became current (lastEditedAt or createdAt)")
@@ -1441,6 +1483,12 @@ class TrackOutcome(BaseModel):
     payment_claim: str = ""
     # Phase 9: discovered via the actionable_paid query family (discovery only).
     from_actionable_paid: bool = False
+    # Phase 10: is the opportunity currently live? (paid_issue only for now)
+    freshness_status: FreshnessStatus = FreshnessStatus.UNKNOWN
+    freshness_reason: str = ""
+    last_relevant_activity_at: str = ""
+    # Opportunity age in whole days (-1 = unknown) — diagnostic buckets only.
+    freshness_age_days: int = -1
 
 
 def _known(value: str) -> int:
@@ -1603,6 +1651,13 @@ def verify_money_track_outcome(outcome: TrackOutcome) -> bool:
         return False
     if not any(is_payable_opportunity_type(t) for t in outcome.opportunity_types):
         return False
+    # Phase 10: a paid issue must ALSO be currently live (fresh or revived).
+    # Scoped to paid_issue only — no other track has a freshness model yet.
+    if outcome.track == TRACK_PAID_ISSUE:
+        status = outcome.freshness_status
+        value = status.value if hasattr(status, "value") else str(status)
+        if value not in {s.value for s in QUALIFYING_FRESHNESS}:
+            return False
     if outcome.legitimacy_score < MONEY_TRACK_MIN_LEGITIMACY:
         return False
 
@@ -1829,6 +1884,11 @@ class VerificationResult(BaseModel):
     payment_timestamp: str = ""
     payment_claim: str = ""
     payment_source_url: str = ""
+    # Phase 10: opportunity liveness (paid_issue only).
+    freshness_status: FreshnessStatus = FreshnessStatus.UNKNOWN
+    freshness_reason: str = ""
+    last_relevant_activity_at: str = ""
+    freshness_age_days: int = -1
 
     @property
     def is_confirmed_paid(self) -> bool:
