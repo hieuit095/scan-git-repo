@@ -135,8 +135,16 @@ class AIOrchestrator:
             return None
 
     def escalate_semantic_issue(self, state_text: str, max_tokens: int = 700) -> Optional[str]:
-        """ONE escalation LLM call (no voting, no critic, no multi-agent review)."""
+        """ONE escalation LLM call on the explicit configured model (no rotation).
+
+        Phase 11.1 §13–§15: runs ONLY when SEMANTIC_LLM_MODEL names a real model.
+        An empty model skips escalation immediately (never the free fleet), and a
+        pinned model never rotates on 429/402/404 — the scan continues closed.
+        """
         if not self.openrouter:
+            return None
+        model = (self.config.semantic_llm_model or "").strip()
+        if not model:
             return None
         sys_prompt = (
             "You are a strict semantic extractor. Read the SOURCES and answer with JSON only: "
@@ -149,9 +157,9 @@ class AIOrchestrator:
             "If the text does not state a real monetary offer, use 0."
         )
         try:
-            model = (self.config.semantic_llm_model or "").strip() or None
             return self.openrouter.call_with_prompt(
-                sys_prompt, state_text, "semantic-issue", model=model, max_tokens=max_tokens)
+                sys_prompt, state_text, "semantic-issue", model=model, max_tokens=max_tokens,
+                allow_model_rotation=False)
         except Exception as exc:
             logger.warning("LLM semantic escalation unavailable: %s", exc)
             return None

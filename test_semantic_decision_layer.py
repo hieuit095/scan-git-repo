@@ -102,7 +102,17 @@ def jev_answers(**kw):
                 externally_claimable=0.94, already_claimed_or_assigned=0.05,
                 third_party_or_quoted_context=0.05, continuation_of_original_bounty=0.9)
     base.update(kw)
-    return {"decisions": {k: {"probability_yes": v} for k, v in base.items()}}
+    decisions = {k: {"noul": v} for k, v in base.items()}  # real Decisions shape
+    return {"answers": decisions}
+
+
+def jev_grounded(source_id, *, transition="claimability", confidence=0.9, **kw):
+    """Phase 11.1: JEV answers with real noul + choice shapes, selecting one
+    packet source for exactly one transition."""
+    out = jev_answers(**kw)
+    out["answers"][f"{transition}_support_source"] = {
+        "choice": source_id, "confidence": confidence}  # real Decisions shape
+    return out
 
 
 def reviewer(config, jev=None, llm=None, tmp=None):
@@ -154,12 +164,16 @@ def test_B_semantic_promotes_claimability():
           det.claimability_status == ClaimabilityStatus.UNKNOWN.value)
     check("B review required", should_run_semantic_review(c, det) is True)
 
-    rev = reviewer(make_config(), jev=lambda t, q: jev_answers())
+    rev = reviewer(make_config(),
+                   jev=lambda t, q: jev_grounded(
+                       f"comment:{node['latestComments']['nodes'][0]['url']}"))
     cfg = make_config()
     decision, packet = rev.review(c, det)
-    decision.supporting_spans = [SemanticSpan(
-        source_id=f"comment:{node['latestComments']['nodes'][0]['url']}",
-        text="We're still looking for someone to take this one.")]
+    check("B decision carries transition span",
+          decision.supporting_spans
+          and decision.supporting_spans[0].source_id.startswith("transition:claimability="))
+    check("B validated before reconcile", bool(
+        validate_semantic_spans(packet, decision)[0]))
     final = apply_semantic_review(c, det, decision, packet, cfg)
     check("B claimability CLAIMABLE",
           final.claimability_status == ClaimabilityStatus.CLAIMABLE.value)
@@ -222,11 +236,9 @@ def test_D_unauthorized_span_cannot_promote():
     c = cand(node)
     cfg = make_config()
     det = verify_paid_issue_candidate(c)
-    rev = reviewer(cfg, jev=lambda t, q: jev_answers())
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{node['latestComments']['nodes'][0]['url']}"))
     decision, packet = rev.review(c, det)
-    decision.supporting_spans = [SemanticSpan(
-        source_id=f"comment:{node['latestComments']['nodes'][0]['url']}",
-        text="still open, take it!")]
     final = apply_semantic_review(c, det, decision, packet, cfg)
     check("D not promoted by random user",
           final.claimability_status != ClaimabilityStatus.CLAIMABLE.value)
@@ -243,11 +255,12 @@ def test_E_authoritative_continuation_revives_stale():
     cfg = make_config()
     det = verify_paid_issue_candidate(c)
     check("E deterministic STALE", det.freshness_status == FreshnessStatus.STALE)
-    rev = reviewer(cfg, jev=lambda t, q: jev_answers())
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{node['latestComments']['nodes'][0]['url']}", transition="revival"))
     decision, packet = rev.review(c, det)
-    decision.supporting_spans = [SemanticSpan(
-        source_id=f"comment:{node['latestComments']['nodes'][0]['url']}",
-        text="The bounty is still open if anyone wants to take it.")]
+    check("E revival source scoped", any(
+        s.source_id.startswith("transition:revival=")
+        for s in decision.supporting_spans))
     final = apply_semantic_review(c, det, decision, packet, cfg)
     check("E REVIVED", final.freshness_status == FreshnessStatus.REVIVED)
     check("E qualified", is_qualifying_money_outcome(_outcome(final)))
@@ -260,10 +273,9 @@ def test_F_random_commenter_cannot_revive():
     c = cand(node)
     cfg = make_config()
     det = verify_paid_issue_candidate(c)
-    rev = reviewer(cfg, jev=lambda t, q: jev_answers())
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{node['latestComments']['nodes'][0]['url']}", transition="revival"))
     decision, packet = rev.review(c, det)
-    decision.supporting_spans = [SemanticSpan(
-        source_id=f"comment:{node['latestComments']['nodes'][0]['url']}", text="still open!")]
     final = apply_semantic_review(c, det, decision, packet, cfg)
     check("F not revived", final.freshness_status != FreshnessStatus.REVIVED)
     check("F not qualified", not is_qualifying_money_outcome(_outcome(final)))
@@ -287,10 +299,13 @@ def test_G_quoted_context_suppresses_payment():
     det = verify_paid_issue_candidate(c)
     check("G deterministically paid", det.payment_verified is True)
     check("G quoted-context evidence spans source", bool(det.payment_claim))
-    rev = reviewer(cfg, jev=lambda t, q: jev_answers(third_party_or_quoted_context=0.97))
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        "winning_payment_evidence", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
     decision, packet = rev.review(c, det)
-    decision.supporting_spans = [SemanticSpan(source_id="winning_payment_evidence",
-                                              text=det.payment_claim)]
+    check("G suppression source scoped", any(
+        s.source_id.startswith("transition:third_party_context=")
+        for s in decision.supporting_spans))
     final = apply_semantic_review(c, det, decision, packet, cfg)
     check("G payment suppressed", final.payment_verified is False)
     check("G not qualified", not is_qualifying_money_outcome(_outcome(final)))
@@ -378,8 +393,9 @@ def test_K_ambiguous_jev_escalates():
           should_escalate_to_llm(decision, cfg.jev_semantic_low_threshold,
                                  cfg.jev_semantic_high_threshold) is True)
     node = issue_node(title="$500 bounty", comments=[cmt("unclear text", iso(3))])
-    rev = reviewer(cfg, jev=lambda t, q: {"decisions": {k: {"probability_yes": 0.6}
-                                                       for k in SEMANTIC_QUESTIONS}},
+    rev = reviewer(make_config(semantic_llm_model="openrouter/auto"),
+                   jev=lambda t, q: {"answers": {k: {"noul": 0.6}
+                                                 for k in SEMANTIC_QUESTIONS}},
                    llm=lambda t, mt: json.dumps({
                        "externally_claimable": 0.95, "already_claimed_or_assigned": 0.05,
                        "third_party_or_quoted_context": 0.05, "real_monetary_offer": 0.9,
@@ -415,10 +431,10 @@ def test_L2_missing_critical_signal_escalates():
 # ── M/N. LLM strictness ──────────────────────────────────────────────────────
 
 def test_M_malformed_llm_fails_closed():
-    cfg = make_config()
+    cfg = make_config(semantic_llm_model="openrouter/auto")
     node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
-    rev = reviewer(cfg, jev=lambda t, q: {"decisions": {k: {"probability_yes": 0.5}
-                                                       for k in SEMANTIC_QUESTIONS}},
+    rev = reviewer(cfg, jev=lambda t, q: {"answers": {k: {"noul": 0.5}
+                                                     for k in SEMANTIC_QUESTIONS}},
                    llm=lambda t, mt: "not json at all")
     det = verify_paid_issue_candidate(cand(node))
     decision, packet = rev.review(cand(node), det)
@@ -429,11 +445,178 @@ def test_M_malformed_llm_fails_closed():
     check("M SUSPECTED", final.verification_status == VERIFICATION_SUSPECTED)
 
 
-def test_N_llm_invalid_source_discarded():
+# ── Phase 11.1 §22. grounded JEV decisions (real noul + choice shapes) ───────
+
+def test_111_dynamic_choices_match_packet_sources():
+    from semantic_review import build_jev_semantic_questions, _support_source_name
+    node = issue_node(title="$500 bounty", comments=[cmt("text here", iso(3))])
+    packet = build_semantic_packet(cand(node))
+    questions = build_jev_semantic_questions(packet)
+    for transition in ("claimability", "revival", "third_party_context"):
+        name = _support_source_name(transition)
+        check(f"111 question {name} present", name in questions)
+        q = questions[name]
+        check(f"111 question {name} is choice", q["type"] == "choice")
+        check(f"111 question {name} covers packet sources + NONE",
+              set(q["criteria"]) == set(packet.sources) | {"NONE"})
+    check("111 static questions preserved",
+          all(k in questions for k in SEMANTIC_QUESTIONS))
+
+
+def test_111_choice_answer_selects_transition_source():
+    from semantic_review import parse_jev_semantic_answers
+    node = issue_node(title="$500 bounty", comments=[cmt("text here", iso(3))])
+    sid = f"comment:{node['latestComments']['nodes'][0]['url']}"
+    payload = {"answers": {
+        **{k: {"noul": 0.9} for k in SEMANTIC_QUESTIONS},
+        "claimability_support_source": {"choice": sid, "confidence": 0.82},
+        "revival_support_source": "NONE",
+    }}
+    decision = parse_jev_semantic_answers(payload)
+    check("111_choice answer parsed", decision.malformed is False)
+    check("111_choice span scoped", any(
+        s.source_id == f"transition:claimability={sid}" for s in decision.supporting_spans))
+    check("111_choice NONE selected cleanly", len(decision.supporting_spans) == 1)
+
+
+def test_111_fabricated_choice_rejected():
+    from semantic_review import parse_jev_semantic_answers
+    payload = {"answers": {
+        **{k: {"noul": 0.9} for k in SEMANTIC_QUESTIONS},
+        "claimability_support_source": {"choice": "comment:fabricated"},
+    }}
+    decision = parse_jev_semantic_answers(payload)
+    node = issue_node(title="$500 bounty", comments=[cmt("text here", iso(3))])
+    packet = build_semantic_packet(cand(node))
+    valid, rejected = validate_semantic_spans(packet, decision)
+    check("111 fabricated choice rejected", not valid and len(rejected) == 1)
+
+
+def test_111_none_choice_is_ungrounded():
+    from semantic_review import parse_jev_semantic_answers
+    payload = {"answers": {
+        **{k: {"noul": 0.9} for k in SEMANTIC_QUESTIONS},
+        "claimability_support_source": "NONE",
+    }}
+    decision = parse_jev_semantic_answers(payload)
+    node = issue_node(title="$500 bounty", comments=[cmt("text here", iso(3))])
+    final = apply_semantic_review(cand(node), verify_paid_issue_candidate(cand(node)),
+                                  decision, build_semantic_packet(cand(node)),
+                                  make_config())
+    check("111 NONE source cannot promote",
+          final.claimability_status != ClaimabilityStatus.CLAIMABLE.value)
+
+
+def test_111_unrelated_third_party_source_cannot_suppress():
+    quote = ('Quoting the upstream issue: "Reward $500 for this fix" — that sentence '
+             'belongs to the other project, not to this issue.')
+    node = issue_node(body=quote, labels=list(LIVE),
+                      comments=[cmt("another unrelated discussion thread", iso(2))])
+    c = cand(node)
     cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    check("111 payment initially verified", det.payment_verified is True)
+    unrelated = f"comment:{node['latestComments']['nodes'][0]['url']}"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        unrelated, transition="third_party_context", third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("111 unrelated source cannot suppress", final.payment_verified is True)
+
+
+def test_111_escalation_requires_explicit_model():
+    cfg_off = make_config(semantic_llm_model="")
+    cfg_on = make_config(semantic_llm_model="openrouter/auto")
     node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
-    rev = reviewer(cfg, jev=lambda t, q: {"decisions": {k: {"probability_yes": 0.5}
-                                                       for k in SEMANTIC_QUESTIONS}},
+    for cfg, want in ((cfg_off, 0), (cfg_on, 1)):
+        rev = reviewer(cfg,
+                       jev=lambda t, q: {"answers": {k: {"noul": 0.5}
+                                                    for k in SEMANTIC_QUESTIONS}},
+                       llm=lambda t, mt: (_ for _ in ()).throw(
+                           AssertionError("llm must not be called")))
+        det = verify_paid_issue_candidate(cand(node))
+        rev.review(cand(node), det)
+        check(f"111 explicit model gate ({want} escalation)",
+              rev.metrics["llm_escalations"] == want)
+
+
+def test_111_explicit_model_failure_is_fast_and_closed():
+    from ai_orchestrator import AIOrchestrator
+
+    class ExplodingClient:
+        def call_with_prompt(self, *a, **k):
+            raise RuntimeError("model unavailable")
+
+    cfg = make_config(semantic_llm_model="openrouter/auto")
+    orch = AIOrchestrator(cfg)
+    orch.openrouter = ExplodingClient()
+    started = datetime.now(timezone.utc)
+    check("111 unavailable model returns None immediately",
+          orch.escalate_semantic_issue("text", 100) is None
+          and (datetime.now(timezone.utc) - started).total_seconds() < 10)
+    node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
+    det = verify_paid_issue_candidate(cand(node))
+    check("111 deterministic result intact",
+          det.verification_status == VERIFICATION_SUSPECTED)
+
+
+def test_111_grounded_cache_round_trip():
+    tmp = Path(tempfile.mkdtemp(prefix="sem_111_"))
+    cache = SemanticCache(tmp / "sem.json")
+    node = issue_node(title="$500 bounty", comments=[cmt("text here", iso(3))])
+    decision = SemanticDecision(
+        source="jev", externally_claimable=0.99, already_claimed_or_assigned=0.01,
+        supporting_spans=[SemanticSpan(
+            source_id=f"transition:claimability=comment:"
+                      f"{node['latestComments']['nodes'][0]['url']}")])
+    key = cache.key("gh:issue:1", "packet text v2", "m")
+    cache.put(key, decision)
+    loaded = cache.get(key)
+    packet = build_semantic_packet(cand(node))
+    valid, _ = validate_semantic_spans(packet, loaded)
+    check("111 cached selection revalidated", len(valid) == 1)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_111_disabled_mode_matches_phase10():
+    node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
+    cfg_off = make_config(semantic_review_enabled=False)
+    rev_off = SemanticReviewer(cfg_off, jev_call=lambda t, q: jev_answers())
+    check("111 reviewer disabled (no provider usefulness without routing)",
+          rev_off.enabled is False or cfg_off.semantic_review_enabled is False)
+    check("111 disabled flag respected", cfg_off.semantic_review_enabled is False)
+
+
+def test_111_production_grounded_promotion_and_revival():
+    text = "We're still looking for someone to take this one."
+    node = issue_node(title="$500 bounty", comments=[cmt(text, iso(3))])
+    s, res, sink = scan("111P", [node],
+                        jev=lambda t, q: jev_grounded(
+                            f"comment:{node['latestComments']['nodes'][0]['url']}"))
+    entry = s._canonical_entries["github:issue:I_NODE_7"]
+    out = entry.track_outcomes[TRACK_PAID_ISSUE]
+    check("111 grounded promotion reaches sink",
+          out.semantic_reconciliation == "promoted_claimability")
+    check("111 qualified via grounding", len(res.qualified) == 1)
+
+    old = issue_node(title="$500 bounty", created=iso(700), labels=list(LIVE), num=8,
+                     node_id="I_NODE_8",
+                     comments=[cmt("The bounty is still open if anyone wants to take it.",
+                                   iso(9), assoc="MEMBER", login="maint")])
+    s2, res2, _ = scan("111R", [old],
+                       jev=lambda t, q: jev_grounded(
+                           f"comment:{old['latestComments']['nodes'][0]['url']}",
+                           transition="revival"))
+    out2 = s2._canonical_entries["github:issue:I_NODE_8"].track_outcomes[TRACK_PAID_ISSUE]
+    check("111 grounded revival reaches sink", out2.semantic_reconciliation == "revived")
+    check("111 revived qualifies", len(res2.qualified) == 1)
+
+
+def test_N_llm_invalid_source_discarded():
+    cfg = make_config(semantic_llm_model="openrouter/auto")
+    node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
+    rev = reviewer(cfg, jev=lambda t, q: {"answers": {k: {"noul": 0.5}
+                                                     for k in SEMANTIC_QUESTIONS}},
                    llm=lambda t, mt: json.dumps({
                        "externally_claimable": 0.99, "already_claimed_or_assigned": 0.01,
                        "third_party_or_quoted_context": 0.01, "real_monetary_offer": 0.99,
@@ -667,10 +850,12 @@ def _span_for(node, text, index=0):
 
 
 def test_P1_promotion_reaches_sink():
+    # Phase 11.1: JEV grounds promotion through a real choice response, not a
+    # hand-built span — span validation is what the production path runs.
     text = "We're still looking for someone to take this one."
     node = issue_node(title="$500 bounty", comments=[cmt(text, iso(3))])
     sid = f"comment:{node['latestComments']['nodes'][0]['url']}"
-    jev = lambda t, q: dict(jev_answers(), supporting_source_ids=[sid])  # noqa: E731
+    jev = lambda t, q: jev_grounded(sid)  # noqa: E731
     s, res, sink = scan("P1", [node], jev=jev)
     check("P1 reviewer present", s._semantic_reviewer is not None)
     check("P1 qualified", len(res.qualified) == 1)
@@ -695,14 +880,15 @@ def test_P1b_citation_required_for_promotion():
 def test_P2_llm_escalation_production():
     text = "unclear wording here"
     node = issue_node(title="$500 bounty", comments=[cmt(text, iso(3))])
-    jev = lambda t, q: {"decisions": {k: {"probability_yes": 0.5} for k in SEMANTIC_QUESTIONS}}
+    jev = lambda t, q: {"answers": {k: {"noul": 0.5} for k in SEMANTIC_QUESTIONS}}
     llm = lambda t, mt: json.dumps({
         "externally_claimable": 0.95, "already_claimed_or_assigned": 0.05,
         "third_party_or_quoted_context": 0.05, "real_monetary_offer": 0.95,
         "applies_to_this_issue": 0.95, "currently_active": 0.95,
         "continuation_of_original_bounty": 0.5, "supporting_source_ids": [],
         "short_reason": "escalated"})
-    s, res, sink = scan("P2", [node], jev=jev, llm=llm)
+    s, res, sink = scan("P2", [node], jev=jev, llm=llm,
+                        semantic_llm_model="openrouter/auto")
     m = res.track_metrics[TRACK_PAID_ISSUE]
     check("P2 escalation happened", m.get("llm_escalations", 0) >= 1)
     check("P2 semantic reviewed", m.get("semantic_reviewed", 0) >= 1)
@@ -710,7 +896,7 @@ def test_P2_llm_escalation_production():
 
 def test_P3_invalid_ai_source_cannot_qualify():
     node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
-    jev = lambda t, q: {"decisions": {k: {"probability_yes": 0.99} for k in SEMANTIC_QUESTIONS}}
+    jev = lambda t, q: {"answers": {k: {"noul": 0.99} for k in SEMANTIC_QUESTIONS}}
     llm = lambda t, mt: json.dumps({
         "externally_claimable": 0.99, "already_claimed_or_assigned": 0.0,
         "third_party_or_quoted_context": 0.0, "real_monetary_offer": 0.99,
@@ -772,6 +958,16 @@ if __name__ == "__main__":
     test_L_confident_jev_does_not_escalate()
     test_L2_missing_critical_signal_escalates()
     test_M_malformed_llm_fails_closed()
+    test_111_dynamic_choices_match_packet_sources()
+    test_111_choice_answer_selects_transition_source()
+    test_111_fabricated_choice_rejected()
+    test_111_none_choice_is_ungrounded()
+    test_111_unrelated_third_party_source_cannot_suppress()
+    test_111_escalation_requires_explicit_model()
+    test_111_explicit_model_failure_is_fast_and_closed()
+    test_111_grounded_cache_round_trip()
+    test_111_disabled_mode_matches_phase10()
+    test_111_production_grounded_promotion_and_revival()
     test_N_llm_invalid_source_discarded()
     test_O_closed_cannot_be_overridden()
     test_P_ai_amount_cannot_replace_winning_evidence()

@@ -187,21 +187,29 @@ class OpenRouterAnalyzer:
     # ── API Call with Retry ───────────────────────────────────────────────
 
     def call_with_prompt(self, sys_prompt: str, user_prompt: str, target_name: str,
-                         model: Optional[str] = None, max_tokens: Optional[int] = None) -> str:
+                         model: Optional[str] = None, max_tokens: Optional[int] = None,
+                         allow_model_rotation: bool = True) -> str:
         """Phase 11: raw chat call for the semantic escalation layer.
 
-        Reuses the existing retry/rotation client. `model` is any OpenRouter model
-        id supplied by configuration (free or paid) — never hardcoded here.
+        Phase 11.1 §14–§15: the semantic path always passes ONE explicit model and
+        never rotates — a missing/unavailable explicit model fails immediately so a
+        scan can never block for minutes in the rotating free fleet.
         """
         return self._call_openrouter(sys_prompt, user_prompt, target_name,
-                                     model=model, max_tokens=max_tokens)
+                                     model=model, max_tokens=max_tokens,
+                                     allow_model_rotation=allow_model_rotation)
 
     def _call_openrouter(self, sys_prompt: str, user_prompt: str, target_name: str,
                          model: Optional[str] = None,
-                         max_tokens: Optional[int] = None) -> str:
+                         max_tokens: Optional[int] = None,
+                         allow_model_rotation: bool = True) -> str:
         """
         Call the OpenRouter chat completions API with model rotation, retry and backoff.
         Returns the raw assistant message content string.
+
+        Phase 11.1 §14–§15: when an explicit model is pinned (semantic path), the
+        fleet is NOT rotated — a 429/402/404 on the configured model raises
+        immediately instead of wandering through minutes of free-model retries.
         """
         logger.debug(
             "OpenRouter prompt for %s:\n%s\n%s",
@@ -213,6 +221,7 @@ class OpenRouterAnalyzer:
         attempt = 1
         last_exception: Optional[Exception] = None
         models_tried_this_request = 0
+        pinned = bool(model and str(model).strip())
 
         while attempt <= self.MAX_RETRIES:
             current_model = model or self._models[self._model_index]
@@ -254,6 +263,10 @@ class OpenRouterAnalyzer:
 
                 # Check for rate limit, free limit hit, or model retired/unavailable (404)
                 if response.status_code in (429, 402, 404):
+                    if pinned and not allow_model_rotation:
+                        raise OpenRouterAnalyzerError(
+                            f"Configured model {current_model} returned HTTP "
+                            f"{response.status_code}: {response.text[:200]}")
                     models_tried_this_request += 1
                     next_model_index = (self._model_index + 1) % len(self._models)
                     next_model = self._models[next_model_index]

@@ -50,7 +50,27 @@ from models import (
 
 logger = logging.getLogger("gitscan.semantic")
 
-SEMANTIC_SCHEMA_VERSION = "1"
+SEMANTIC_SCHEMA_VERSION = "2"
+
+SOURCE_NONE = "NONE"
+
+# Three grounded transitions (§9–§10 of the task spec). Each gets one JEV
+# source-selection choice paired with its atomic probabilities.
+_GROUNDED_TRANSITIONS = ("claimability", "revival", "third_party_context")
+
+_TRANSITION_QUESTION = {
+    "claimability": (
+        "Which supplied source most directly supports whether an external "
+        "contributor can CURRENTLY claim or start this task? Choose NONE if no "
+        "source directly supports that conclusion."),
+    "revival": (
+        "Which supplied source most directly proves that this OLD bounty has been "
+        "explicitly continued or revived recently? Choose NONE if none does."),
+    "third_party_context": (
+        "Which supplied source most directly shows that the apparent reward is "
+        "quoted, documented, copied, mirrored, or belongs to another "
+        "project/issue rather than this task? Choose NONE if none does."),
+}
 
 # The seven atomic questions (§3). Independent, never one "is this a valid bounty".
 SEMANTIC_QUESTIONS: Dict[str, Dict[str, Any]] = {
@@ -130,6 +150,34 @@ _CRITICAL_SIGNALS = (
     "already_claimed_or_assigned",
     "third_party_or_quoted_context",
 )
+
+
+def _support_source_name(transition: str) -> str:
+    return f"{transition}_support_source"
+
+
+def build_jev_semantic_questions(packet: SemanticPacket) -> Dict[str, Dict[str, Any]]:
+    """Phase 11.1 §3–§5: the 7 static atomic decisions + 3 dynamic source choices.
+
+    The choices list exactly the packet's source IDs (plus NONE), sorted so the
+    same packet always asks the same questions. Reuses the rubric shape JEV
+    already answers (`type: choice`, `instructions`, `criteria`).
+    """
+    questions = dict(SEMANTIC_QUESTIONS)
+    criteria = {SOURCE_NONE: "No supplied source directly supports this conclusion"}
+    for sid in sorted(packet.sources):
+        src = packet.sources[sid]
+        label = sid[:90]
+        criteria[sid] = (
+            f"{src.kind} by {src.actor or 'unknown'} ({src.actor_association or 'unknown'})"
+            f"{(' at ' + src.timestamp) if src.timestamp else ''}: {label}")
+    for transition in _GROUNDED_TRANSITIONS:
+        questions[_support_source_name(transition)] = {
+            "type": "choice",
+            "instructions": _TRANSITION_QUESTION[transition],
+            "criteria": dict(criteria),
+        }
+    return questions
 
 
 # ── Typed semantic models (§2) ────────────────────────────────────────────────
@@ -332,23 +380,28 @@ def validate_semantic_spans(
     valid: List[SemanticSpan] = []
     rejected: List[SemanticSpan] = []
     for span in decision.supporting_spans:
-        src = packet.source(span.source_id)
+        raw_id = span.source_id
+        if raw_id.startswith("transition:"):
+            # Transition-scoped citation: validate the underlying source id.
+            raw_id = raw_id.split("=", 1)[-1] if "=" in raw_id else ""
+        src = packet.source(raw_id)
         if src is None:
             rejected.append(span)
             continue
-        if span.text and _norm(span.text) not in _norm(src.text):
+        probe = span.model_copy(update={"source_id": raw_id})
+        if probe.text and _norm(probe.text) not in _norm(src.text):
             rejected.append(span)
             continue
-        if span.actor and _norm(span.actor) != _norm(src.actor):
+        if probe.actor and _norm(probe.actor) != _norm(src.actor):
             rejected.append(span)
             continue
-        if span.actor_association and _norm(span.actor_association) != _norm(src.actor_association):
+        if probe.actor_association and _norm(probe.actor_association) != _norm(src.actor_association):
             rejected.append(span)
             continue
-        if span.timestamp and _norm(span.timestamp) != _norm(src.timestamp):
+        if probe.timestamp and _norm(probe.timestamp) != _norm(src.timestamp):
             rejected.append(span)
             continue
-        if span.source_url and _norm(span.source_url) != _norm(src.url):
+        if probe.source_url and _norm(probe.source_url) != _norm(src.url):
             rejected.append(span)
             continue
         valid.append(span)
@@ -357,7 +410,10 @@ def validate_semantic_spans(
 
 def _has_authoritative_valid_span(packet: SemanticPacket, spans: List[SemanticSpan]) -> bool:
     for span in spans:
-        src = packet.source(span.source_id)
+        raw_id = span.source_id
+        if raw_id.startswith("transition:"):
+            raw_id = raw_id.split("=", 1)[-1] if "=" in raw_id else ""
+        src = packet.source(raw_id)
         if src is None:
             continue
         if _authoritative_association(src.actor_association) and src.timestamp:
@@ -408,11 +464,25 @@ def parse_jev_semantic_answers(payload: Any) -> SemanticDecision:
         return SemanticDecision(source="jev", malformed=True,
                                 reason="malformed JEV payload (no recognizable decisions)")
     decision = SemanticDecision(source="jev", **values)
-    # §6: decisions must cite the deterministic source ids they rely on.
+    # Phase 11.1 §7: typed source selections via the existing JEV choice parser.
+    from jev_analyzer import parse_choice
+    selected: List[str] = []
+    for transition in _GROUNDED_TRANSITIONS:
+        name = _support_source_name(transition)
+        answer = (decisions or {}).get(name)
+        if answer is None or answer == SOURCE_NONE:
+            continue
+        picked = parse_choice(answer, default_choice=SOURCE_NONE)
+        if picked.is_present and picked.selected != SOURCE_NONE and picked.selected:
+            # Transition tag keeps each citation scoped to its own decision.
+            decision.supporting_spans.append(
+                SemanticSpan(source_id=f"transition:{transition}={picked.selected}"))
+            selected.append(picked.selected)
+    # Legacy/future shape: JEV may cite ids in a supporting_source_ids list.
     ids = payload.get("supporting_source_ids") or (decisions or {}).get("supporting_source_ids")
     if isinstance(ids, list):
         for sid in ids[:5]:
-            if isinstance(sid, str):
+            if isinstance(sid, str) and sid not in selected:
                 decision.supporting_spans.append(SemanticSpan(source_id=sid))
     return decision
 
@@ -538,6 +608,7 @@ class SemanticReviewer:
         self.now = now
         self.metrics: Dict[str, int] = {
             "semantic_reviewed": 0, "jev_calls": 0, "jev_resolved": 0, "jev_failures": 0,
+            "jev_grounded": 0, "jev_ungrounded": 0, "jev_reconciled": 0,
             "llm_escalations": 0, "llm_successes": 0, "llm_failures": 0,
             "semantic_cache_hits": 0, "semantic_cache_misses": 0,
             "semantic_unresolved": 0, "input_tokens": 0, "output_tokens": 0,
@@ -601,7 +672,7 @@ class SemanticReviewer:
             self.metrics["semantic_reviewed"] += 1
             self.metrics["jev_calls"] += 1
             try:
-                raw = self.jev_call(packet.text, SEMANTIC_QUESTIONS)
+                raw = self.jev_call(packet.text, build_jev_semantic_questions(packet))
                 self._record_usage(raw)
                 decision = parse_jev_semantic_answers(raw)
                 if decision.malformed:
@@ -615,7 +686,16 @@ class SemanticReviewer:
 
         low = self.config.jev_semantic_low_threshold
         high = self.config.jev_semantic_high_threshold
-        if (self.llm_call is not None and self.config.semantic_llm_enabled
+        model = (self.config.semantic_llm_model or "").strip()
+        # Phase 11.1 §17: resolved-with-grounding is its own funnel stage.
+        if decision is not None and not decision.malformed:
+            valid, _rejected = validate_semantic_spans(packet, decision)
+            decision.supporting_spans = valid
+            if valid:
+                self.metrics["jev_grounded"] += 1
+            else:
+                self.metrics["jev_ungrounded"] += 1
+        if (self.llm_call is not None and self.config.semantic_llm_enabled and model
                 and should_escalate_to_llm(decision, low, high)):
             self.metrics["llm_escalations"] += 1
             try:
@@ -626,10 +706,12 @@ class SemanticReviewer:
                 else:
                     self.metrics["llm_successes"] += 1
                     decision = escalated
-                    if self.jev_call is not None:
-                        # JEV ran but stayed ambiguous; the escalation answered.
-                        self.metrics["jev_resolved"] -= 1
-                        self.metrics["jev_failures"] += 1
+                    valid, _rejected = validate_semantic_spans(packet, decision)
+                    decision.supporting_spans = valid
+                    if valid:
+                        self.metrics["jev_grounded"] += 1
+                    else:
+                        self.metrics["jev_ungrounded"] += 1
             except Exception as exc:                    # §22 provider failure
                 self.metrics["llm_failures"] += 1
                 logger.warning("LLM semantic escalation failed (fail closed): %s", exc)
@@ -649,7 +731,43 @@ class SemanticReviewer:
         return decision, packet
 
 
-# ── Reconciliation (§7, §18, §19, §20) ───────────────────────────────────────
+# ── Transition-scoped grounding (§8–§9) ──────────────────────────────────────
+
+def _raw_source_id(span: SemanticSpan) -> str:
+    raw_id = span.source_id or ""
+    if raw_id.startswith("transition:"):
+        return raw_id.split("=", 1)[-1] if "=" in raw_id else ""
+    return raw_id
+
+
+def _transition_span_source(decision: SemanticDecision, transition: str) -> str:
+    """The underlying source id JEV selected FOR one specific transition."""
+    for span in decision.supporting_spans:
+        sid = span.source_id or ""
+        if sid.startswith(f"transition:{transition}="):
+            return sid.split("=", 1)[-1]
+    return ""
+
+
+def _selected_span_is_valid(packet: SemanticPacket, valid: List[SemanticSpan],
+                            transition: str) -> bool:
+    wanted = _transition_span_source(
+        SemanticDecision(source="", supporting_spans=valid), transition)
+    if not wanted:
+        return False
+    return packet.source(wanted) is not None
+
+
+def _selected_span_is_authoritative(packet: SemanticPacket, valid: List[SemanticSpan],
+                                    transition: str) -> bool:
+    """The SELECTED source (not just any valid span) must be authoritative."""
+    wanted = _transition_span_source(
+        SemanticDecision(source="", supporting_spans=valid), transition)
+    if not wanted:
+        return False
+    src = packet.source(wanted)
+    return (src is not None
+            and _authoritative_association(src.actor_association) and bool(src.timestamp))
 
 def _high(decision: SemanticDecision, name: str, high: float) -> bool:
     value = getattr(decision, name)
@@ -661,12 +779,36 @@ def _low(decision: SemanticDecision, name: str, low: float) -> bool:
     return value is not None and value <= low
 
 
+def _selected_source_ties_to_winning_payment(
+    candidate: Candidate, det: VerificationResult, packet: SemanticPacket, source_id: str,
+) -> bool:
+    """Phase 11.1 §9: suppression only when the SELECTED source IS the winning
+    payment source or holds the exact winning payment claim.
+
+    An unrelated source elsewhere in the issue — even one that is itself quoted —
+    can never suppress the payment that was actually verified.
+    """
+    winning = det.winning_payment_evidence
+    claim = (det.payment_claim or "").strip()
+    src = packet.source(source_id)
+    if src is None or winning is None or not claim:
+        return False
+    if source_id == "winning_payment_evidence":
+        return True
+    if (winning.source_kind or "") and src.kind == winning.source_kind:
+        return True
+    if claim and _norm(claim) in _norm(src.text):
+        return True
+    return False
+
+
 def apply_semantic_review(
     candidate: Candidate,
     det: VerificationResult,
     decision: Optional[SemanticDecision],
     packet: SemanticPacket,
     config: ScanConfig,
+    reviewer: "SemanticReviewer | None" = None,
 ) -> VerificationResult:
     """Centralized reconciliation: the ONLY place semantics change a result.
 
@@ -692,18 +834,27 @@ def apply_semantic_review(
     # real Candidate sources before any reconciliation decision is taken.
     valid_spans, _rejected = validate_semantic_spans(packet, decision)
     decision.supporting_spans = valid_spans
-    authoritative_span = _has_authoritative_valid_span(packet, valid_spans)
+    authoritative_any = _has_authoritative_valid_span(packet, valid_spans)
+    claimability_src = _transition_span_source(decision, "claimability")
+    revival_src = _transition_span_source(decision, "revival")
+    third_party_src = _transition_span_source(decision, "third_party_context")
 
     # 1. SUPPRESS: the apparent payment is quoted/third-party context (§17).
+    # Requires the SELECTED source to be the winning-payment source (or hold the
+    # exact winning claim) — an unrelated source elsewhere cannot suppress.
     if (_high(decision, "third_party_or_quoted_context", high)
-            and valid_spans
-            and det.payment_verified):
+            and third_party_src
+            and _selected_span_is_valid(packet, valid_spans, "third_party_context")
+            and det.payment_verified
+            and _selected_source_ties_to_winning_payment(candidate, det, packet,
+                                                         third_party_src)):
         suppressed = verify_paid_issue_candidate(candidate, payment_suppressed=True, **kw)
         return _annotate(
             suppressed, decision, packet, "suppressed_payment",
             f"semantic suppression: third_party_or_quoted_context="
             f"{decision.third_party_or_quoted_context:.2f} with validated span "
-            f"[{valid_spans[0].source_id}]")
+            f"[{third_party_src}]",
+            reconciled=reviewer)
 
     # 2. PROMOTE claimability when payment is proven and the work is available.
     claim = det.claimability_status
@@ -711,7 +862,8 @@ def apply_semantic_review(
             and claim in (ClaimabilityStatus.UNKNOWN.value, ClaimabilityStatus.CONFLICTED.value)
             and _high(decision, "externally_claimable", high)
             and _low(decision, "already_claimed_or_assigned", low)
-            and authoritative_span):
+            and claimability_src
+            and _selected_span_is_authoritative(packet, valid_spans, "claimability")):
         promoted = verify_paid_issue_candidate(
             candidate, claimability_override=ClaimabilityStatus.CLAIMABLE, **kw)
         if promoted.claimability_status == ClaimabilityStatus.CLAIMABLE.value:
@@ -719,7 +871,8 @@ def apply_semantic_review(
                 promoted, decision, packet, "promoted_claimability",
                 f"semantic claimability promotion: externally_claimable="
                 f"{decision.externally_claimable:.2f} cited by authorized source "
-                f"[{valid_spans[0].source_id}]")
+                f"[{claimability_src}]",
+                reconciled=reviewer)
 
     # 3. REVIVE a stale but authoritative continuation (§19).
     fresh = det.freshness_status
@@ -728,7 +881,8 @@ def apply_semantic_review(
             and fresh_value == FreshnessStatus.STALE.value
             and _high(decision, "continuation_of_original_bounty", high)
             and _high(decision, "currently_active", high)
-            and authoritative_span):
+            and revival_src
+            and _selected_span_is_authoritative(packet, valid_spans, "revival")):
         revived = verify_paid_issue_candidate(
             candidate, freshness_override=FreshnessStatus.REVIVED,
             claimability_override=(ClaimabilityStatus.CLAIMABLE
@@ -741,7 +895,8 @@ def apply_semantic_review(
                 revived, decision, packet, "revived",
                 f"semantic revival: continuation_of_original_bounty="
                 f"{decision.continuation_of_original_bounty:.2f} cited by authorized source "
-                f"[{valid_spans[0].source_id}]")
+                f"[{revival_src}]",
+                reconciled=reviewer)
 
     return det
 
@@ -752,7 +907,10 @@ def _annotate(
     packet: SemanticPacket,
     reconciliation: str,
     reason: str,
+    reconciled: "SemanticReviewer | None" = None,
 ) -> VerificationResult:
+    if reconciled is not None:
+        reconciled.metrics["jev_reconciled"] += 1
     return result.model_copy(update={
         "semantic_reviewed": True,
         "semantic_source": decision.source,

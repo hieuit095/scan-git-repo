@@ -788,16 +788,18 @@ class Scanner:
                 )
                 logger.info(
                     "[SEMANTIC] paid_issue: reviewed=%d promoted=%d revived=%d suppressed=%d | "
-                    "jev_calls=%d jev_resolved=%d jev_failures=%d llm_escalations=%d "
-                    "llm_successes=%d llm_failures=%d cache_hits=%d cache_misses=%d "
-                    "unresolved=%d escalation_rate=%.3f",
+                    "jev_calls=%d jev_resolved=%d jev_failures=%d jev_grounded=%d jev_ungrounded=%d "
+                    "jev_reconciled=%d llm_escalations=%d llm_successes=%d llm_failures=%d "
+                    "cache_hits=%d cache_misses=%d unresolved=%d escalation_rate=%.3f",
                     m["semantic_reviewed"], m["semantic_promoted_claimability"],
                     m["semantic_revived"], m["semantic_suppressed_false_payment_context"],
                     m.get("jev_calls", 0), m.get("jev_resolved", 0), m.get("jev_failures", 0),
+                    m.get("jev_grounded", 0), m.get("jev_ungrounded", 0),
+                    m.get("jev_reconciled", 0),
                     m.get("llm_escalations", 0), m.get("llm_successes", 0),
                     m.get("llm_failures", 0), m.get("semantic_cache_hits", 0),
                     m.get("semantic_cache_misses", 0), m.get("semantic_unresolved", 0),
-                    (m.get("llm_escalations", 0) / m["jev_calls"]) if m.get("jev_calls") else 0.0,
+                    m.get("llm_escalation_rate", 0.0),
                 )
                 logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
@@ -1184,6 +1186,11 @@ class Scanner:
                 if self._semantic_reviewer is not None:
                     for key, value in self._semantic_reviewer.metrics.items():
                         entry_metrics[key] = value
+                entry_metrics["semantic_cache_hits"] = entry_metrics.get("semantic_cache_hits", 0)
+                entry_metrics["semantic_cache_misses"] = entry_metrics.get("semantic_cache_misses", 0)
+                calls = entry_metrics.get("jev_calls", 0)
+                entry_metrics["llm_escalation_rate"] = (
+                    entry_metrics.get("llm_escalations", 0) / calls if calls else 0.0)
                 entry_metrics["discovered_actionable_paid"] = act["discovered"]
                 entry_metrics["payment_verified_actionable_paid"] = act["payment_verified"]
                 entry_metrics["claimable_actionable_paid"] = act["claimable"]
