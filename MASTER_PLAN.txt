@@ -1,0 +1,2027 @@
+# MASTER PROJECT PLAN
+
+## AI Money Opportunity Discovery System
+
+**Status:** Active project constitution
+**Scope:** `scan-git-repo`
+**Primary goal:** Tìm các cơ hội mã nguồn mở mà contributor bên ngoài có thể **thực sự kiếm tiền**, với độ chính xác đủ cao để chuyển thẳng sang hệ thống agent thực hiện công việc.
+
+---
+
+# 1. NORTH STAR — MỤC TIÊU DUY NHẤT CỦA DỰ ÁN
+
+Dự án tồn tại để trả lời câu hỏi:
+
+> **“Hiện tại có những công việc open-source nào mà một contributor bên ngoài có thể nhận, hoàn thành và được trả tiền?”**
+
+Một target có giá trị khi nó thỏa mãn đồng thời:
+
+```text
+REAL MONEY
++
+APPLIES TO THIS TASK
++
+EXTERNAL CONTRIBUTOR ALLOWED
++
+CURRENTLY CLAIMABLE
++
+CURRENTLY ACTIVE
++
+ENOUGH SOURCE EVIDENCE
+```
+
+Output lý tưởng không phải:
+
+```text
+10,000 repositories
+```
+
+hay:
+
+```text
+1,000 possible bounties
+```
+
+mà là một danh sách nhỏ hơn nhưng có thể hành động:
+
+```text
+repo
+issue/task
+reward amount
+payment evidence
+claimability evidence
+current status
+source URL
+confidence/review state
+```
+
+Sau đó một hệ thống khác có thể:
+
+```text
+select target
+→ clone repo
+→ analyze
+→ implement/fix
+→ test
+→ submit PR
+```
+
+`scan-git-repo` chỉ chịu trách nhiệm về:
+
+```text
+DISCOVERY
++
+QUALIFICATION
++
+OPPORTUNITY INTELLIGENCE
+```
+
+Không biến dự án này thành agent coding, agent pentest hay agent submission.
+
+---
+
+# 2. PRODUCT SCOPE
+
+Production hiện tập trung vào bốn loại cơ hội:
+
+| Track        | Ý nghĩa                                               |
+| ------------ | ----------------------------------------------------- |
+| `paid_issue` | Issue/task cụ thể có bounty/reward                    |
+| `paid_repo`  | Repository có chương trình trả tiền cho contributor   |
+| `security`   | Bug bounty / security reward                          |
+| `grant`      | Developer grant mà contributor bên ngoài có thể apply |
+
+`friendly_repo` không thuộc mục tiêu kiếm tiền hiện tại.
+
+Code legacy có thể tiếp tục parse để backward compatibility nhưng:
+
+```text
+friendly-only
+```
+
+không được:
+
+```text
+discover mặc định
+qualify
+ghi vào money output
+ảnh hưởng final decision
+```
+
+---
+
+# 3. NON-GOALS
+
+Dự án KHÔNG nhằm trở thành:
+
+```text
+general GitHub search engine
+repository reputation engine
+AI coding agent
+pentest engine
+PR submission bot
+multi-agent research framework
+general-purpose LLM orchestration platform
+fraud-detection platform
+analytics dashboard khổng lồ
+```
+
+Nếu một feature không giúp rõ ràng cho:
+
+```text
+tìm opportunity
+xác minh opportunity
+xếp opportunity vào actionable/review/reject
+```
+
+thì mặc định:
+
+```text
+DO NOT BUILD
+```
+
+---
+
+# 4. DESIGN PHILOSOPHY
+
+Kiến trúc phải tuân theo:
+
+```text
+SEARCH BROADLY
+
+EXTRACT FACTS DETERMINISTICALLY
+
+UNDERSTAND SEMANTICS CHEAPLY
+
+ESCALATE ONLY WHEN NECESSARY
+
+VERIFY ZERO-TRUST
+
+OUTPUT ACTIONABLE TARGETS
+```
+
+Không theo hướng:
+
+```text
+SEARCH
+→ thêm regex
+→ thêm regex
+→ thêm state machine
+→ thêm agent
+→ thêm judge
+→ thêm consensus
+→ thêm abstraction
+```
+
+---
+
+# 5. TARGET ARCHITECTURE
+
+Kiến trúc đích:
+
+```text
+                 GitHub
+                   │
+                   ▼
+        ┌───────────────────────┐
+        │  Discovery Layer      │
+        │  High Recall          │
+        └───────────┬───────────┘
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │ Deterministic Facts   │
+        │                       │
+        │ actor                 │
+        │ association           │
+        │ issue state           │
+        │ timestamps            │
+        │ labels                │
+        │ assignees             │
+        │ money tokens          │
+        │ URLs                  │
+        └───────────┬───────────┘
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │ Deterministic Fast    │
+        │ Verification          │
+        │                       │
+        │ obvious positive      │
+        │ obvious negative      │
+        └───────────┬───────────┘
+                    │
+                    ▼
+              ambiguous?
+              /        \
+            no          yes
+            │            │
+            │            ▼
+            │       ┌──────────┐
+            │       │   JEV    │
+            │       │ System 1 │
+            │       └────┬─────┘
+            │            │
+            │         ambiguous?
+            │          /      \
+            │        no        yes
+            │        │          │
+            │        │          ▼
+            │        │     Cheap LLM
+            │        │      Reviewer
+            │        │          │
+            └────────┴────┬─────┘
+                          │
+                          ▼
+               ┌──────────────────┐
+               │ Source Validation│
+               └────────┬─────────┘
+                        │
+                        ▼
+               ┌──────────────────┐
+               │ Python Final Gate│
+               └────────┬─────────┘
+                        │
+           ┌────────────┼────────────┐
+           ▼            ▼            ▼
+       QUALIFIED       REVIEW       REJECT
+```
+
+---
+
+# 6. RESPONSIBILITY BOUNDARIES
+
+Đây là phần quan trọng nhất của toàn bộ project.
+
+## 6.1 GitHub / deterministic code owns FACTS
+
+Python/GitHub data luôn là authority cho:
+
+```text
+issue state
+repository
+issue number
+actor login
+actor association
+timestamps
+labels
+assignees
+source URL
+comment identity
+money text
+raw body
+raw title
+```
+
+AI không được thay đổi các fact này.
+
+---
+
+## 6.2 Deterministic Python owns EVIDENCE AUTHORITY
+
+Python quyết định:
+
+```text
+OWNER
+MEMBER
+COLLABORATOR
+trusted platform bot
+random commenter
+```
+
+AI không được nói:
+
+```text
+"This user looks like a maintainer."
+```
+
+để nâng authority.
+
+---
+
+## 6.3 JEV owns CHEAP SEMANTIC INTERPRETATION
+
+JEV dùng cho:
+
+```text
+text này có thực sự là offer không?
+
+reward có áp dụng cho chính issue này không?
+
+maintainer đang nói task vẫn active không?
+
+external contributor có thể nhận không?
+
+đây có phải quoted/example/documentation text không?
+
+old bounty có đang được maintainer revive không?
+```
+
+JEV không tạo Evidence.
+
+---
+
+## 6.4 General LLM owns AMBIGUOUS SEMANTIC REVIEW
+
+LLM chỉ chạy khi:
+
+```text
+JEV ambiguous
+
+JEV signals conflict
+
+JEV malformed
+
+deterministic result và JEV disagree
+
+context cần đọc sâu hơn
+```
+
+Một candidate bình thường không được gọi nhiều LLM.
+
+---
+
+## 6.5 Python owns FINAL DECISION
+
+Python luôn là final authority.
+
+Không tồn tại:
+
+```text
+AI says VERIFIED
+→ qualified
+```
+
+Chỉ tồn tại:
+
+```text
+AI semantic interpretation
+→ validate supporting source
+→ deterministic policy
+→ qualified/review/reject
+```
+
+---
+
+# 7. CORE DOMAIN MODEL
+
+Giữ domain model nhỏ.
+
+Một paid opportunity về mặt business chỉ cần ba semantic dimensions:
+
+```text
+PAYMENT
+CLAIMABILITY
+LIVENESS
+```
+
+Có thể biểu diễn nội bộ:
+
+```text
+PAYMENT
+VERIFIED / NEGATIVE / UNKNOWN / CONFLICTED
+
+CLAIMABILITY
+CLAIMABLE / UNAVAILABLE / UNKNOWN / CONFLICTED
+
+LIVENESS
+FRESH / REVIVED / STALE / UNKNOWN
+```
+
+Không thêm semantic state mới trừ khi:
+
+```text
+không thể biểu diễn đúng bằng ba dimension này
+AND
+có live production case chứng minh
+```
+
+Không tạo state chỉ vì:
+
+```text
+"có thể hữu ích sau này"
+```
+
+---
+
+# 8. FINAL QUALIFICATION CONTRACT
+
+Đối với `paid_issue`:
+
+```text
+QUALIFIED
+=
+payment == VERIFIED
+AND
+claimability == CLAIMABLE
+AND
+liveness IN {FRESH, REVIVED}
+AND
+authoritative payment evidence exists
+AND
+payable opportunity type exists
+AND
+final zero-trust gate passes
+```
+
+JEV/LLM không thay đổi contract này.
+
+Chúng chỉ hỗ trợ xác định:
+
+```text
+claimability
+liveness/revival
+context validity
+```
+
+từ source text.
+
+---
+
+# 9. EVIDENCE CONTRACT
+
+Một evidence hợp lệ phải có tối thiểu:
+
+```text
+source kind
+source URL
+source text / extracted claim
+actor
+actor association
+timestamp
+evidence type
+authority
+```
+
+Canonical payment amount phải luôn đến từ:
+
+```text
+winning payment evidence
+```
+
+Không được:
+
+```text
+scan toàn body và lấy money token đầu tiên
+```
+
+để ghi final amount.
+
+Nếu không thể xác định amount từ winning evidence:
+
+```text
+amount = unknown
+```
+
+Không đoán.
+
+---
+
+# 10. AI EVIDENCE BOUNDARY
+
+Nguyên tắc vĩnh viễn:
+
+```text
+AI IS NOT EVIDENCE
+```
+
+AI được phép:
+
+```text
+interpret existing source
+classify semantic meaning
+identify likely relevant source spans
+explain ambiguity
+```
+
+AI không được:
+
+```text
+create source
+create actor
+create role
+create timestamp
+create amount
+create payment evidence
+create claimability evidence from nothing
+```
+
+Nếu AI trả:
+
+```text
+supporting source = comment:1234
+```
+
+Python phải xác minh:
+
+```text
+comment:1234 tồn tại
+
+text khớp
+
+actor khớp
+
+association khớp
+
+timestamp khớp
+```
+
+Nếu không:
+
+```text
+discard semantic result
+```
+
+---
+
+# 11. JEV STRATEGY
+
+JEV là default semantic model vì:
+
+```text
+structured decisions
+cheap
+fast
+good for atomic classification
+```
+
+Không hỏi:
+
+```text
+"Is this a valid bounty?"
+```
+
+Hỏi atomic questions:
+
+```text
+real monetary offer?
+
+applies to this issue?
+
+currently active?
+
+externally claimable?
+
+already claimed/assigned?
+
+third-party / quoted context?
+
+continuation of old bounty?
+```
+
+Các probability phải được giữ nguyên.
+
+Không convert sớm:
+
+```text
+0.51 → True
+```
+
+---
+
+# 12. LLM ESCALATION STRATEGY
+
+LLM là:
+
+```text
+SECOND-LINE REVIEWER
+```
+
+không phải:
+
+```text
+PRIMARY ANALYZER
+```
+
+Target bình thường:
+
+```text
+Python
+→ JEV
+→ Python
+```
+
+Target khó:
+
+```text
+Python
+→ JEV
+→ cheap LLM
+→ Python
+```
+
+Không:
+
+```text
+JEV
+→ Model A
+→ Model B
+→ critic
+→ judge
+→ consensus
+```
+
+Maximum:
+
+```text
+1 JEV pass
++
+1 LLM escalation
+```
+
+cho cùng một semantic packet/version.
+
+---
+
+# 13. MODEL CONFIGURATION
+
+Models phải configurable.
+
+JEV:
+
+```text
+JEV_MODEL
+```
+
+Semantic LLM:
+
+```text
+SEMANTIC_LLM_MODEL
+```
+
+Có thể cấu hình:
+
+```text
+OpenRouter free model
+
+cheap fixed model
+
+stronger model
+```
+
+Business logic không được chứa:
+
+```text
+if model == "deepseek..."
+```
+
+hoặc:
+
+```text
+if model == "qwen..."
+```
+
+Model selection là configuration concern.
+
+---
+
+# 14. COST ARCHITECTURE
+
+Mục tiêu:
+
+```text
+GitHub + Python:
+100% candidates
+
+JEV:
+only semantic candidates
+
+General LLM:
+small ambiguous subset
+```
+
+Không optimize chi phí bằng cách làm giảm accuracy.
+
+Nhưng không được dùng expensive LLM cho vấn đề deterministic code đã giải được.
+
+Theo dõi:
+
+```text
+candidates discovered
+deterministic resolved
+JEV reviewed
+JEV resolved
+LLM escalated
+LLM resolved
+unresolved
+
+JEV calls
+LLM calls
+tokens
+cost
+cache hits
+```
+
+---
+
+# 15. SEMANTIC CACHE
+
+Semantic analysis phải cache.
+
+Cache key dựa trên:
+
+```text
+canonical candidate ID
+relevant source hash
+JEV model
+LLM model
+semantic schema version
+```
+
+Không cache đơn giản:
+
+```text
+issue URL
+```
+
+vì issue có thể thay đổi.
+
+Nếu:
+
+```text
+comment mới
+body thay đổi
+model thay đổi
+semantic schema thay đổi
+```
+
+→ cache miss.
+
+---
+
+# 16. DISCOVERY STRATEGY
+
+Discovery ưu tiên HIGH RECALL.
+
+Current families có thể giữ:
+
+```text
+bounty keywords
+monetary signals
+platform terms
+bounty labels
+bot-command signals
+actionable-paid
+```
+
+Không yêu cầu query phải prove payment.
+
+Search hit chỉ là:
+
+```text
+candidate
+```
+
+không phải:
+
+```text
+verified opportunity
+```
+
+---
+
+# 17. QUERY EXPANSION RULE
+
+Chỉ thêm query family khi:
+
+```text
+live benchmark chứng minh blind spot
+```
+
+Không thêm query chỉ vì:
+
+```text
+"có thể tìm thêm"
+```
+
+Mỗi query family mới phải report:
+
+```text
+unique candidates / query
+payment verified / query
+payment ∩ claimable / query
+qualified / query
+```
+
+với fixed-budget benchmark.
+
+---
+
+# 18. NO MORE REGEX ACCRETION
+
+Không tiếp tục thêm regex theo kiểu:
+
+```text
+phrase A
+phrase B
+phrase C
+special Markdown D
+bilingual E
+```
+
+trừ khi:
+
+```text
+1. live false-positive/false-negative được chứng minh
+2. deterministic rule cực đơn giản
+3. rule có precision rõ ràng
+```
+
+Semantic ambiguity mặc định chuyển sang JEV.
+
+Regex nên dùng cho:
+
+```text
+amount token
+GitHub commands
+explicit structured fields
+known platform identifiers
+obvious hard negative
+```
+
+không dùng để xây một NLP engine.
+
+---
+
+# 19. FRESHNESS STRATEGY
+
+Không dùng:
+
+```text
+repository updated recently
+issue updated recently
+random comment recently
+```
+
+như bằng chứng trực tiếp rằng bounty active.
+
+Old opportunity chỉ REVIVED khi:
+
+```text
+current authoritative source
+```
+
+nói rõ nó vẫn hoạt động.
+
+JEV có thể hiểu câu đó.
+
+Python xác minh:
+
+```text
+source
+actor
+authority
+timestamp
+```
+
+---
+
+# 20. CLAIMABILITY STRATEGY
+
+Deterministic obvious cases:
+
+```text
+already claimed
+reserved
+assigned
+closed
+work state unavailable
+```
+
+giữ nguyên.
+
+Semantic cases như:
+
+```text
+"We're still looking for someone to handle this."
+
+"This one's still open if anyone wants it."
+
+"No one has picked this up yet."
+```
+
+được chuyển cho JEV.
+
+Không cần thêm từng câu thành regex.
+
+---
+
+# 21. THIRD-PARTY / QUOTED CONTEXT
+
+Đây là use case JEV quan trọng.
+
+Ví dụ:
+
+```text
+"We observed another project offering Reward: $500."
+```
+
+Deterministic extractor có thể thấy:
+
+```text
+Reward $500
+```
+
+JEV cần đánh giá:
+
+```text
+applies_to_this_issue ≈ low
+
+third_party_context ≈ high
+```
+
+Python sau đó có thể downgrade/suppress existing interpretation.
+
+Không tạo một danh sách vô hạn:
+
+```text
+report
+mirrored
+example
+documentation
+copied
+quoted
+...
+```
+
+---
+
+# 22. OUTPUT CONTRACT
+
+Primary output chỉ nên chứa thứ downstream cần.
+
+Ví dụ:
+
+```json
+{
+  "target": "...",
+  "type": "paid_issue",
+  "repo": "...",
+  "issue": 123,
+  "amount": "$500",
+  "payment_source": "...",
+  "claimability": "claimable",
+  "freshness": "fresh",
+  "evidence_url": "...",
+  "qualified": true
+}
+```
+
+Raw AI diagnostics có thể nằm trong:
+
+```text
+track_outcomes
+debug artifact
+audit logs
+```
+
+Không làm final sink phình ra vô hạn.
+
+---
+
+# 23. RESULT CLASSES
+
+Product-level output chỉ cần:
+
+```text
+QUALIFIED
+REVIEW
+REJECT
+```
+
+Mapping:
+
+```text
+QUALIFIED
+→ downstream agent may act
+
+REVIEW
+→ ambiguous/high-value/manual or stronger analysis
+
+REJECT
+→ no current opportunity
+```
+
+Internal enums có thể chi tiết hơn nhưng không để complexity leak ra toàn hệ thống.
+
+---
+
+# 24. METRIC POLICY
+
+Core production metrics:
+
+| Metric           | Ý nghĩa             |
+| ---------------- | ------------------- |
+| discovered       | candidate volume    |
+| unique_repos     | diversity           |
+| payment_verified | real money          |
+| claimable        | actionable work     |
+| fresh/revived    | current opportunity |
+| qualified        | usable output       |
+| JEV reviewed     | semantic workload   |
+| LLM escalated    | hard cases          |
+| cost             | economics           |
+
+Các metric nghiên cứu khác:
+
+```text
+dominant repo share
+age distribution
+source breakdown
+etc.
+```
+
+có thể tồn tại nhưng:
+
+```text
+debug/audit only
+```
+
+Không để metric architecture điều khiển business logic.
+
+---
+
+# 25. BENCHMARK POLICY
+
+Mọi A/B benchmark phải:
+
+```text
+same query count
+same page count
+same date window
+same token/account conditions
+fresh isolated state
+no early-stop contamination
+```
+
+Nếu:
+
+```text
+planned_queries != executed_queries
+```
+
+benchmark:
+
+```text
+INVALID
+```
+
+Không rút kết luận.
+
+---
+
+# 26. LIVE VALIDATION POLICY
+
+Không đặt mục tiêu giả tạo:
+
+```text
+must find 10 qualified
+```
+
+Một scan tìm:
+
+```text
+0 qualified
+```
+
+có thể hoàn toàn đúng.
+
+Success là:
+
+```text
+qualified targets thực sự tốt
+false positives thấp
+no stale opportunity
+no fake money
+no unavailable work
+```
+
+---
+
+# 27. TESTING PYRAMID
+
+Dùng ba tầng.
+
+## Unit
+
+Test:
+
+```text
+amount parsing
+authority
+timestamp
+cache key
+JEV parser
+semantic span validation
+```
+
+## Integration
+
+Test:
+
+```text
+Candidate
+→ verifier
+→ semantic layer
+→ TrackOutcome
+→ gate
+```
+
+## Production path
+
+Test:
+
+```text
+GitHub-shaped node
+→ discovery
+→ CandidateUnion
+→ verification
+→ semantic review
+→ sink
+```
+
+Một phase không COMPLETE chỉ bằng helper tests.
+
+---
+
+# 28. REGRESSION RULE
+
+Không update test chỉ để:
+
+```text
+make green
+```
+
+Test cũ chỉ được sửa khi:
+
+```text
+product semantics cố ý thay đổi
+```
+
+và phải ghi:
+
+```text
+before
+after
+reason
+```
+
+Không nới assertion để che bug.
+
+---
+
+# 29. STOP CONDITION FOR EVERY PHASE
+
+Mỗi phase chỉ COMPLETE khi:
+
+```text
+feature thật sự wired vào production
+
+production-path test tồn tại
+
+regressions pass
+
+live audit nếu credentials có sẵn
+
+không có known false-positive obvious
+
+commit thành công
+
+push thành công
+
+HEAD == origin/main
+
+working tree clean
+```
+
+Nếu không:
+
+```text
+PHASE INCOMPLETE
+```
+
+Không tự bắt đầu phase tiếp theo.
+
+---
+
+# 30. PHASE GOVERNANCE
+
+Trước khi thêm một phase mới, phải trả lời:
+
+```text
+WHAT CURRENT BOTTLENECK DOES THIS SOLVE?
+```
+
+và cung cấp evidence:
+
+```text
+live result
+failing production case
+measured blind spot
+real operator need
+```
+
+Nếu câu trả lời chỉ là:
+
+```text
+"architecture could be more complete"
+```
+
+→ không làm.
+
+---
+
+# 31. ANTI-OVERENGINEERING GATE
+
+Feature mới phải vượt qua ít nhất một trong ba điều kiện:
+
+```text
+A. increases real opportunity recall
+
+B. reduces proven false positives
+
+C. materially reduces cost/runtime/maintenance
+```
+
+Nếu không thuộc A/B/C:
+
+```text
+DEFER
+```
+
+Không build vì elegance.
+
+---
+
+# 32. ABSTRACTION RULE
+
+Chỉ tạo abstraction mới nếu:
+
+```text
+ít nhất 2 production callers thực sự cần
+```
+
+hoặc:
+
+```text
+nó centralizes a critical policy
+```
+
+Không tạo:
+
+```text
+interface
+base class
+manager
+factory
+strategy
+agent
+registry
+```
+
+chỉ vì “có thể cần sau”.
+
+---
+
+# 33. MULTI-AGENT RULE
+
+Default:
+
+```text
+NO MULTI-AGENT SYSTEM
+```
+
+Current AI architecture:
+
+```text
+JEV
+→ optional LLM
+→ Python
+```
+
+được coi là đủ.
+
+Một agent mới chỉ được thêm khi có evidence rằng:
+
+```text
+single semantic pipeline cannot solve the measured problem
+```
+
+---
+
+# 34. TRACK EXPANSION RULE
+
+Không thêm opportunity track mới trước khi bốn current tracks:
+
+```text
+paid_issue
+paid_repo
+security
+grant
+```
+
+được chứng minh ổn định.
+
+Một track mới phải trả lời:
+
+```text
+Who pays?
+
+For what?
+
+Can external contributor receive it?
+
+What deterministic evidence proves it?
+```
+
+Nếu không trả lời rõ:
+
+```text
+do not add track
+```
+
+---
+
+# 35. CURRENT PROJECT STATE
+
+Tính đến Phase 10:
+
+```text
+Discovery:
+GOOD
+
+Candidate identity / provenance:
+GOOD
+
+Cursor / restart:
+GOOD
+
+Payment verification:
+STRONG
+
+Canonical amount:
+STRONG
+
+Claimability:
+STRONG BUT REGEX-HEAVY
+
+Freshness:
+STRONG BUT CONSERVATIVE
+
+False-positive controls:
+STRONG
+
+Current qualified recall:
+LOW
+
+Semantic ambiguity:
+CURRENT BOTTLENECK
+```
+
+---
+
+# 36. NEXT IMMEDIATE PHASE
+
+## Phase 11
+
+### JEV Semantic Decision Layer + LLM Escalation
+
+Goal:
+
+```text
+reduce semantic false negatives
+without reducing zero-trust precision
+```
+
+Implement:
+
+```text
+JEV paid-issue semantic review
+
+atomic semantic probabilities
+
+source-ID citations
+
+span validation
+
+confidence routing
+
+optional LLM escalation
+
+semantic cache
+
+semantic metrics
+```
+
+Do NOT remove deterministic rules yet.
+
+---
+
+# 37. PHASE 12 — SEMANTIC EVALUATION & RULE DEPRECATION
+
+Phase 12 must NOT automatically happen.
+
+Only start after Phase 11 live data exists.
+
+Compare:
+
+```text
+deterministic-only
+
+deterministic + JEV
+
+deterministic + JEV + LLM
+```
+
+Measure:
+
+```text
+qualified recall
+false-positive rate
+semantic promotions
+semantic suppressions
+LLM escalation rate
+cost per candidate
+cost per qualified opportunity
+```
+
+Then identify deterministic regex rules that JEV reliably supersedes.
+
+Possible outcome:
+
+```text
+remove/deprecate some semantic regex
+```
+
+Goal:
+
+```text
+LESS CODE
+not more code
+```
+
+---
+
+# 38. PHASE 13 — DISCOVERY RECALL OPTIMIZATION
+
+Only after semantic pipeline is stable.
+
+Use yield metrics to optimize:
+
+```text
+queries
+
+query ordering
+
+query family budgets
+
+date windows
+
+platform-specific discovery
+```
+
+No verifier weakening.
+
+Goal:
+
+```text
+more high-quality candidates entering the same trustworthy verifier
+```
+
+---
+
+# 39. PHASE 14 — PLATFORM ADAPTERS
+
+Only when live data proves value.
+
+Potential platforms:
+
+```text
+Algora
+Polar
+Opire
+Gitcoin-like grant sources
+security bounty platforms
+```
+
+Adapter may fetch deterministic structured status:
+
+```text
+amount
+open/closed
+claim state
+platform identity
+```
+
+Structured API evidence should outrank AI semantic guesses.
+
+Do not implement adapters speculatively.
+
+---
+
+# 40. PHASE 15 — DOWNSTREAM HANDOFF
+
+Once discovery quality is proven.
+
+Define stable handoff contract for downstream agents:
+
+```json
+{
+  "target_id": "...",
+  "repo": "...",
+  "issue_url": "...",
+  "amount": "...",
+  "opportunity_type": "...",
+  "evidence": "...",
+  "claimability": "...",
+  "freshness": "...",
+  "recommended_next_action": "analyze_repository"
+}
+```
+
+This creates the boundary between:
+
+```text
+scan-git-repo
+```
+
+and future:
+
+```text
+Agent-Farm / coding agent / bounty executor
+```
+
+Do not merge these projects.
+
+---
+
+# 41. PHASE 16 — ECONOMIC PRIORITIZATION
+
+Only after enough real qualified opportunities exist.
+
+Then add ranking based on:
+
+```text
+reward value
+estimated implementation difficulty
+estimated time
+language fit
+repository complexity
+competition
+expected payout probability
+```
+
+This layer may use JEV/LLM.
+
+But it must rank:
+
+```text
+already-qualified opportunities
+```
+
+It must NOT determine whether payment is real.
+
+---
+
+# 42. SUCCESS METRICS FOR THE WHOLE PROJECT
+
+The primary business metrics eventually should be:
+
+```text
+Qualified opportunities / day
+
+True-positive rate
+
+Claimable opportunities / qualified
+
+Accepted tasks / qualified
+
+Successful submissions / accepted tasks
+
+Paid outcomes / submissions
+
+Revenue
+
+AI/API cost
+
+Cost / paid opportunity
+```
+
+Eventually:
+
+```text
+REVENUE
+```
+
+is more important than:
+
+```text
+number of regexes
+number of tracks
+number of AI agents
+number of discovered repositories
+```
+
+---
+
+# 43. TECHNICAL QUALITY METRICS
+
+Secondary:
+
+```text
+restart-safe coverage
+
+no duplicate candidates
+
+no identity collisions
+
+atomic state writes
+
+provider failure tolerance
+
+cache correctness
+
+deterministic reproducibility
+
+API cost
+```
+
+---
+
+# 44. WHAT MUST NEVER HAPPEN
+
+Do not allow:
+
+```text
+random commenter → authoritative
+
+AI-generated amount → output
+
+AI-generated source → evidence
+
+platform link alone → paid proof
+
+funding/sponsorship → contributor bounty
+
+OPEN → automatically claimable
+
+recent random comment → revive old bounty
+
+old payment → automatically current payment
+
+friendly repo → money qualified
+
+JEV probability → direct VERIFIED
+
+LLM response → direct sink
+```
+
+---
+
+# 45. CODE OWNERSHIP BY LAYER
+
+Recommended responsibility boundaries:
+
+```text
+github_client.py
+→ GitHub transport/data retrieval only
+
+discovery.py
+→ query generation, candidate creation, provenance, union
+
+paid_issues.py
+→ deterministic paid-issue facts/policy
+
+jev_analyzer.py
+→ JEV request/response + typed semantic decisions
+
+openrouter_analyzer.py
+→ generic LLM transport/parsing
+
+ai_orchestrator.py
+→ provider routing/failover/escalation
+
+models.py
+→ domain models + centralized final policies
+
+scanner.py
+→ orchestration only
+```
+
+Avoid adding policy-heavy functions to `scanner.py`.
+
+---
+
+# 46. SCANNER RULE
+
+`Scanner` should answer:
+
+```text
+WHAT RUNS NEXT?
+```
+
+not:
+
+```text
+WHAT DOES THIS TEXT MEAN?
+```
+
+Meaning belongs in:
+
+```text
+deterministic verifier
+JEV semantic layer
+```
+
+Final eligibility belongs in:
+
+```text
+centralized policy
+```
+
+---
+
+# 47. JEV FAILURE POLICY
+
+If JEV is unavailable:
+
+```text
+deterministic pipeline still works
+```
+
+AI must be an enhancement, not single point of failure.
+
+If semantic ambiguity cannot be resolved:
+
+```text
+REVIEW
+```
+
+not:
+
+```text
+VERIFIED by assumption
+```
+
+---
+
+# 48. LLM FAILURE POLICY
+
+If escalation LLM fails:
+
+```text
+preserve deterministic/JEV-safe result
+```
+
+Do not retry across five models.
+
+Normal maximum provider strategy:
+
+```text
+configured model
++
+existing failover if transport/provider unavailable
+```
+
+No model-shopping loop per candidate.
+
+---
+
+# 49. DEFAULT OPTIMIZATION PRIORITY
+
+When deciding what to improve next, use this order:
+
+```text
+1. Correctness
+
+2. Real qualified recall
+
+3. Maintainability
+
+4. Cost
+
+5. Runtime speed
+
+6. Nice-to-have analytics
+```
+
+Do not optimize #6 while #2 is zero.
+
+---
+
+# 50. DEFINITION OF MVP COMPLETE
+
+The project reaches a strong MVP when a repeated live benchmark can:
+
+```text
+discover real opportunities
+
+produce qualified current targets
+
+maintain low false positives
+
+run unattended/restart safely
+
+use bounded AI cost
+
+provide enough evidence for a downstream agent
+```
+
+At that point:
+
+```text
+STOP adding architecture
+```
+
+and start measuring real-world conversion.
+
+---
+
+# 51. DEFINITION OF PRODUCTION READY
+
+Production-ready requires evidence across repeated runs, not one test.
+
+At minimum:
+
+```text
+multiple qualified opportunities from multiple repos
+
+manual audit shows high precision
+
+no systematic stale opportunities
+
+no fake/quoted rewards
+
+provider failures safe
+
+resume/cursors stable
+
+AI costs measured
+
+semantic cache stable
+
+downstream handoff stable
+```
+
+Then optimize based on real revenue data.
+
+---
+
+# 52. MASTER DECISION RULE
+
+Whenever there is uncertainty about whether to implement something, ask:
+
+> **“Does this directly help us find more real, current, claimable paid opportunities without materially increasing false positives or unnecessary complexity?”**
+
+If:
+
+```text
+YES
+```
+
+implement the smallest solution.
+
+If:
+
+```text
+NO
+```
+
+do not implement.
+
+If:
+
+```text
+MAYBE
+```
+
+collect live evidence first.
+
+---
+
+# 53. MANDATORY RULE FOR FUTURE AI IDE PROMPTS
+
+Every future implementation prompt must start with:
+
+```text
+Read and obey MASTER PROJECT PLAN / PROJECT CONSTITUTION.
+
+The goal is NOT architectural completeness.
+
+The goal is to find real, current, claimable paid opportunities.
+
+Do not add abstractions, agents, tracks, state machines,
+metrics or regex rules unless the current measured bottleneck requires them.
+
+Prefer simplifying/reusing existing architecture.
+
+If the requested change conflicts with the Master Plan,
+STOP and report the conflict instead of implementing it.
+```
+
+Every final phase report must explicitly answer:
+
+```text
+What measured bottleneck did this phase solve?
+
+Did complexity increase or decrease?
+
+What new production capability exists?
+
+What could be deleted/simplified later?
+
+Did this phase move the project closer to paid opportunities?
+```
+
+---
+
+# 54. CURRENT ROADMAP SUMMARY
+
+```text
+COMPLETED FOUNDATION
+
+Phase 0–5
+Discovery / domain / multi-track / money-only / output truth
+
+Phase 6–8
+Claimability / temporal state / payment evidence
+
+Phase 9
+Canonical money evidence + actionable discovery
+
+Phase 10
+Freshness + valid benchmarking
+
+
+CURRENT
+
+Phase 11
+JEV semantic layer + LLM escalation
+
+
+NEXT ONLY IF DATA JUSTIFIES
+
+Phase 12
+Evaluate semantic layer and DELETE redundant regex/rules
+
+Phase 13
+Optimize discovery recall
+
+Phase 14
+Platform structured adapters
+
+Phase 15
+Downstream Agent-Farm handoff
+
+Phase 16
+Economic prioritization
+
+
+THEN
+
+STOP ARCHITECTURE WORK
+
+RUN SYSTEM
+
+MEASURE REAL OUTCOMES
+
+OPTIMIZE FROM REVENUE DATA
+```
+
+---
+
+# 55. FINAL PROJECT PRINCIPLE
+
+The project should become:
+
+```text
+SMALLER IN POLICY COMPLEXITY
+
+BETTER AT UNDERSTANDING CONTEXT
+
+STRICTER ABOUT SOURCE TRUTH
+
+CHEAPER IN MODEL USAGE
+
+BETTER AT FINDING ACTIONABLE MONEY
+```
+
+Not:
+
+```text
+MORE AGENTS
+
+MORE ENUMS
+
+MORE REGEX
+
+MORE METRICS
+
+MORE ABSTRACTIONS
+
+MORE PHASES
+```
+
+The project is successful when it reliably answers:
+
+> **“Here are the paid opportunities that are worth acting on now, and here is the evidence proving why.”**
