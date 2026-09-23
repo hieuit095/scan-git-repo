@@ -790,6 +790,7 @@ class Scanner:
                     "[SEMANTIC] paid_issue: reviewed=%d promoted=%d revived=%d suppressed=%d | "
                     "jev_calls=%d jev_resolved=%d jev_failures=%d jev_grounded=%d jev_ungrounded=%d "
                     "jev_reconciled=%d llm_escalations=%d llm_successes=%d llm_failures=%d "
+                    "llm_grounded=%d llm_ungrounded=%d "
                     "cache_hits=%d cache_misses=%d unresolved=%d escalation_rate=%.3f",
                     m["semantic_reviewed"], m["semantic_promoted_claimability"],
                     m["semantic_revived"], m["semantic_suppressed_false_payment_context"],
@@ -797,7 +798,9 @@ class Scanner:
                     m.get("jev_grounded", 0), m.get("jev_ungrounded", 0),
                     m.get("jev_reconciled", 0),
                     m.get("llm_escalations", 0), m.get("llm_successes", 0),
-                    m.get("llm_failures", 0), m.get("semantic_cache_hits", 0),
+                    m.get("llm_failures", 0),
+                    m.get("llm_grounded", 0), m.get("llm_ungrounded", 0),
+                    m.get("semantic_cache_hits", 0),
                     m.get("semantic_cache_misses", 0), m.get("semantic_unresolved", 0),
                     m.get("llm_escalation_rate", 0.0),
                 )
@@ -1191,6 +1194,8 @@ class Scanner:
                 calls = entry_metrics.get("jev_calls", 0)
                 entry_metrics["llm_escalation_rate"] = (
                     entry_metrics.get("llm_escalations", 0) / calls if calls else 0.0)
+                entry_metrics["llm_grounded"] = entry_metrics.get("llm_grounded", 0)
+                entry_metrics["llm_ungrounded"] = entry_metrics.get("llm_ungrounded", 0)
                 entry_metrics["discovered_actionable_paid"] = act["discovered"]
                 entry_metrics["payment_verified_actionable_paid"] = act["payment_verified"]
                 entry_metrics["claimable_actionable_paid"] = act["claimable"]

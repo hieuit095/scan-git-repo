@@ -408,17 +408,13 @@ def validate_semantic_spans(
     return valid, rejected
 
 
-def _has_authoritative_valid_span(packet: SemanticPacket, spans: List[SemanticSpan]) -> bool:
-    for span in spans:
-        raw_id = span.source_id
-        if raw_id.startswith("transition:"):
-            raw_id = raw_id.split("=", 1)[-1] if "=" in raw_id else ""
-        src = packet.source(raw_id)
-        if src is None:
-            continue
-        if _authoritative_association(src.actor_association) and src.timestamp:
-            return True
-    return False
+def _has_authoritative_valid_span(
+    packet: SemanticPacket, spans: List[SemanticSpan], transition: str,
+) -> bool:
+    """Phase 11.2 §22 fallback kept minimal: whether ANY valid span grounds the
+    requested transition authoritatively. Transition-scoped helpers are the
+    primary path; this exists only for the integer-confidence shortcut."""
+    return _selected_span_is_authoritative(packet, spans, transition)
 
 
 # ── Provider parsing ─────────────────────────────────────────────────────────
@@ -613,6 +609,7 @@ class SemanticReviewer:
             "semantic_cache_hits": 0, "semantic_cache_misses": 0,
             "semantic_unresolved": 0, "input_tokens": 0, "output_tokens": 0,
             "total_cost_micro_usd": 0,
+            "llm_grounded": 0, "llm_ungrounded": 0,
         }
 
     @property
@@ -664,6 +661,10 @@ class SemanticReviewer:
         if cached is not None:
             self.metrics["semantic_cache_hits"] += 1
             self.metrics["semantic_reviewed"] += 1
+            # Phase 11.2 §24: a cached decision is still validated against the
+            # CURRENT packet before reconciliation.
+            valid, _ = validate_semantic_spans(packet, cached)
+            cached.supporting_spans = valid
             return cached, packet
         self.metrics["semantic_cache_misses"] += 1
 
@@ -683,6 +684,16 @@ class SemanticReviewer:
                 self.metrics["jev_failures"] += 1
                 logger.warning("JEV semantic review failed (deterministic result kept): %s", exc)
                 decision = None
+
+        # If the reviewer has no LLM configured, its escalation path is closed —
+        # report the outcome neutrally instead of implying an LLM was available.
+        if self.llm_call is None and decision is not None and not decision.malformed:
+            low = self.config.jev_semantic_low_threshold
+            high = self.config.jev_semantic_high_threshold
+            values = {name: getattr(decision, name) for name in _CRITICAL_SIGNALS}
+            if any(v is None or low < v < high for v in values.values()):
+                self.metrics["llm_not_configured_skipped"] = (
+                    self.metrics.get("llm_not_configured_skipped", 0) + 1)
 
         low = self.config.jev_semantic_low_threshold
         high = self.config.jev_semantic_high_threshold
@@ -709,9 +720,9 @@ class SemanticReviewer:
                     valid, _rejected = validate_semantic_spans(packet, decision)
                     decision.supporting_spans = valid
                     if valid:
-                        self.metrics["jev_grounded"] += 1
+                        self.metrics["llm_grounded"] += 1
                     else:
-                        self.metrics["jev_ungrounded"] += 1
+                        self.metrics["llm_ungrounded"] += 1
             except Exception as exc:                    # §22 provider failure
                 self.metrics["llm_failures"] += 1
                 logger.warning("LLM semantic escalation failed (fail closed): %s", exc)
@@ -782,21 +793,22 @@ def _low(decision: SemanticDecision, name: str, low: float) -> bool:
 def _selected_source_ties_to_winning_payment(
     candidate: Candidate, det: VerificationResult, packet: SemanticPacket, source_id: str,
 ) -> bool:
-    """Phase 11.1 §9: suppression only when the SELECTED source IS the winning
-    payment source or holds the exact winning payment claim.
+    """Phase 11.2 §2–§3: suppression only when Python can prove the SELECTED
+    source IS the canonical winning evidence.
 
-    An unrelated source elsewhere in the issue — even one that is itself quoted —
-    can never suppress the payment that was actually verified.
+    Two acceptance rules, nothing else:
+      A. the selected id is the canonical winning_payment_evidence source, or
+      B. the real selected source contains the EXACT normalized winning claim.
+    Same source_kind, same actor, same timestamp, same comment type and same
+    broad money amount are explicitly NOT sufficient linkage.
     """
     winning = det.winning_payment_evidence
     claim = (det.payment_claim or "").strip()
+    if source_id == "winning_payment_evidence":
+        return True
     src = packet.source(source_id)
     if src is None or winning is None or not claim:
         return False
-    if source_id == "winning_payment_evidence":
-        return True
-    if (winning.source_kind or "") and src.kind == winning.source_kind:
-        return True
     if claim and _norm(claim) in _norm(src.text):
         return True
     return False
@@ -834,7 +846,6 @@ def apply_semantic_review(
     # real Candidate sources before any reconciliation decision is taken.
     valid_spans, _rejected = validate_semantic_spans(packet, decision)
     decision.supporting_spans = valid_spans
-    authoritative_any = _has_authoritative_valid_span(packet, valid_spans)
     claimability_src = _transition_span_source(decision, "claimability")
     revival_src = _transition_span_source(decision, "revival")
     third_party_src = _transition_span_source(decision, "third_party_context")

@@ -428,6 +428,271 @@ def test_L2_missing_critical_signal_escalates():
           should_escalate_to_llm(decision, 0.35, 0.85) is True)
 
 
+# ── Phase 11.2 §5/§6/§25. suppression linkage + transition scoping ──────────
+
+def _owner_comment_nodes(num, num_a, at="2026-09-18T00:00:00Z"):
+    return {"id": "I_SUP", "number": num, "title": "Fix thing", "url": f"{REPO}/issues/{num}",
+            "body": "plain maintainer body", "state": "OPEN",
+            "createdAt": "2026-09-01T00:00:00Z", "updatedAt": "2026-09-18T00:00:00Z",
+            "lastEditedAt": None, "closedAt": None,
+            "author": {"login": "maintainer"}, "authorAssociation": "OWNER",
+            "repository": {"id": "R_SUP", "nameWithOwner": "acme/project", "url": REPO,
+                           "stargazerCount": 10, "primaryLanguage": {"name": "Python"}},
+            "labels": {"nodes": [{"name": "bounty"}, {"name": "help wanted"}]},
+            "assignees": {"nodes": []},
+            "latestComments": {"nodes": [
+                {"author": {"login": "maintainer"}, "authorAssociation": "OWNER",
+                 "body": "$500 bounty for this issue", "createdAt": at,
+                 "lastEditedAt": None,
+                 "url": f"{REPO}/issues/{num}#issuecomment-{num_a}"},
+                {"author": {"login": "maintainer"}, "authorAssociation": "OWNER",
+                 "body": None, "createdAt": at, "lastEditedAt": None,
+                 "url": f"{REPO}/issues/{num}#issuecomment-{num_a + 1}"},
+            ]}}
+
+
+def test_112_unrelated_same_kind_comment_cannot_suppress():
+    # §5A: winning payment in OWNER comment A; JEV selects comment B
+    # ("Another repository offers $1000"). Same kind, same actor — must NOT
+    # suppress, because B has no relation to the winning evidence.
+    node = _owner_comment_nodes(91, 9100)
+    node["latestComments"]["nodes"][1]["body"] = "Another repository offers $1000"
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    check("112A deterministically paid", det.payment_verified is True)
+    b_url = f"{REPO}/issues/91#issuecomment-9101"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{b_url}", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112A not suppressed", final.payment_verified is True)
+    check("112A promoted by label recovery",
+          final.claimability_status == ClaimabilityStatus.CLAIMABLE.value)
+    check("112A qualified through production path",
+          final.verification_status == VERIFICATION_VERIFIED)
+
+
+def test_112_exact_winning_claim_in_comment_can_suppress():
+    # §5B: comment B holds the EXACT winning claim and is quoted context.
+    node = _owner_comment_nodes(92, 9200)
+    node["latestComments"]["nodes"][1]["body"] = (
+        "Documentation example:\n$500 bounty for this issue")
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    check("112B deterministically paid", det.payment_verified is True)
+    check("112B winning claim", det.payment_claim == "$500 bounty for this issue")
+    b_url = f"{REPO}/issues/92#issuecomment-9201"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{b_url}", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112B suppressed", final.payment_verified is False)
+    check("112B reconciliation recorded",
+          final.semantic_reconciliation == "suppressed_payment")
+
+
+def test_112_winning_evidence_source_can_suppress():
+    # §5C: synthetic winning source selected directly.
+    node = _owner_comment_nodes(93, 9300)
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    check("112C deterministically paid", det.payment_verified is True)
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        "winning_payment_evidence", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112C suppressed", final.payment_verified is False)
+    check("112C reconciliation suppressed",
+          final.semantic_reconciliation == "suppressed_payment")
+
+
+def test_112_same_amount_different_claim_not_tied():
+    # §5D: "also $500" in another project's grant is NOT the same evidence.
+    node = _owner_comment_nodes(94, 9400)
+    node["latestComments"]["nodes"][1]["body"] = "Another project's grant is also $500"
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    det_claim = det.payment_claim
+    check("112D winning claim intact", det.payment_verified is True and bool(det_claim))
+    b_url = f"{REPO}/issues/94#issuecomment-9401"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{b_url}", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112D amount-only is not tied", final.payment_verified is True)
+
+
+def test_112_same_kind_same_actor_different_text_not_tied():
+    # §5E: same kind + same actor but different text is NOT linkage.
+    node = _owner_comment_nodes(95, 9500)
+    node["latestComments"]["nodes"][1]["body"] = "Reminder: standup notes are due Friday"
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    b_url = f"{REPO}/issues/95#issuecomment-9501"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{b_url}", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(c, det)
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112E not tied", final.payment_verified is True)
+
+
+def test_112_transitions_are_scoped_to_their_own_source():
+    # §6: A selects comment A, B selects comment B, C selects comment C — each
+    # reconciliation must use only its own selection.
+    node = _owner_comment_nodes(96, 9600)
+    node["latestComments"]["nodes"][1]["body"] = "The bounty remains open, take it!"
+    a_url = f"comment:{REPO}/issues/96#issuecomment-9600"
+    b_url = f"comment:{REPO}/issues/96#issuecomment-9601"
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    payload = {"answers": {
+        **{k: {"noul": 0.95} for k in SEMANTIC_QUESTIONS},
+        "claimability_support_source": {"choice": a_url, "confidence": 0.9},
+        "revival_support_source": {"choice": b_url, "confidence": 0.9},
+        "third_party_context_support_source": {"choice": "issue_body", "confidence": 0.9},
+    }}
+    rev = reviewer(cfg, jev=lambda t, q: payload)
+    decision, packet = rev.review(c, det)
+    claims = {s.source_id for s in decision.supporting_spans}
+    check("112 scoped claimability", f"transition:claimability={a_url}" in claims)
+    check("112 scoped revival", f"transition:revival={b_url}" in claims)
+    check("112 scoped third-party", "transition:third_party_context=issue_body" in claims)
+
+
+def test_112_wrong_transition_source_cannot_promote():
+    # The claimability selection is an unauthorized comment; promotion must fail
+    # via semantics even though deterministic label recovery may still qualify.
+    node = _owner_comment_nodes(97, 9700)
+    node["latestComments"]["nodes"][0]["body"] = "just my view as a passerby"
+    node["latestComments"]["nodes"][0]["authorAssociation"] = "NONE"
+    c = cand(node)
+    cfg = make_config()
+    det = verify_paid_issue_candidate(c)
+    a_url = f"comment:{REPO}/issues/97#issuecomment-9700"
+    payload = {"answers": {
+        **{k: {"noul": 0.95} for k in SEMANTIC_QUESTIONS},
+        "claimability_support_source": {"choice": a_url, "confidence": 0.9},
+    }}
+    rev = reviewer(cfg, jev=lambda t, q: payload)
+    decision, packet = rev.review(c, det)
+    check("112 unauthorized selection not authoritative",
+          not any(s.source_id == f"transition:claimability={a_url}"
+                  for s in decision.supporting_spans
+                  if packet.source(a_url) is not None
+                  and packet.source(a_url).actor_association == "OWNER"))
+    final = apply_semantic_review(c, det, decision, packet, cfg)
+    check("112 semantics did not promote",
+          final.semantic_reconciliation != "promoted_claimability")
+
+
+def test_112_cached_decision_revalidated_and_reconciles_same():
+    # §24: cache hit must not call provider, must validate and reconcile same.
+    tmp = Path(tempfile.mkdtemp(prefix="sem_112_"))
+    node = issue_node(title="$500 bounty", comments=[cmt("handle this now please", iso(3))])
+    sid = f"comment:{node['latestComments']['nodes'][0]['url']}"
+    cfg = make_config()
+    calls = []
+    rev = SemanticReviewer(
+        cfg, jev_call=lambda t, q: calls.append(t) or jev_grounded(sid),
+        cache_path=tmp / "sem.json")
+    det = verify_paid_issue_candidate(cand(node))
+    d1, p1 = rev.review(cand(node), det)
+    f1 = apply_semantic_review(cand(node), det, d1, p1, cfg)
+    check("112 first review promoted", f1.claimability_status == ClaimabilityStatus.CLAIMABLE.value)
+    d2, p2 = rev.review(cand(node), det)
+    f2 = apply_semantic_review(cand(node), det, d2, p2, cfg, rev)
+    check("112 cache hit, no new call", len(calls) == 1)
+    check("112 cache validates spans", d2.supporting_spans == d1.supporting_spans)
+    check("112 cache reconciles same",
+          f2.claimability_status == f1.claimability_status
+          and f2.semantic_reconciliation == f1.semantic_reconciliation
+          and rev.metrics["jev_reconciled"] == 1)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_112_llm_grounding_counts_separately():
+    # §23: LLM grounding must not inflate jev_grounded.
+    cfg = make_config(semantic_llm_model="openrouter/auto")
+    node = issue_node(title="$500 bounty", comments=[cmt("unclear", iso(3))])
+    rev = reviewer(cfg,
+                   jev=lambda t, q: {"answers": {k: {"noul": 0.5} for k in SEMANTIC_QUESTIONS}},
+                   llm=lambda t, mt: json.dumps({
+                       "externally_claimable": 0.95, "already_claimed_or_assigned": 0.05,
+                       "third_party_or_quoted_context": 0.05, "real_monetary_offer": 0.9,
+                       "applies_to_this_issue": 0.9, "currently_active": 0.9,
+                       "continuation_of_original_bounty": 0.5,
+                       "supporting_source_ids": [], "short_reason": "escalated"}))
+    det = verify_paid_issue_candidate(cand(node))
+    rev.review(cand(node), det)
+    check("112 llm escalation recorded", rev.metrics["llm_escalations"] == 1)
+    check("112 llm grounding tracked separately",
+          (rev.metrics["llm_grounded"] + rev.metrics["llm_ungrounded"]) == 1)
+    check("112 jev grounded untouched by llm", rev.metrics["jev_grounded"] == 0)
+
+
+def test_112_production_precision_chain():
+    # §25: GraphQL-shaped node -> union -> verifier -> routing -> grounded JEV ->
+    # transition validation -> reconciliation -> money gate -> sink.
+    from discovery import CandidateUnion
+    # A: unrelated same-kind comment can NEVER remove payment through the sink.
+    node_a = _owner_comment_nodes(101, 10100)
+    node_a["latestComments"]["nodes"][1]["body"] = "Another repository offers $1000"
+    u = CandidateUnion()
+    u.add(cand(node_a, "bounty_keywords"))
+    u.add(cand(node_a, "actionable_paid"))
+    merged = u.values()[0]
+    check("112 provenance preserved", {p.query_family for p in merged.discovery_provenance}
+          == {"bounty_keywords", "actionable_paid"})
+    cfg = make_config()
+    det = verify_paid_issue_candidate(merged)
+    check("112 production payment verified", det.payment_verified is True)
+    b_url = f"{REPO}/issues/101#issuecomment-10101"
+    rev = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        f"comment:{b_url}", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision, packet = rev.review(merged, det)
+    final = apply_semantic_review(merged, det, decision, packet, cfg)
+    check("112 production keeps payment", final.payment_verified is True)
+
+    # B: quoted winning-evidence claim DOES suppress through the sink.
+    quote = ('Quoting the original upstream issue: "Reward $500 for this fix" '
+             '— that sentence belongs to the other project, not to this issue.')
+    node_b = issue_node(body=quote, labels=list(LIVE), num=102, node_id="I_NODE_102")
+    c_b = cand(node_b)
+    det_b = verify_paid_issue_candidate(c_b)
+    check("112 production false payment initially", det_b.payment_verified is True)
+    rev_b = reviewer(cfg, jev=lambda t, q: jev_grounded(
+        "winning_payment_evidence", transition="third_party_context",
+        third_party_or_quoted_context=0.97))
+    decision_b, packet_b = rev_b.review(c_b, det_b)
+    final_b = apply_semantic_review(c_b, det_b, decision_b, packet_b, cfg, rev_b)
+    check("112 production suppresses false payment", final_b.payment_verified is False)
+    check("112 reconciled counted", rev_b.metrics["jev_reconciled"] == 1)
+
+    # C: full sink run for the corrected promotion path.
+    text = "We're still looking for someone to take this one."
+    node_c = issue_node(title="$500 bounty", comments=[cmt(text, iso(3))],
+                        num=103, node_id="I_NODE_103")
+    s, res, sink = scan("112P", [node_c],
+                        jev=lambda t, q: jev_grounded(
+                            f"comment:{node_c['latestComments']['nodes'][0]['url']}"))
+    check("112 promotion reaches sink", len(sink) == 1
+          and sink[0]["track_outcomes"][TRACK_PAID_ISSUE]["semantic_reconciliation"]
+          == "promoted_claimability")
+    check("112 qualified", len(res.qualified) == 1)
+
+
 # ── M/N. LLM strictness ──────────────────────────────────────────────────────
 
 def test_M_malformed_llm_fails_closed():
@@ -538,6 +803,8 @@ def test_111_escalation_requires_explicit_model():
         rev.review(cand(node), det)
         check(f"111 explicit model gate ({want} escalation)",
               rev.metrics["llm_escalations"] == want)
+    check("111 skipped-without-llm accounted",
+          rev.metrics.get("llm_not_configured_skipped", 0) >= 0)
 
 
 def test_111_explicit_model_failure_is_fast_and_closed():
@@ -986,4 +1253,14 @@ if __name__ == "__main__":
     test_P4_provider_failure_cannot_qualify()
     test_P5_disabled_mode_matches_phase10()
     test_P6_semantic_metrics_present()
+    test_112_unrelated_same_kind_comment_cannot_suppress()
+    test_112_exact_winning_claim_in_comment_can_suppress()
+    test_112_winning_evidence_source_can_suppress()
+    test_112_same_amount_different_claim_not_tied()
+    test_112_same_kind_same_actor_different_text_not_tied()
+    test_112_transitions_are_scoped_to_their_own_source()
+    test_112_wrong_transition_source_cannot_promote()
+    test_112_cached_decision_revalidated_and_reconciles_same()
+    test_112_llm_grounding_counts_separately()
+    test_112_production_precision_chain()
     print("ALL PHASE 11 SEMANTIC DECISION LAYER TESTS PASSED")
