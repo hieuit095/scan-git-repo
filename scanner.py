@@ -72,6 +72,11 @@ from models import (
     target_entry_identity_keys,
 )
 from paid_issues import verify_paid_issue_candidate, age_bucket
+from semantic_review import (
+    SemanticReviewer,
+    apply_semantic_review,
+    should_run_semantic_review,
+)
 from friendly_repos import verify_friendly_repository
 from security_bounties import verify_security_bounty
 from grants import verify_developer_grant
@@ -432,6 +437,18 @@ class Scanner:
         self._start_time: float = time.time()
         self._last_flush_time: float = time.time()
 
+        # Phase 11: semantic review (JEV primary, one optional LLM escalation).
+        # Constructed from config only; provider absence keeps it a no-op, so
+        # disabling semantic review reproduces Phase 10 behaviour exactly.
+        self._semantic_reviewer: Optional[SemanticReviewer] = None
+        if self._config.semantic_review_enabled and self._config.openrouter_api_key:
+            self._semantic_reviewer = SemanticReviewer(
+                self._config,
+                jev_call=self.ai_orchestrator.analyze_semantic_issue,
+                llm_call=lambda text, max_tokens: self.ai_orchestrator.escalate_semantic_issue(
+                    text, max_tokens),
+            )
+
         # Verify sink write access
         sink_path = Path(self._config.resolved_repo_path)
         if not sink_path.exists():
@@ -768,6 +785,19 @@ class Scanner:
                     m["fresh"], m["revived"], m["stale"],
                     m["fresh_payment_and_claimable"], m["qualified"],
                     m["freshness_age_buckets"],
+                )
+                logger.info(
+                    "[SEMANTIC] paid_issue: reviewed=%d promoted=%d revived=%d suppressed=%d | "
+                    "jev_calls=%d jev_resolved=%d jev_failures=%d llm_escalations=%d "
+                    "llm_successes=%d llm_failures=%d cache_hits=%d cache_misses=%d "
+                    "unresolved=%d escalation_rate=%.3f",
+                    m["semantic_reviewed"], m["semantic_promoted_claimability"],
+                    m["semantic_revived"], m["semantic_suppressed_false_payment_context"],
+                    m.get("jev_calls", 0), m.get("jev_resolved", 0), m.get("jev_failures", 0),
+                    m.get("llm_escalations", 0), m.get("llm_successes", 0),
+                    m.get("llm_failures", 0), m.get("semantic_cache_hits", 0),
+                    m.get("semantic_cache_misses", 0), m.get("semantic_unresolved", 0),
+                    (m.get("llm_escalations", 0) / m["jev_calls"]) if m.get("jev_calls") else 0.0,
                 )
                 logger.info(
                     "[CONCENTRATION] paid_issue: verified=%d verified_unique_repos=%d "
@@ -1136,6 +1166,24 @@ class Scanner:
                 for label in ("0-30d", "31-90d", "91-180d", "181-365d", ">365d", "unknown"):
                     entry_metrics[f"age_{label.replace('>', 'gt_').replace('-', '_')}"] = buckets[label]
                 entry_metrics["freshness_age_buckets"] = dict(sorted(buckets.items()))
+                # Phase 11: semantic review outcome counters (unique targets).
+                sem = Counter()
+                for cid in targets:
+                    entry = self._canonical_entries.get(cid)
+                    outcome = entry.track_outcomes.get(track) if entry else None
+                    if outcome is None:
+                        continue
+                    if outcome.semantic_reviewed:
+                        sem["semantic_reviewed"] += 1
+                    if outcome.semantic_reconciliation:
+                        sem[outcome.semantic_reconciliation] += 1
+                entry_metrics["semantic_reviewed"] = sem["semantic_reviewed"]
+                entry_metrics["semantic_promoted_claimability"] = sem["promoted_claimability"]
+                entry_metrics["semantic_revived"] = sem["revived"]
+                entry_metrics["semantic_suppressed_false_payment_context"] = sem["suppressed_payment"]
+                if self._semantic_reviewer is not None:
+                    for key, value in self._semantic_reviewer.metrics.items():
+                        entry_metrics[key] = value
                 entry_metrics["discovered_actionable_paid"] = act["discovered"]
                 entry_metrics["payment_verified_actionable_paid"] = act["payment_verified"]
                 entry_metrics["claimable_actionable_paid"] = act["claimable"]
@@ -1473,6 +1521,17 @@ class Scanner:
             fresh_days=self._config.paid_issue_fresh_days,
             stale_days=self._config.paid_issue_stale_days,
         )
+        # Phase 11: semantic review only where deterministic facts are ambiguous.
+        # AI never sets VERIFIED; it may only promote/revive/suppress through the
+        # centralized reconciliation, and the money gate still decides at the end.
+        if self._semantic_reviewer is not None and self._semantic_reviewer.enabled:
+            try:
+                if should_run_semantic_review(candidate, result):
+                    decision, packet = self._semantic_reviewer.review(candidate, result)
+                    result = apply_semantic_review(
+                        candidate, result, decision, packet, self._config)
+            except Exception as exc:
+                logger.warning("Semantic review skipped for %s: %s", candidate.target_url, exc)
         canonical = self._entry_identity(candidate)
         self._record_scanned_target(
             candidate.target_url,
@@ -1517,6 +1576,12 @@ class Scanner:
             freshness_reason=result.freshness_reason,
             last_relevant_activity_at=result.last_relevant_activity_at,
             freshness_age_days=result.freshness_age_days,
+            semantic_reviewed=result.semantic_reviewed,
+            semantic_source=result.semantic_source,
+            semantic_reconciliation=result.semantic_reconciliation,
+            semantic_reason=result.semantic_reason,
+            semantic_valid_spans=result.semantic_valid_spans,
+            semantic_rejected_spans=result.semantic_rejected_spans,
         )
         self._log_track_outcome("paid issue", canonical, outcome)
 

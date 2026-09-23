@@ -186,7 +186,19 @@ class OpenRouterAnalyzer:
 
     # ── API Call with Retry ───────────────────────────────────────────────
 
-    def _call_openrouter(self, sys_prompt: str, user_prompt: str, target_name: str) -> str:
+    def call_with_prompt(self, sys_prompt: str, user_prompt: str, target_name: str,
+                         model: Optional[str] = None, max_tokens: Optional[int] = None) -> str:
+        """Phase 11: raw chat call for the semantic escalation layer.
+
+        Reuses the existing retry/rotation client. `model` is any OpenRouter model
+        id supplied by configuration (free or paid) — never hardcoded here.
+        """
+        return self._call_openrouter(sys_prompt, user_prompt, target_name,
+                                     model=model, max_tokens=max_tokens)
+
+    def _call_openrouter(self, sys_prompt: str, user_prompt: str, target_name: str,
+                         model: Optional[str] = None,
+                         max_tokens: Optional[int] = None) -> str:
         """
         Call the OpenRouter chat completions API with model rotation, retry and backoff.
         Returns the raw assistant message content string.
@@ -203,8 +215,8 @@ class OpenRouterAnalyzer:
         models_tried_this_request = 0
 
         while attempt <= self.MAX_RETRIES:
-            current_model = self._models[self._model_index]
-            
+            current_model = model or self._models[self._model_index]
+
             payload: Dict[str, Any] = {
                 "model": current_model,
                 "messages": [
@@ -214,6 +226,8 @@ class OpenRouterAnalyzer:
                 "temperature": 0.1,
                 "response_format": {"type": "json_object"}
             }
+            if max_tokens:
+                payload["max_tokens"] = max_tokens
 
             # Enforce minimum inter-call spacing in a thread-safe manner
             with self._lock:

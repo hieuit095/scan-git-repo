@@ -40,6 +40,29 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """Phase 11: env-configurable boolean with a safe fallback."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _env_float(name: str, default: float) -> float:
+    """Phase 11: env-configurable float with a safe fallback."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 class ScanConfig(BaseModel):
     github_tokens: List[str] = Field(..., min_length=1)
     minimax_api_key: str = Field(default="", validate_default=False)
@@ -74,6 +97,26 @@ class ScanConfig(BaseModel):
     paid_issue_stale_days: int = Field(
         default_factory=lambda: _env_int("PAID_ISSUE_STALE_DAYS", 365), ge=1,
         description="Opportunity age above this is STALE")
+    # Phase 11: semantic review (JEV) + escalation LLM. Disabled => Phase 10 behavior.
+    semantic_review_enabled: bool = Field(
+        default_factory=lambda: _env_bool("SEMANTIC_REVIEW_ENABLED", True))
+    jev_semantic_low_threshold: float = Field(
+        default_factory=lambda: _env_float("JEV_SEMANTIC_LOW_THRESHOLD", 0.35))
+    jev_semantic_high_threshold: float = Field(
+        default_factory=lambda: _env_float("JEV_SEMANTIC_HIGH_THRESHOLD", 0.85))
+    semantic_llm_enabled: bool = Field(
+        default_factory=lambda: _env_bool("SEMANTIC_LLM_ENABLED", True))
+    semantic_llm_model: str = Field(default_factory=lambda: os.getenv("SEMANTIC_LLM_MODEL", ""))
+    semantic_llm_max_tokens: int = Field(
+        default_factory=lambda: _env_int("SEMANTIC_LLM_MAX_TOKENS", 700), ge=64)
+
+    @field_validator("jev_semantic_high_threshold")
+    @classmethod
+    def _high_gt_low(cls, v: float, info: object) -> float:
+        low = info.data.get("jev_semantic_low_threshold", 0.35) if hasattr(info, "data") else 0.35
+        if not (0.0 <= low < v <= 1.0):
+            raise ValueError("require 0 <= jev_semantic_low_threshold < jev_semantic_high_threshold <= 1")
+        return v
 
     @field_validator("paid_issue_stale_days")
     @classmethod
@@ -1489,6 +1532,14 @@ class TrackOutcome(BaseModel):
     last_relevant_activity_at: str = ""
     # Opportunity age in whole days (-1 = unknown) — diagnostic buckets only.
     freshness_age_days: int = -1
+    # Phase 11: semantic review provenance (AI never changes facts, only gated
+    # reconciliation). "" | "promoted_claimability" | "revived" | "suppressed_payment"
+    semantic_reviewed: bool = False
+    semantic_source: str = ""
+    semantic_reconciliation: str = ""
+    semantic_reason: str = ""
+    semantic_valid_spans: int = 0
+    semantic_rejected_spans: int = 0
 
 
 def _known(value: str) -> int:
@@ -1889,6 +1940,13 @@ class VerificationResult(BaseModel):
     freshness_reason: str = ""
     last_relevant_activity_at: str = ""
     freshness_age_days: int = -1
+    # Phase 11: semantic review provenance.
+    semantic_reviewed: bool = False
+    semantic_source: str = ""
+    semantic_reconciliation: str = ""
+    semantic_reason: str = ""
+    semantic_valid_spans: int = 0
+    semantic_rejected_spans: int = 0
 
     @property
     def is_confirmed_paid(self) -> bool:

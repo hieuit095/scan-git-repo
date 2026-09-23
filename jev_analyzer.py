@@ -1473,11 +1473,16 @@ class JevAnalyzer:
         logger.info("✅ [JEV] Audit complete. Collected %d calibrated verdicts.", len(verdicts))
         return verdicts
 
-    def _analyze_single(self, target: MacroTargetData) -> AIVerdict:
-        """Call TypeSafe Jev Decisions API for a single repository."""
-        state_text = _build_target_state(target)
-        questions = _get_decision_questions()
+    def analyze_semantic_state(self, state_text: str, questions: Dict[str, Any]) -> Dict[str, Any]:
+        """Phase 11: raw Decisions call for the semantic layer (text + rubric).
 
+        Reuses the exact same endpoint, model, retry and fallback behaviour as the
+        macro path; only the state text and rubric differ.
+        """
+        return self._post_decisions(state_text, questions)
+
+    def _post_decisions(self, state_text: str, questions: Dict[str, Any]) -> Dict[str, Any]:
+        """POST one decisions request and return the parsed JSON payload."""
         payload = {
             "model": self._model,
             "state": state_text,
@@ -1524,14 +1529,12 @@ class JevAnalyzer:
                 if resp.status_code != 200:
                     raise JevAnalyzerError(f"Jev API returned HTTP {resp.status_code}: {resp.text[:300]}")
 
-                data = resp.json()
-                signals = parse_jev_signals(data)
-                return evaluate_signals_to_verdict(target, signals, state_text)
+                return resp.json()
 
             except httpx.TimeoutException as exc:
                 last_exc = exc
                 backoff = self._calculate_backoff(attempt)
-                logger.warning("Jev timeout on %s. Retrying in %.1fs...", target.repo_name_with_owner, backoff)
+                logger.warning("Jev timeout. Retrying in %.1fs...", backoff)
                 time.sleep(backoff)
                 attempt += 1
             except JevAnalyzerError:
@@ -1541,8 +1544,23 @@ class JevAnalyzer:
                 logger.error("Jev unexpected error: %s", exc)
                 attempt += 1
 
-        logger.error("All retries exhausted for %s: %s", target.repo_url, last_exc)
-        return self._fallback_verdict(target, str(last_exc))
+        raise JevAnalyzerError(f"Jev decisions unavailable after {self.MAX_RETRIES} attempts: {last_exc}")
+
+    def _analyze_single(self, target: MacroTargetData) -> AIVerdict:
+        """Call TypeSafe Jev Decisions API for a single repository."""
+        state_text = _build_target_state(target)
+        questions = _get_decision_questions()
+
+        try:
+            data = self._post_decisions(state_text, questions)
+            signals = parse_jev_signals(data)
+            return evaluate_signals_to_verdict(target, signals, state_text)
+        except JevAnalyzerError:
+            # Fatal provider error -> propagate so the orchestrator can fail over.
+            raise
+        except Exception as exc:
+            logger.error("Jev evaluation failed for %s: %s", target.repo_url, exc)
+            return self._fallback_verdict(target, str(exc))
 
     def _build_questions(self) -> Dict[str, Any]:
         """Returns the structured decision rubric."""

@@ -1057,21 +1057,17 @@ def verify_paid_issue_candidate(
     candidate: Candidate,
     fresh_days: int = DEFAULT_PAID_ISSUE_FRESH_DAYS,
     stale_days: int = DEFAULT_PAID_ISSUE_STALE_DAYS,
+    claimability_override: Optional[ClaimabilityStatus] = None,
+    freshness_override: Optional[FreshnessStatus] = None,
+    payment_suppressed: bool = False,
 ) -> VerificationResult:
-    """Canonical issue-bounty decision (Phase 3B.1 payment + Phase 6 claimability).
+    """Canonical issue-bounty decision (Phase 3B.1/6/8/10/11).
 
-    Two separate questions, combined deterministically:
-      PAYMENT      : authorized + issue-specific monetary evidence (unchanged 3B)
-      CLAIMABILITY : is the WORK still available to external contributors?
-
-    Precedence:
-      GitHub CLOSED                                          -> NONE
-      payment negative (authorized)                          -> NONE / SUSPECTED (existing)
-      payment not established                                -> SUSPECTED (existing)
-      claimability UNAVAILABLE (authoritative)                -> NONE
-      claimability CONFLICTED (assignee/label/unauthorized)   -> SUSPECTED (review)
-      claimability UNKNOWN (payment proven, no availability)  -> SUSPECTED (precision-first)
-      claimability CLAIMABLE                                  -> VERIFIED
+    The three override hooks exist ONLY for the Phase 11 semantic layer, which
+    may promote claimability, revive freshness, or suppress payment that is
+    really quoted context. Each is applied after the deterministic computation
+    so CLOSED handling, payment authority, canonical amount and the money gate
+    all still run unchanged.
     """
     if candidate.candidate_kind != CandidateKind.ISSUE:
         raise ValueError(f"Expected CandidateKind.ISSUE, got {candidate.candidate_kind}")
@@ -1081,10 +1077,23 @@ def verify_paid_issue_candidate(
     # when an issue is ruled unavailable. Claimability still owns the final sink.
     status, opp_stripped, deep_review, reason, score, pay_state, pay_source, winner = \
         verify_paid_issue_payment(candidate)
+    if payment_suppressed and status == VERIFICATION_VERIFIED:
+        # Phase 11: the only way semantics may touch payment — downgrade context
+        # that is really quoted/third-party. Facts (amount, actor) never change.
+        status, deep_review = VERIFICATION_SUSPECTED, True
+        reason = f"Payment context suppressed by validated semantic review: {reason}"
     payment_ok = status == VERIFICATION_VERIFIED
     claimability, claim_reason = evaluate_issue_claimability(candidate)
+    if (claimability_override is not None
+            and claimability in (ClaimabilityStatus.UNKNOWN, ClaimabilityStatus.CONFLICTED)):
+        # CLOSED already resolved to UNAVAILABLE above and is never overridden.
+        claimability = claimability_override
+        claim_reason = f"{claim_reason} [semantic override]"
     freshness, fresh_reason, last_activity, fresh_age = evaluate_issue_freshness(
         candidate, fresh_days, stale_days)
+    if freshness_override is not None and freshness == FreshnessStatus.STALE:
+        freshness = freshness_override
+        fresh_reason = f"{fresh_reason} [semantic override]"
 
     def _fresh_kwargs():
         return dict(freshness=freshness, fresh_reason=fresh_reason,

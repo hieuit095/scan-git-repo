@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from models import ScanConfig, MacroTargetData, AIVerdict, finalize_verdict
 from jev_analyzer import JevAnalyzer
@@ -115,3 +115,43 @@ class AIOrchestrator:
         if last_exc:
             raise last_exc
         return []
+
+    # ── Phase 11: semantic ESCALATION (distinct from provider FAILOVER) ───────
+    # FAILOVER  = provider A failed -> provider B (above, analyze_batch).
+    # ESCALATION = JEV succeeded but stayed ambiguous -> one semantic LLM review.
+
+    def analyze_semantic_issue(self, state_text: str, questions: dict) -> Optional[dict]:
+        """Primary semantic classifier: JEV decisions on a compact issue packet.
+
+        Returns the raw decisions payload, or None on provider failure (the
+        deterministic result is then kept unchanged).
+        """
+        if not self.jev:
+            return None
+        try:
+            return self.jev.analyze_semantic_state(state_text, questions)
+        except Exception as exc:
+            logger.warning("JEV semantic review unavailable: %s", exc)
+            return None
+
+    def escalate_semantic_issue(self, state_text: str, max_tokens: int = 700) -> Optional[str]:
+        """ONE escalation LLM call (no voting, no critic, no multi-agent review)."""
+        if not self.openrouter:
+            return None
+        sys_prompt = (
+            "You are a strict semantic extractor. Read the SOURCES and answer with JSON only: "
+            '{"real_monetary_offer":0-1,"applies_to_this_issue":0-1,"currently_active":0-1,'
+            '"externally_claimable":0-1,"already_claimed_or_assigned":0-1,'
+            '"third_party_or_quoted_context":0-1,"continuation_of_original_bounty":0-1,'
+            '"supporting_source_ids":["<source id>"],"short_reason":"...","confidence":0-1}. '
+            "Every number is a probability between 0 and 1. Cite only SOURCE ids that appear in "
+            "the input text. Never invent money, actors, timestamps or URLs. "
+            "If the text does not state a real monetary offer, use 0."
+        )
+        try:
+            model = (self.config.semantic_llm_model or "").strip() or None
+            return self.openrouter.call_with_prompt(
+                sys_prompt, state_text, "semantic-issue", model=model, max_tokens=max_tokens)
+        except Exception as exc:
+            logger.warning("LLM semantic escalation unavailable: %s", exc)
+            return None
