@@ -89,6 +89,7 @@ class ScanConfig(BaseModel):
     daemon_sleep_minutes: int = Field(default=15, ge=1)
     continuous_mode: bool = Field(default=False)
     max_split_depth: int = Field(default=3, ge=1)
+    max_iterations: Optional[int] = Field(default=None, description="Max scanner iterations (None defaults to 10 for batch, inf for continuous)")
     review_retry_ttl_seconds: int = Field(default=3600, ge=0, description="Retry TTL for SUSPECTED targets requiring review")
     # Phase 10: paid-issue opportunity liveness thresholds (days).
     # Defaults may be overridden by PAID_ISSUE_FRESH_DAYS / PAID_ISSUE_STALE_DAYS.

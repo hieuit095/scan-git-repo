@@ -550,7 +550,11 @@ class Scanner:
         self._track_discovery = {}
 
         seen_urls: set[str] = set()
-        max_iterations = float("inf") if self._config.continuous_mode else 10
+        max_iterations = (
+            self._config.max_iterations
+            if self._config.max_iterations is not None
+            else (float("inf") if self._config.continuous_mode else 10)
+        )
         iteration = 0
 
         try:
