@@ -153,9 +153,14 @@ query SearchPaidIssues($queryString: String!, $first: Int!, $after: String) {
         }
         labels(first: 10) { nodes { name } }
         assignees(first: 10) { nodes { login } }
+        commentsCount: comments { totalCount }
         # Phase 7: bounded dual window — earliest comments for payment proof
         # (e.g. an early /bounty command), latest comments for CURRENT claimability.
         firstComments: comments(first: 10) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
           nodes {
             author { login }
             authorAssociation
@@ -293,6 +298,36 @@ query SearchGrantRepos($queryString: String!, $first: Int!, $after: String) {
         contributing: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
         governance: object(expression: "HEAD:GOVERNANCE.md") { ... on Blob { text } }
         grants_md: object(expression: "HEAD:docs/GRANTS.md") { ... on Blob { text } }
+      }
+    }
+  }
+}
+"""
+
+FETCH_ISSUE_COMMENTS_QUERY = """
+query FetchIssueComments($issueId: ID!, $first: Int!, $after: String) {
+  rateLimit {
+    remaining
+    resetAt
+    cost
+    limit
+  }
+  node(id: $issueId) {
+    ... on Issue {
+      comments(first: $first, after: $after) {
+        totalCount
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          author { login }
+          authorAssociation
+          body
+          createdAt
+          lastEditedAt
+          url
+        }
       }
     }
   }
@@ -750,6 +785,26 @@ class GitHubClient:
             SEARCH_PAID_ISSUES_QUERY, query_string, cursor, max_pages,
             count_key="issueCount", delay_label="issue-search",
         )
+
+    def fetch_issue_comments(
+        self,
+        issue_node_id: str,
+        first: int = 50,
+        after_cursor: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Phase D: on-demand retrieval of intermediate comments for long threads."""
+        self._proactive_rate_limit_pause()
+        variables = {"issueId": issue_node_id, "first": first, "after": after_cursor}
+        data = self._execute_graphql(FETCH_ISSUE_COMMENTS_QUERY, variables)
+        self._update_rate_limit_state(data)
+        node = data.get("node") or {}
+        comments_data = node.get("comments") or {}
+        return {
+            "total_count": comments_data.get("totalCount", 0),
+            "nodes": [n for n in comments_data.get("nodes", []) if isinstance(n, dict)],
+            "has_next_page": bool((comments_data.get("pageInfo") or {}).get("hasNextPage")),
+            "end_cursor": (comments_data.get("pageInfo") or {}).get("endCursor"),
+        }
 
     def search_friendly_repositories(
         self,

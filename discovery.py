@@ -657,24 +657,26 @@ def diversify_by_repo(candidates: List[Candidate]) -> List[Candidate]:
 
 # ── Task 10: Extracted History Skip Decision Helper ───────────────────────────
 
-# Phase 3B: bounded issue-search query families (high recall; verification stays strict).
+# Phase 3B & Phase D: bounded issue-search query families (high recall; verification stays strict).
 PAID_ISSUE_QUERY_FAMILIES: Dict[str, List[str]] = {
-    "bounty_keywords": ['"bounty"', '"reward"', '"paid"', '"cash reward"'],
+    "bounty_keywords": ['"bounty"', '"bounties"', '"reward"', '"paid"', '"paid issue"', '"cash reward"', '"sponsored issue"'],
     "monetary_signals": ['"USD"', '"USDC"', '"USDT"', "reward USD"],
     "platform_terms": ["algora", "polar", "opire"],
     "bounty_labels": ["label:bounty", "label:reward", "label:paid"],
-    "bot_command_signals": ['"/bounty"', '"bounty added"', '"reward added"'],
-    # Phase 9: deliberately target the INTERSECTION of a paid hint and an
-    # actionability hint, so discovered candidates are likelier to satisfy both
-    # dimensions. Discovery only — verification is unchanged.
+    "bot_command_signals": ['"/bounty"', '"bounty added"', '"reward added"', '"bounty:"', '"bounty allocated"'],
+    # Phase 9 & Phase D: target intersection of paid hint and actionability/onboarding hints
     "actionable_paid": [
         '"bounty" "help wanted"',
         '"reward" "help wanted"',
+        '"bounty" "good first issue"',
         '"bounty" "up for grabs"',
         '"bounty" "available to work on"',
         '"reward" "open for contributors"',
         '"bounty" "looking for contributors"',
+        '"bounty attached"',
+        '"funded issue"',
         'label:bounty label:"help wanted"',
+        'label:bounty label:"good first issue"',
         'label:reward label:"help wanted"',
     ],
 }
@@ -698,7 +700,12 @@ def build_paid_issue_queries(date_start: str = "") -> List[tuple]:
     return out
 
 
-def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: str) -> Candidate:
+def candidate_from_issue_node(
+    node: Dict[str, Any],
+    query_family: str,
+    query: str,
+    github_client: Optional[Any] = None,
+) -> Candidate:
     """Convert one GraphQL Issue node into a CandidateKind.ISSUE candidate.
 
     A search hit starts as a discovery signal only. Only structured extraction
@@ -748,6 +755,10 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
             seen_comments.add(ckey)
             comment_nodes.append(c)
 
+    title_hit = bool(title and ("bounty" in title.lower() or "reward" in title.lower()))
+    label_names = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
+    bounty_label = any("bounty" in (lb or "").lower() or "reward" in (lb or "").lower() for lb in label_names)
+
     issue_comments = []
     for c in comment_nodes:
         cbody = c.get("body") or ""
@@ -768,9 +779,54 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
             effective_at=c.get("lastEditedAt") or c.get("createdAt"),
         ))
 
-    title_hit = bool(title and ("bounty" in title.lower() or "reward" in title.lower()))
-    label_names = [ (n or {}).get("name", "") for n in ((node.get("labels") or {}).get("nodes") or []) if isinstance(n, dict) ]
-    bounty_label = any("bounty" in (lb or "").lower() or "reward" in (lb or "").lower() for lb in label_names)
+    # Phase D: on-demand intermediate comments retrieval for long threads (>30 comments)
+    # when the issue has paid hints but no authorized winning payment evidence yet.
+    total_comments_count = (node.get("commentsCount") or {}).get("totalCount", 0) or len(comment_nodes)
+    if github_client is not None and hasattr(github_client, "fetch_issue_comments") and issue_id:
+        has_payment_hint = (
+            title_hit or bounty_label
+            or any(w in (title + " " + body).lower() for w in ("bounty", "reward", "$", "usd", "algora", "polar", "opire"))
+        )
+        has_authorized_evidence = any(
+            e.evidence_type in ISSUE_SPECIFIC_PAID_TYPES
+            and e.supports_paid_claim
+            and e.confidence >= 0.70
+            and is_authorized_issue_evidence(e)
+            for e in evidences
+        )
+        if total_comments_count > 30 and has_payment_hint and not has_authorized_evidence:
+            first_info = (node.get("firstComments") or {}).get("pageInfo") or {}
+            after_cursor = first_info.get("endCursor")
+            if after_cursor:
+                try:
+                    more = github_client.fetch_issue_comments(issue_id, first=30, after_cursor=after_cursor)
+                    for c in more.get("nodes", []):
+                        if not isinstance(c, dict):
+                            continue
+                        ckey = c.get("url") or (c.get("createdAt"), (c.get("body") or "")[:80])
+                        if ckey in seen_comments:
+                            continue
+                        seen_comments.add(ckey)
+                        comment_nodes.append(c)
+                        cbody = c.get("body") or ""
+                        if not cbody.strip():
+                            continue
+                        evidences.extend(extract_issue_evidence(
+                            cbody, source_kind="issue_comment", source_url=c.get("url") or url or None,
+                            actor=(c.get("author") or {}).get("login"),
+                            actor_association=c.get("authorAssociation"),
+                            timestamp=c.get("createdAt"),
+                        ))
+                        issue_comments.append(IssueComment(
+                            body=cbody,
+                            author=(c.get("author") or {}).get("login"),
+                            author_association=c.get("authorAssociation"),
+                            url=c.get("url"),
+                            created_at=c.get("createdAt"),
+                            effective_at=c.get("lastEditedAt") or c.get("createdAt"),
+                        ))
+                except Exception as exc:
+                    logger.debug("Failed on-demand intermediate comments fetch for %s: %s", url, exc)
     assignees = [
         (a or {}).get("login") for a in ((node.get("assignees") or {}).get("nodes") or [])
         if isinstance(a, dict) and (a or {}).get("login")
@@ -800,7 +856,7 @@ def candidate_from_issue_node(node: Dict[str, Any], query_family: str, query: st
         body_content=(body or "")[:4000],
         activity=ActivityMetrics(
             stars=repo.get("stargazerCount", 0) or 0,
-            comments_count=len((node.get("comments") or {}).get("nodes") or []),
+            comments_count=total_comments_count,
             updated_at=updated,
         ),
         evidences=evidences,
@@ -1222,7 +1278,7 @@ class PaidIssueDiscoveryChannel(_VariantScheduledChannel):
         )
 
     def _candidate_from_node(self, node: Dict[str, Any], family: str, query: str) -> Candidate:
-        return candidate_from_issue_node(node, family, query)
+        return candidate_from_issue_node(node, family, query, github_client=self.github_client)
 
 
 class FriendlyRepositoryDiscoveryChannel(_VariantScheduledChannel):
