@@ -482,43 +482,71 @@ scan-git-repo/
 
 ---
 
-## Output Files
-
-### `target_issue.json`
-JSON array of qualified **Tier 1 paid micro-targets** (bounty issues). New entries are **atomically merged** (via `tempfile + os.replace`) on every write. Same `issue_url` always overwrites the previous entry. Financial data only — no training-ground entries will appear here.
+### `handoff_manifest.json` (Phase G / Downstream Agent Contract)
+JSON array of actionable and confirmed program targets structured for autonomous agent execution:
+```json
+[
+  {
+    "schema_version": "2.0",
+    "target_id": "github:issue:I_123",
+    "repo": "https://github.com/org/repo",
+    "issue_url": "https://github.com/org/repo/issues/42",
+    "amount": "$500",
+    "opportunity_type": "paid_issue",
+    "evidence": "Offering $500 bounty for this issue",
+    "claimability": "claimable",
+    "freshness": "fresh",
+    "recommended_next_action": "analyze_repository",
+    "actionability_kind": "actionable_task",
+    "program_active": true,
+    "external_eligible": true,
+    "current_entry_point": "https://github.com/org/repo/issues/42"
+  }
+]
+```
+- **Actionability Partitioning**: Distinguishes `actionable_task` (ready to claim and solve) from `confirmed_program` (bounty programs and developer grants requiring policy review).
+- **Multi-Cycle Eviction**: When a rescan detects that an issue has been closed or claimed, it is immediately pruned from `handoff_manifest.json`.
+- **Honest Empty State**: If no opportunities currently qualify, `handoff_manifest.json` writes `[]`, ensuring downstream consumers never execute against stale or phantom opportunities.
 
 ### `target_repo.json`
-JSON array of qualified **Tier 2 paid macro-targets** (funded ecosystems). Written atomically and independently — a failure here does not affect the other sinks.
-
-### `target.json`
-JSON array of **Tier 3 Training Ground repos** (unpaid, high-friendliness). Only appears if the AI scores them `>= MIN_FRIENDLY_SCORE`. Never counted in USD telemetry. Safe to purge/reset independently.
+JSON array of comprehensive target entries containing per-track history, aggregate legitimacy scores, and verified evidence spans across all money tracks (`paid_issue`, `security`, `grant`, `paid_repo`).
 
 ### `scanned_history.json`
-Enriched deduplication ledger with **sink priority guard**:
-```json
-{
-  "https://github.com/org/repo/issues/42": {
-    "amount": "$500",
-    "updated_at": "2026-04-01T10:30:00Z",
-    "verified": true,
-    "sink": "issue"
-  }
-}
-```
-The `sink` field enforces the priority rule: a URL recorded as `"issue"` can never be downgraded to `"repo"` or `"friendly"` on subsequent scans.
+Enriched deduplication ledger tracking scanned targets, updated timestamps, and outcome history to avoid redundant processing.
 
 ### `.scan_state.json`
-Round-robin shard cursor. Persists `current_lang_index`, `current_star_min`, `current_star_max` so restarts resume exactly where they left off.
+Persistent cursor for discovery coverage shards and search space bounds, ensuring clean resume after restarts.
+
+---
+
+## Operational Guide & Crash Recovery
+
+### Running the Radar
+```bash
+# 1. Single execution run (discovery + deterministic qualification)
+python main.py --languages Python,TypeScript --stars-min 50 --stars-max 50000
+
+# 2. Continuous autonomous daemon mode
+python main.py --daemon --daemon-sleep 15
+
+# 3. Dry-run mode (verifies filters and evaluation without disk writes)
+python main.py --dry-run
+```
+
+### Crash Recovery and Safe State
+- **Atomic File Writes**: Sinks and handoff manifests are written to temporary files and renamed atomically with `os.replace` and `os.fsync`. If interrupted midway, existing files are preserved intact.
+- **Fail-Closed Gate**: If any API error, token exhaustion, or unparseable payload occurs, the item fails closed and is marked `SUSPECTED` or `NONE`. It is never falsely promoted to qualified.
+- **Rescan Safety**: When restarting, the scanner resumes from `.scan_state.json` and updates `scanned_history.json`.
 
 ---
 
 ## Requirements
 
 - **Python 3.11+**
-- `httpx >= 0.27` — HTTP client with retry support
-- `pydantic >= 2.0` — Data validation and model serialization
-- `python-dotenv >= 1.0` — `.env` file loading
-- `rich` — Required for `start.py` TUI (install separately: `pip install rich`)
+- `httpx >= 0.27` — Async/sync HTTP client with retry and rate-limit handling
+- `pydantic >= 2.0` — Type validation and model serialization
+- `python-dotenv >= 1.0` — `.env` configuration loader
+- `rich` — Terminal dashboard (optional)
 
 ---
 

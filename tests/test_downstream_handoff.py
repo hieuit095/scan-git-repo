@@ -388,9 +388,133 @@ def test_10_scanner_empty_handoff_honest_state():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_11_multicycle_rescan_evicts_disqualified_opportunity():
+    """Phase G: when an issue is closed or claimed on rescan, it is evicted from handoff_manifest."""
+    tmp = tempfile.mkdtemp(prefix="gitscan_test_handoff_cycle_")
+    try:
+        cfg = ScanConfig(
+            github_tokens=["token_xyz"],
+            target_languages=["Python"],
+            output_dir=tmp,
+            target_repo_file="target_repo.json",
+            handoff_file="handoff_manifest.json",
+            min_qualified_repos=1,
+            dry_run=False,
+            semantic_review_enabled=False,
+        )
+        scanner = Scanner(cfg)
+
+        # Cycle 1: Issue 42 is qualified & claimable
+        outcome1 = make_qualifying_paid_issue_outcome(claimability=ClaimabilityStatus.CLAIMABLE)
+        outcome1.evaluated_at = "2026-03-26T10:00:00Z"
+        entry1 = TargetEntry(
+            entry_type="issue",
+            repo_url="https://github.com/acme/project",
+            target="https://github.com/acme/project/issues/42",
+            canonical_id="github:issue:I_42",
+            bounty_amount="$500",
+            payout_platform="GitHub Issues",
+            evidence_url="https://github.com/acme/project/issues/42",
+            verification_status=VERIFICATION_VERIFIED,
+            is_confirmed_paid=True,
+            legitimacy_score=10,
+            track_outcomes={TRACK_PAID_ISSUE: outcome1},
+        )
+        scanner._target_results = [entry1]
+        scanner._safe_write_sink()
+
+        manifest_path = Path(tmp) / "handoff_manifest.json"
+        sink_path = Path(tmp) / "target_repo.json"
+        check("Test 11: manifest exists after cycle 1", manifest_path.exists())
+        items_c1 = json.loads(manifest_path.read_text(encoding="utf-8"))
+        check("Test 11: 1 item in manifest c1", len(items_c1) == 1)
+
+        # Cycle 2: Issue 42 is now CLAIMED (unavailable) at a later timestamp
+        outcome2 = make_qualifying_paid_issue_outcome(claimability=ClaimabilityStatus.UNAVAILABLE)
+        outcome2.evaluated_at = "2026-03-26T12:00:00Z"
+        outcome2.verification_status = VERIFICATION_NONE
+        outcome2.is_confirmed_paid = False
+        entry2 = TargetEntry(
+            entry_type="issue",
+            repo_url="https://github.com/acme/project",
+            target="https://github.com/acme/project/issues/42",
+            canonical_id="github:issue:I_42",
+            bounty_amount="$500",
+            payout_platform="GitHub Issues",
+            evidence_url="https://github.com/acme/project/issues/42",
+            verification_status=VERIFICATION_NONE,
+            is_confirmed_paid=False,
+            legitimacy_score=0,
+            track_outcomes={TRACK_PAID_ISSUE: outcome2},
+        )
+        scanner._target_results = [entry2]
+        scanner._safe_write_sink()
+
+        # Check: handoff_manifest must NOT retain the unavailable opportunity
+        items_c2 = json.loads(manifest_path.read_text(encoding="utf-8"))
+        check("Test 11: handoff_manifest evicted disqualified issue", len(items_c2) == 0)
+
+        # But target_repo.json retains history
+        repo_data = json.loads(sink_path.read_text(encoding="utf-8"))
+        check("Test 11: target_repo.json retains history", len(repo_data) == 1)
+        check("Test 11: history record has unavailable status",
+              repo_data[0]["track_outcomes"][TRACK_PAID_ISSUE]["claimability_status"] == ClaimabilityStatus.UNAVAILABLE.value)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_12_consumer_fixture_partitions_actionable_task_from_confirmed_program():
+    """Phase G & §22: downstream consumer fixture safely distinguishes tasks from programs."""
+    handoff_payload = [
+        {
+            "schema_version": "2.0",
+            "target_id": "github:issue:I_99",
+            "repo": "https://github.com/org/solver",
+            "issue_url": "https://github.com/org/solver/issues/99",
+            "amount": "$250",
+            "opportunity_type": "paid_issue",
+            "evidence": "Bounty $250 for PR",
+            "claimability": "claimable",
+            "freshness": "fresh",
+            "recommended_next_action": "analyze_repository",
+            "actionability_kind": "actionable_task",
+            "program_active": True,
+            "external_eligible": True,
+            "current_entry_point": "https://github.com/org/solver/issues/99",
+        },
+        {
+            "schema_version": "2.0",
+            "target_id": "github:repo:R_ORG",
+            "repo": "https://github.com/org/security-org",
+            "issue_url": "https://github.com/org/security-org",
+            "amount": "$5000",
+            "opportunity_type": "security",
+            "evidence": "Active bug bounty program",
+            "claimability": "claimable",
+            "freshness": "fresh",
+            "recommended_next_action": "review_security_policy",
+            "actionability_kind": "confirmed_program",
+            "program_active": True,
+            "external_eligible": True,
+            "current_entry_point": "https://hackerone.com/org-sec",
+        },
+    ]
+
+    items = [DownstreamHandoffItem.model_validate(x) for x in handoff_payload]
+    actionable_tasks = [it for it in items if it.actionability_kind == "actionable_task"]
+    confirmed_programs = [it for it in items if it.actionability_kind == "confirmed_program"]
+
+    check("Test 12: exactly 1 actionable task", len(actionable_tasks) == 1)
+    check("Test 12: task target_id", actionable_tasks[0].target_id == "github:issue:I_99")
+    check("Test 12: exactly 1 confirmed program", len(confirmed_programs) == 1)
+    check("Test 12: program cannot pretend to be code-ready issue",
+          confirmed_programs[0].recommended_next_action == "review_security_policy")
+
+
 if __name__ == "__main__":
-    print("=== RUNNING PHASE 15 DOWNSTREAM HANDOFF SUITE ===")
+    print("=== RUNNING DOWNSTREAM HANDOFF SUITE ===")
     test_1_downstream_handoff_item_schema()
+    test_1b_downstream_handoff_legacy_v1_compatibility()
     test_2_target_entry_to_downstream_handoff_qualified()
     test_3_target_entry_to_downstream_handoff_unqualified()
     test_4_target_entry_to_downstream_handoff_unavailable()
@@ -400,4 +524,7 @@ if __name__ == "__main__":
     test_8_identity_keys_downstream_support()
     test_9_scanner_writes_handoff_manifest_atomically()
     test_10_scanner_empty_handoff_honest_state()
-    print("\n🎉 ALL 10 DOWNSTREAM HANDOFF TESTS PASSED SUCCESSFULLY!")
+    test_11_multicycle_rescan_evicts_disqualified_opportunity()
+    test_12_consumer_fixture_partitions_actionable_task_from_confirmed_program()
+    print("\n🎉 ALL DOWNSTREAM HANDOFF TESTS PASSED SUCCESSFULLY!")
+

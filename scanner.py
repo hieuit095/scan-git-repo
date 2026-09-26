@@ -1657,15 +1657,103 @@ class Scanner:
         sink_path = Path(self._config.resolved_repo_path)
         self._atomic_write_sink(sink_path, entries_to_write)
 
-        # Phase 15 (§40) & §22: Clean downstream handoff manifest for agent execution
+        # Phase G (§40) & §22: Clean downstream handoff manifest for agent execution
         handoff_items = [
             h.model_dump()
             for t in self._target_results
             if (h := t.to_downstream_handoff()) is not None
         ]
-        if handoff_items:
-            handoff_path = sink_path.parent / (self._config.handoff_file or "handoff_manifest.json")
-            self._atomic_write_sink(handoff_path, handoff_items)
+        disqualified_keys: Set[str] = set()
+        for t in self._target_results:
+            if t.to_downstream_handoff() is None:
+                disqualified_keys.update(target_entry_identity_keys(t))
+
+        handoff_path = sink_path.parent / (self._config.handoff_file or "handoff_manifest.json")
+        self._atomic_update_handoff_manifest(handoff_path, handoff_items, disqualified_keys)
+
+    def _atomic_update_handoff_manifest(
+        self, path: Path, qualified_items: List[dict], disqualified_keys: Set[str]
+    ) -> None:
+        """Phase G: Safely manage handoff manifest across multiple cycles and rescans.
+
+        - Evicts targets that lost qualified condition (e.g. closed/claimed issues).
+        - Upserts newly qualified or updated opportunities.
+        - Writes honest empty list [] if all previous items were disqualified.
+        """
+        if not qualified_items and not path.exists():
+            return
+
+        existing: List[dict] = []
+        if path.exists():
+            try:
+                existing = json.loads(path.read_bytes())
+                if not isinstance(existing, list):
+                    existing = []
+            except Exception:
+                existing = []
+
+        # 1. Prune any items in existing that match disqualified keys
+        surviving: List[dict] = []
+        for item in existing:
+            item_keys = target_entry_identity_keys(item)
+            if not any(k in disqualified_keys for k in item_keys):
+                surviving.append(item)
+
+        # 2. Upsert new qualified items
+        merged_list: List[dict] = []
+        key_index: Dict[str, int] = {}
+
+        def upsert(item: dict) -> None:
+            keys = target_entry_identity_keys(item)
+            if not keys:
+                return
+            for k in keys:
+                if k in key_index:
+                    pos = key_index[k]
+                    merged_list[pos] = item  # replace with latest qualified state
+                    for k2 in keys:
+                        key_index.setdefault(k2, pos)
+                    return
+            pos = len(merged_list)
+            merged_list.append(item)
+            for k in keys:
+                key_index.setdefault(k, pos)
+
+        for item in surviving:
+            upsert(item)
+        for item in qualified_items:
+            upsert(item)
+
+        final_list = merged_list
+        if not final_list and not path.exists():
+            return
+
+        # Atomically write final_list
+        temp_name = None
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                with tempfile.NamedTemporaryFile("w+", delete=False, dir=path.parent, prefix=".gitscan-handoff-tmp-", encoding="utf-8") as tf:
+                    json.dump(final_list, tf, indent=2)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                    temp_name = tf.name
+                os.replace(temp_name, path)
+                temp_name = None
+                logger.info("💾 HANDOFF MANIFEST UPDATED: %s (%d items)", path.name, len(final_list))
+                return
+            except Exception as exc:
+                logger.warning("[HANDOFF] Attempt %d/%d failed to write %s: %s", attempt + 1, max_retries, path.name, exc)
+                if temp_name and os.path.exists(temp_name):
+                    try:
+                        os.remove(temp_name)
+                    except Exception:
+                        pass
+                if attempt == max_retries - 1:
+                    try:
+                        path.write_text(json.dumps(final_list, indent=2), encoding="utf-8")
+                    except Exception as final_exc:
+                        logger.critical("CRITICAL: Failed to write handoff %s: %s", path.name, final_exc)
 
     def _atomic_write_sink(self, path: Path, new_data: List[dict]) -> None:
         if not new_data:
