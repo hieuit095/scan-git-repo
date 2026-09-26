@@ -29,6 +29,7 @@ target_emergency*.json
 # Scanner state & history
 scanned_history.json
 .scan_state.json
+.semantic_cache.json
 
 # Temp write files (atomic-write pattern)
 .gitscan-tmp-*
