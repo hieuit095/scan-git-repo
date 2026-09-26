@@ -839,6 +839,10 @@ def _result(
         freshness_reason=fresh_reason,
         last_relevant_activity_at=last_activity or "",
         freshness_age_days=fresh_age,
+        actionability_kind="actionable_task",
+        program_active=status == VERIFICATION_VERIFIED,
+        external_eligible=status == VERIFICATION_VERIFIED,
+        current_entry_point=candidate.issue_url or candidate.target_url or "",
     )
 
 

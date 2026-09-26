@@ -1576,6 +1576,11 @@ class TrackOutcome(BaseModel):
     semantic_reason: str = ""
     semantic_valid_spans: int = 0
     semantic_rejected_spans: int = 0
+    # Phase E: Current-state & Actionability classification across all money tracks
+    actionability_kind: str = "actionable_task"  # "actionable_task" | "confirmed_program"
+    program_active: bool = True
+    external_eligible: bool = True
+    current_entry_point: str = ""
 
 
 def _known(value: str) -> int:
@@ -1745,6 +1750,11 @@ def verify_money_track_outcome(outcome: TrackOutcome) -> bool:
         value = status.value if hasattr(status, "value") else str(status)
         if value not in {s.value for s in QUALIFYING_FRESHNESS}:
             return False
+    # Phase E: Program must be active and external contributors eligible
+    if not getattr(outcome, "program_active", True):
+        return False
+    if not getattr(outcome, "external_eligible", True):
+        return False
     if outcome.legitimacy_score < MONEY_TRACK_MIN_LEGITIMACY:
         return False
 
@@ -1983,6 +1993,11 @@ class VerificationResult(BaseModel):
     semantic_reason: str = ""
     semantic_valid_spans: int = 0
     semantic_rejected_spans: int = 0
+    # Phase E: Current-state & Actionability classification
+    actionability_kind: str = "actionable_task"
+    program_active: bool = True
+    external_eligible: bool = True
+    current_entry_point: str = ""
 
     @property
     def is_confirmed_paid(self) -> bool:
@@ -2114,6 +2129,7 @@ class DownstreamHandoffItem(BaseModel):
       freshness: Opportunity liveness state (fresh, revived, stale, unknown)
       recommended_next_action: Default downstream agent step (analyze_repository)
     """
+    schema_version: str = "2.0"
     target_id: str
     repo: str
     issue_url: str
@@ -2123,6 +2139,11 @@ class DownstreamHandoffItem(BaseModel):
     claimability: str = "claimable"
     freshness: str = "fresh"
     recommended_next_action: str = "analyze_repository"
+    # Phase E: Current-state separation
+    actionability_kind: str = "actionable_task"  # "actionable_task" | "confirmed_program"
+    program_active: bool = True
+    external_eligible: bool = True
+    current_entry_point: str = ""
 
 
 class TargetEntry(BaseModel):
@@ -2158,6 +2179,11 @@ class TargetEntry(BaseModel):
     # Internal tracking
     legitimacy_score: int = 0
     reasoning: str = ""
+    # Phase E: Current-state separation
+    actionability_kind: str = "actionable_task"
+    program_active: bool = True
+    external_eligible: bool = True
+    current_entry_point: str = ""
 
     def model_post_init(self, __context: Any) -> None:
         if self.repo_url and not self.target:
@@ -2198,20 +2224,31 @@ class TargetEntry(BaseModel):
                     evidence_text = ev.extracted_claim
                     break
 
-        # Recommended next action based on track & claimability
+        # Phase E: Distinguish actionable tasks (concrete claimable issues) from confirmed programs
         if primary_outcome.track == TRACK_PAID_ISSUE:
+            actionability_kind = "actionable_task"
             next_action = "analyze_repository" if claim_val == ClaimabilityStatus.CLAIMABLE.value else "monitor_task"
         elif primary_outcome.track == TRACK_SECURITY:
+            actionability_kind = "confirmed_program"
             next_action = "review_security_policy"
         elif primary_outcome.track == TRACK_GRANT:
+            actionability_kind = "confirmed_program"
             next_action = "review_grant_guidelines"
         else:
+            actionability_kind = "confirmed_program"
             next_action = "analyze_repository"
 
         target_id = self.canonical_id or (f"issue:{self.target}" if self.entry_type == "issue" else f"repo:{self.repo_url}")
         issue_url = self.target if self.entry_type == "issue" else self.repo_url
 
+        entry_point = (
+            getattr(primary_outcome, "current_entry_point", "")
+            or getattr(self, "current_entry_point", "")
+            or issue_url
+        )
+
         return DownstreamHandoffItem(
+            schema_version="2.0",
             target_id=target_id,
             repo=self.repo_url,
             issue_url=issue_url,
@@ -2221,6 +2258,10 @@ class TargetEntry(BaseModel):
             claimability=claim_val,
             freshness=fresh_val,
             recommended_next_action=next_action,
+            actionability_kind=actionability_kind,
+            program_active=getattr(primary_outcome, "program_active", True),
+            external_eligible=getattr(primary_outcome, "external_eligible", True),
+            current_entry_point=entry_point,
         )
 
 

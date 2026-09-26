@@ -110,13 +110,37 @@ def test_1_downstream_handoff_item_schema():
     )
     dumped = item.model_dump()
     expected_keys = {
-        "target_id", "repo", "issue_url", "amount",
+        "schema_version", "target_id", "repo", "issue_url", "amount",
         "opportunity_type", "evidence", "claimability",
         "freshness", "recommended_next_action",
+        "actionability_kind", "program_active", "external_eligible",
+        "current_entry_point",
     }
     check("Test 1: exact keys", set(dumped.keys()) == expected_keys)
     check("Test 1: target_id value", dumped["target_id"] == "github:issue:I_123")
     check("Test 1: amount value", dumped["amount"] == "$500")
+    check("Test 1: actionability_kind default", dumped["actionability_kind"] == "actionable_task")
+
+
+def test_1b_downstream_handoff_legacy_v1_compatibility():
+    """Phase E & Roadmap: backward compatibility test reading legacy v1 payload."""
+    legacy_payload = {
+        "target_id": "github:issue:I_LEGACY",
+        "repo": "https://github.com/acme/legacy",
+        "issue_url": "https://github.com/acme/legacy/issues/10",
+        "amount": "$100",
+        "opportunity_type": "paid_issue",
+        "evidence": "Legacy reward claim",
+        "claimability": "claimable",
+        "freshness": "fresh",
+        "recommended_next_action": "analyze_repository",
+    }
+    loaded = DownstreamHandoffItem.model_validate(legacy_payload)
+    check("Legacy test: target_id matches", loaded.target_id == "github:issue:I_LEGACY")
+    check("Legacy test: actionability_kind defaulted", loaded.actionability_kind == "actionable_task")
+    check("Legacy test: program_active defaulted", loaded.program_active is True)
+    check("Legacy test: external_eligible defaulted", loaded.external_eligible is True)
+
 
 
 def test_2_target_entry_to_downstream_handoff_qualified():

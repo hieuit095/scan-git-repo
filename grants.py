@@ -220,6 +220,10 @@ def _result(candidate: Candidate, status: str, score: int, reason: str,
         suggested_rule="developer-grant",
         repo_summary=(candidate.description or "")[:300],
         requires_deep_review=deep_review,
+        actionability_kind="confirmed_program",
+        program_active=status == VERIFICATION_VERIFIED,
+        external_eligible=status == VERIFICATION_VERIFIED,
+        current_entry_point=candidate.repo_url or "",
     )
 
 
@@ -255,9 +259,14 @@ def verify_developer_grant(candidate: Candidate) -> VerificationResult:
         and e.scope == EvidenceScope.GRANT
     ]
     if programs:
-        return _result(candidate, VERIFICATION_VERIFIED, 8,
+        res = _result(candidate, VERIFICATION_VERIFIED, 8,
                        f"Open external developer grant program: {programs[0].extracted_claim[:120]}",
                        False, [OpportunityType.DEVELOPER_GRANT])
+        res.actionability_kind = "confirmed_program"
+        res.program_active = True
+        res.external_eligible = True
+        res.current_entry_point = programs[0].source_url or candidate.repo_url
+        return res
 
     funding_only = any(
         e.evidence_type == EvidenceType.FUNDING_ONLY.value and e.scope == EvidenceScope.GRANT
