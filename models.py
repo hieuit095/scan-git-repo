@@ -82,6 +82,7 @@ class ScanConfig(BaseModel):
     max_search_pages: int = Field(default=5, ge=1)
     output_dir: str = Field(default=".")
     target_repo_file: str = Field(default="target_repo.json")
+    handoff_file: str = Field(default="handoff_manifest.json", description="Phase 15: downstream agent handoff manifest")
     dry_run: bool = Field(default=False)
     verbose: bool = Field(default=False)
     daemon_mode: bool = Field(default=False)
@@ -209,6 +210,7 @@ class ScanConfig(BaseModel):
             "ai_max_tokens": int(os.getenv("AI_MAX_TOKENS", "20000")),
             "output_dir": os.getenv("SCAN_OUTPUT_DIR", "."),
             "target_repo_file": os.getenv("TARGET_REPO_FILE", "target_repo.json"),
+            "handoff_file": os.getenv("HANDOFF_FILE", "handoff_manifest.json"),
             "daemon_mode": os.getenv("DAEMON_MODE", "false").lower() == "true",
             "daemon_sleep_minutes": int(os.getenv("DAEMON_SLEEP_MINUTES", "15")),
             "continuous_mode": os.getenv("CONTINUOUS_MODE", "false").lower() == "true",
@@ -2064,6 +2066,31 @@ class VerificationResult(BaseModel):
         )
 
 
+class DownstreamHandoffItem(BaseModel):
+    """Phase 15 (§40) & §22: Clean, stable handoff contract for downstream agents.
+
+    Downstream schema:
+      target_id: Stable canonical identity (e.g. github:issue:<node_id>)
+      repo: Repository URL
+      issue_url: Issue URL (or repo URL for repository bounties)
+      amount: Canonical reward amount (e.g. $500)
+      opportunity_type: Canonical opportunity type (paid_issue, paid_repo, security, grant)
+      evidence: Winning evidence claim text or source proof URL
+      claimability: Work availability state (claimable, unavailable, unknown)
+      freshness: Opportunity liveness state (fresh, revived, stale, unknown)
+      recommended_next_action: Default downstream agent step (analyze_repository)
+    """
+    target_id: str
+    repo: str
+    issue_url: str
+    amount: str = "unknown"
+    opportunity_type: str = "paid_issue"
+    evidence: str = ""
+    claimability: str = "claimable"
+    freshness: str = "fresh"
+    recommended_next_action: str = "analyze_repository"
+
+
 class TargetEntry(BaseModel):
     entry_type: str = "repo"
     repo_url: str
@@ -2104,6 +2131,64 @@ class TargetEntry(BaseModel):
         elif self.target and not self.repo_url:
             self.repo_url = self.target
 
+    def to_downstream_handoff(self) -> Optional[DownstreamHandoffItem]:
+        """Phase 15 (§40) & §22: Clean, stable handoff contract for downstream agents.
+
+        Produces an actionable handoff payload for qualified targets holding at least
+        one qualifying money track outcome. Returns None if target is not money-qualified.
+        """
+        qualifying_outcomes = [
+            o for o in self.track_outcomes.values()
+            if verify_money_track_outcome(o)
+        ]
+        if not qualifying_outcomes:
+            return None
+
+        # Prioritize issue track, then other money tracks in deterministic order
+        primary_outcome = min(
+            qualifying_outcomes,
+            key=lambda o: (0 if o.track == TRACK_PAID_ISSUE else 1, o.track)
+        )
+
+        claim = primary_outcome.claimability_status
+        claim_val = claim.value if hasattr(claim, "value") else str(claim)
+
+        fresh = primary_outcome.freshness_status
+        fresh_val = fresh.value if hasattr(fresh, "value") else str(fresh)
+
+        # Winning evidence / claim text
+        evidence_text = primary_outcome.payment_claim or self.evidence_url
+        if not evidence_text and primary_outcome.evidences:
+            for ev in primary_outcome.evidences:
+                if ev.supports_paid_claim and ev.extracted_claim:
+                    evidence_text = ev.extracted_claim
+                    break
+
+        # Recommended next action based on track & claimability
+        if primary_outcome.track == TRACK_PAID_ISSUE:
+            next_action = "analyze_repository" if claim_val == ClaimabilityStatus.CLAIMABLE.value else "monitor_task"
+        elif primary_outcome.track == TRACK_SECURITY:
+            next_action = "review_security_policy"
+        elif primary_outcome.track == TRACK_GRANT:
+            next_action = "review_grant_guidelines"
+        else:
+            next_action = "analyze_repository"
+
+        target_id = self.canonical_id or (f"issue:{self.target}" if self.entry_type == "issue" else f"repo:{self.repo_url}")
+        issue_url = self.target if self.entry_type == "issue" else self.repo_url
+
+        return DownstreamHandoffItem(
+            target_id=target_id,
+            repo=self.repo_url,
+            issue_url=issue_url,
+            amount=self.bounty_amount or primary_outcome.amount or "unknown",
+            opportunity_type=primary_outcome.track,
+            evidence=evidence_text or self.evidence_url or "Verified monetary offer",
+            claimability=claim_val,
+            freshness=fresh_val,
+            recommended_next_action=next_action,
+        )
+
 
 def target_entry_identity(entry: Union[TargetEntry, Dict[str, Any]]) -> str:
     """Phase 3B.2: primary identity for a sink record (single source of truth).
@@ -2133,10 +2218,10 @@ def target_entry_identity_keys(entry: Union[TargetEntry, Dict[str, Any]]) -> Lis
         def get(key: str, default: Any = None) -> Any:
             return getattr(entry, key, default)
 
-    canonical = (get("canonical_id") or "").strip()
-    entry_type = (get("entry_type") or "repo").strip().lower()
-    target = (get("target") or "").strip()
-    repo_url = (get("repo_url") or "").strip()
+    canonical = (get("canonical_id") or get("target_id") or "").strip()
+    entry_type = (get("entry_type") or ("issue" if get("issue_url") else "repo")).strip().lower()
+    target = (get("target") or get("issue_url") or "").strip()
+    repo_url = (get("repo_url") or get("repo") or "").strip()
 
     keys: List[str] = []
     if canonical:
@@ -2169,4 +2254,6 @@ class ScanResult(BaseModel):
     suspected_review: List[TargetEntry] = Field(default_factory=list)
     # Phase 5: lightweight per-track yield metrics (diagnostic, no analytics subsystem).
     track_metrics: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    # Phase 15: downstream agent handoff targets
+    handoff_targets: List[DownstreamHandoffItem] = Field(default_factory=list)
 

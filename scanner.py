@@ -813,6 +813,10 @@ class Scanner:
                     m["qualified"], m["qualified_unique_repositories"],
                 )
 
+        handoffs = [
+            h for e in qualified_entries
+            if (h := e.to_downstream_handoff()) is not None
+        ]
         return ScanResult(
             qualified=qualified_entries,
             total_candidates=stats["candidates"],
@@ -822,6 +826,7 @@ class Scanner:
             gatekept_count=0,
             suspected_review=self._suspected_review,
             track_metrics=track_metrics,
+            handoff_targets=handoffs,
         )
 
     def _flush_ai_queue(self, qualified_entries: List[TargetEntry], stats: dict, force: bool = False) -> None:
@@ -1640,13 +1645,23 @@ class Scanner:
         )
 
     def _safe_write_sink(self) -> None:
-        """Atomically merge and write results to target_repo.json."""
+        """Atomically merge and write results to target_repo.json and downstream handoff manifest."""
         # SAFETY CATCH #2: Pydantic V2 Alias Serialization
         # Use by_alias=True so 'target' field (alias of repo_url) is included
         entries_to_write = [t.model_dump(by_alias=True) for t in self._target_results]
 
         sink_path = Path(self._config.resolved_repo_path)
         self._atomic_write_sink(sink_path, entries_to_write)
+
+        # Phase 15 (§40) & §22: Clean downstream handoff manifest for agent execution
+        handoff_items = [
+            h.model_dump()
+            for t in self._target_results
+            if (h := t.to_downstream_handoff()) is not None
+        ]
+        if handoff_items:
+            handoff_path = sink_path.parent / (self._config.handoff_file or "handoff_manifest.json")
+            self._atomic_write_sink(handoff_path, handoff_items)
 
     def _atomic_write_sink(self, path: Path, new_data: List[dict]) -> None:
         if not new_data:
