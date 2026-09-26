@@ -16,6 +16,12 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+
+# Add repository root to sys.path for direct script and pytest execution
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from discovery import CandidateUnion, candidate_from_issue_node
 from github_client import SEARCH_PAID_ISSUES_QUERY
 from models import (

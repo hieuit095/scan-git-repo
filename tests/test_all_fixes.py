@@ -14,8 +14,12 @@ if getattr(sys.stdout, "encoding", "").lower() != "utf-8":
     except Exception:
         pass
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from dotenv import load_dotenv
-load_dotenv(".env")
+load_dotenv(REPO_ROOT / ".env")
 
 from models import (
     ScanConfig,

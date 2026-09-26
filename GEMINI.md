@@ -133,6 +133,7 @@ Every implementation phase must:
 - Report tests executed
 - Report any failures
 - Not claim success when tests were not run
+- Maintain test placement: all test files must be placed in the `tests/` directory (e.g. `tests/test_*.py`), keeping the repository root clean
 
 Prefer tests using real response shapes and deterministic fixtures.
 

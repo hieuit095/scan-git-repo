@@ -3,8 +3,10 @@ import json
 import httpx
 from datetime import datetime, timedelta, timezone
 
+from pathlib import Path
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 from dotenv import load_dotenv
-load_dotenv('.env')
+load_dotenv(_REPO_ROOT / '.env')
 
 cutoff_date = (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%d")
 

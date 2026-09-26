@@ -18,6 +18,12 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from pydantic import ValidationError
 
+
+# Add repository root to sys.path for direct script and pytest execution
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from discovery import (
     CandidateUnion,
     DiscoveryContext,

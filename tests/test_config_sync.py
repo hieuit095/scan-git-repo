@@ -1,6 +1,8 @@
 import sys, tempfile
 from pathlib import Path
-sys.path.insert(0, '.')
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import logging
 logging.disable(logging.WARNING)

@@ -1,3 +1,4 @@
+from pathlib import Path
 """
 Test Suite for Phase 2.5: Jev Contract, Evidence & Domain Hardening
 Tests Adversarial Edge Cases A through J from Phase 2.5 Specification.
@@ -16,6 +17,12 @@ if sys.platform == "win32":
         pass
 
 load_dotenv()
+
+
+# Add repository root to sys.path for direct script and pytest execution
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from models import (
     MacroTargetData,
