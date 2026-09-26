@@ -111,6 +111,39 @@ class ScanConfig(BaseModel):
     semantic_llm_model: str = Field(default_factory=lambda: os.getenv("SEMANTIC_LLM_MODEL", ""))
     semantic_llm_max_tokens: int = Field(
         default_factory=lambda: _env_int("SEMANTIC_LLM_MAX_TOKENS", 700), ge=64)
+    # Phase B: Command Code Provider API and provider separation
+    jev_provider: str = Field(
+        default_factory=lambda: (os.getenv("JEV_PROVIDER") or "openrouter").lower().strip(),
+        description="Provider for JEV semantic review: openrouter | commandcode",
+    )
+    semantic_llm_provider: str = Field(
+        default_factory=lambda: (os.getenv("SEMANTIC_LLM_PROVIDER") or "openrouter").lower().strip(),
+        description="Provider for semantic LLM escalation: openrouter | commandcode",
+    )
+    commandcode_api_key: Optional[str] = Field(
+        default_factory=lambda: os.getenv("COMMANDCODE_API_KEY") or None,
+        description="Command Code Provider API Key",
+    )
+    commandcode_base_url: str = Field(
+        default_factory=lambda: os.getenv("COMMANDCODE_BASE_URL", "https://api.commandcode.ai").strip(),
+        description="Command Code Provider API Base URL",
+    )
+    commandcode_jev_model: str = Field(
+        default_factory=lambda: os.getenv("COMMANDCODE_JEV_MODEL", "typesafe/jev").strip(),
+        description="Command Code JEV model identifier",
+    )
+    commandcode_chat_model: Optional[str] = Field(
+        default_factory=lambda: os.getenv("COMMANDCODE_CHAT_MODEL") or None,
+        description="Command Code Chat model identifier for escalation",
+    )
+
+    @field_validator("commandcode_api_key", mode="before")
+    @classmethod
+    def _strip_commandcode_api_key(cls, v: object) -> Optional[str]:
+        if v is None:
+            return None
+        raw = str(v).strip().strip('"').strip("'")
+        return raw or None
 
     @field_validator("jev_semantic_high_threshold")
     @classmethod

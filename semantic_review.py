@@ -696,7 +696,19 @@ class SemanticReviewer:
             "freshness_reason": det.freshness_reason or "",
             "winning_payment_evidence": det.payment_claim or "",
         })
-        model = f"{self.config.jev_model}|{self.config.semantic_llm_model}"
+        jev_prov = getattr(self.config, "jev_provider", "openrouter")
+        llm_prov = getattr(self.config, "semantic_llm_provider", "openrouter")
+        jev_mod = (
+            getattr(self.config, "commandcode_jev_model", "typesafe/jev")
+            if jev_prov == "commandcode"
+            else getattr(self.config, "jev_model", "~typesafe/jev-latest")
+        )
+        llm_mod = (
+            getattr(self.config, "commandcode_chat_model", "")
+            if llm_prov == "commandcode"
+            else getattr(self.config, "semantic_llm_model", "")
+        )
+        model = f"{jev_prov}:{jev_mod}|{llm_prov}:{llm_mod}"
         key = self.cache.key(packet.canonical_id, packet.text, model)
 
         cached = self.cache.get(key)

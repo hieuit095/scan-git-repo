@@ -6,13 +6,14 @@ from models import ScanConfig, MacroTargetData, AIVerdict, finalize_verdict
 from jev_analyzer import JevAnalyzer
 from minimax_analyzer import MiniMaxAnalyzer
 from openrouter_analyzer import OpenRouterAnalyzer
+from commandcode_client import CommandCodeClient
 
 logger = logging.getLogger("gitscan.orchestrator")
 
 
 class AIOrchestrator:
     """
-    Orchestrates AI analysis with multi-provider routing (TypeSafe: Jev, OpenRouter, MiniMax)
+    Orchestrates AI analysis with multi-provider routing (Command Code, TypeSafe: Jev, OpenRouter, MiniMax)
     and graceful failover. Enforces Zero-Trust deterministic verification on all provider outputs.
     """
     def __init__(self, config: ScanConfig):
@@ -20,6 +21,16 @@ class AIOrchestrator:
         self._minimax_cooldown_until: float = 0.0
 
         # Initialize analyzers based on availability
+        self.commandcode: Optional[CommandCodeClient] = None
+        if config.commandcode_api_key:
+            try:
+                self.commandcode = CommandCodeClient(
+                    api_key=config.commandcode_api_key,
+                    base_url=config.commandcode_base_url,
+                )
+            except Exception as e:
+                logger.warning("Failed to initialize CommandCodeClient: %s", e)
+
         self.jev: Optional[JevAnalyzer] = None
         self.openrouter: Optional[OpenRouterAnalyzer] = None
         if config.openrouter_api_key:
@@ -120,32 +131,61 @@ class AIOrchestrator:
     # FAILOVER  = provider A failed -> provider B (above, analyze_batch).
     # ESCALATION = JEV succeeded but stayed ambiguous -> one semantic LLM review.
 
+    # ── Phase 11 & Phase B: semantic review (Command Code / OpenRouter / JEV) ─
     def analyze_semantic_issue(self, state_text: str, questions: dict) -> Optional[dict]:
         """Primary semantic classifier: JEV decisions on a compact issue packet.
+
+        Routes according to config.jev_provider:
+          - 'commandcode': calls CommandCode Provider API (/provider/v1/systemone)
+            with automatic fallback to OpenRouter JEV if available.
+          - 'openrouter' (default): calls OpenRouter Decisions API with fallback.
 
         Returns the raw decisions payload, or None on provider failure (the
         deterministic result is then kept unchanged).
         """
-        if not self.jev:
-            return None
-        try:
-            return self.jev.analyze_semantic_state(state_text, questions)
-        except Exception as exc:
-            logger.warning("JEV semantic review unavailable: %s", exc)
-            return None
+        preferred = (self.config.jev_provider or "openrouter").lower().strip()
+
+        chain = []
+        if preferred == "commandcode":
+            if self.commandcode:
+                chain.append((
+                    "CommandCode:Jev",
+                    lambda: self.commandcode.decide_systemone(
+                        state_text, questions, model=self.config.commandcode_jev_model
+                    ),
+                ))
+            if self.jev:
+                chain.append(("OpenRouter:Jev", lambda: self.jev.analyze_semantic_state(state_text, questions)))
+        else:
+            if self.jev:
+                chain.append(("OpenRouter:Jev", lambda: self.jev.analyze_semantic_state(state_text, questions)))
+            if self.commandcode:
+                chain.append((
+                    "CommandCode:Jev",
+                    lambda: self.commandcode.decide_systemone(
+                        state_text, questions, model=self.config.commandcode_jev_model
+                    ),
+                ))
+
+        for name, fn in chain:
+            try:
+                res = fn()
+                if res is not None:
+                    return res
+            except Exception as exc:
+                logger.warning("JEV semantic review via %s unavailable: %s", name, exc)
+
+        return None
 
     def escalate_semantic_issue(self, state_text: str, max_tokens: int = 700) -> Optional[str]:
         """ONE escalation LLM call on the explicit configured model (no rotation).
 
-        Phase 11.1 §13–§15: runs ONLY when SEMANTIC_LLM_MODEL names a real model.
-        An empty model skips escalation immediately (never the free fleet), and a
-        pinned model never rotates on 429/402/404 — the scan continues closed.
+        Routes according to config.semantic_llm_provider:
+          - 'commandcode': calls CommandCode Provider API (/provider/v1/chat/completions or /messages)
+            with fallback to OpenRouter if configured.
+          - 'openrouter' (default): calls OpenRouter with fallback to CommandCode if configured.
         """
-        if not self.openrouter:
-            return None
-        model = (self.config.semantic_llm_model or "").strip()
-        if not model:
-            return None
+        preferred = (self.config.semantic_llm_provider or "openrouter").lower().strip()
         sys_prompt = (
             "You are a strict semantic extractor. Read the SOURCES and answer with JSON only: "
             '{"real_monetary_offer":0-1,"applies_to_this_issue":0-1,"currently_active":0-1,'
@@ -156,10 +196,69 @@ class AIOrchestrator:
             "the input text. Never invent money, actors, timestamps or URLs. "
             "If the text does not state a real monetary offer, use 0."
         )
-        try:
-            return self.openrouter.call_with_prompt(
-                sys_prompt, state_text, "semantic-issue", model=model, max_tokens=max_tokens,
-                allow_model_rotation=False)
-        except Exception as exc:
-            logger.warning("LLM semantic escalation unavailable: %s", exc)
-            return None
+
+        chain = []
+        if preferred == "commandcode":
+            if self.commandcode and self.config.commandcode_chat_model:
+                chain.append((
+                    "CommandCode:Chat",
+                    lambda: self.commandcode.chat_completion(
+                        state_text, system_prompt=sys_prompt,
+                        model=self.config.commandcode_chat_model, max_tokens=max_tokens,
+                    ),
+                ))
+            if self.openrouter and self.config.semantic_llm_model:
+                chain.append((
+                    "OpenRouter:Chat",
+                    lambda: self.openrouter.call_with_prompt(
+                        sys_prompt, state_text, "semantic-issue",
+                        model=self.config.semantic_llm_model, max_tokens=max_tokens,
+                        allow_model_rotation=False,
+                    ),
+                ))
+        else:
+            if self.openrouter and self.config.semantic_llm_model:
+                chain.append((
+                    "OpenRouter:Chat",
+                    lambda: self.openrouter.call_with_prompt(
+                        sys_prompt, state_text, "semantic-issue",
+                        model=self.config.semantic_llm_model, max_tokens=max_tokens,
+                        allow_model_rotation=False,
+                    ),
+                ))
+            if self.commandcode and self.config.commandcode_chat_model:
+                chain.append((
+                    "CommandCode:Chat",
+                    lambda: self.commandcode.chat_completion(
+                        state_text, system_prompt=sys_prompt,
+                        model=self.config.commandcode_chat_model, max_tokens=max_tokens,
+                    ),
+                ))
+
+        for name, fn in chain:
+            try:
+                res = fn()
+                if res is not None:
+                    return res
+            except Exception as exc:
+                logger.warning("LLM semantic escalation via %s unavailable: %s", name, exc)
+
+        return None
+
+    def probe_provider_status(self) -> Dict[str, Any]:
+        """Probe configured providers status without leaking keys."""
+        status = {
+            "jev_provider": self.config.jev_provider,
+            "semantic_llm_provider": self.config.semantic_llm_provider,
+            "openrouter_configured": bool(self.config.openrouter_api_key),
+            "commandcode_configured": bool(self.config.commandcode_api_key),
+            "commandcode_probe": None,
+        }
+        if self.commandcode:
+            status["commandcode_probe"] = self.commandcode.probe_status()
+        elif self.config.jev_provider == "commandcode" or self.config.semantic_llm_provider == "commandcode":
+            status["commandcode_probe"] = {
+                "status": "INTEGRATION_PENDING",
+                "reason": "COMMANDCODE_API_KEY not configured in environment",
+            }
+        return status

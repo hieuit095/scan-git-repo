@@ -172,6 +172,7 @@ def sanitize_config(config: ScanConfig) -> Dict[str, Any]:
     raw["github_tokens"] = [f"TOKEN_{i+1}_MASKED" for i in range(len(config.github_tokens))]
     raw["minimax_api_key"] = "***MASKED***" if config.minimax_api_key else ""
     raw["openrouter_api_key"] = "***MASKED***" if config.openrouter_api_key else ""
+    raw["commandcode_api_key"] = "***MASKED***" if config.commandcode_api_key else ""
     return raw
 
 
