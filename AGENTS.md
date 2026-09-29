@@ -1,3 +1,22 @@
+# Agent entry point
+
+Read [RULES.md](RULES.md) → [PLAN.md](PLAN.md) → [CURRENT_STATE.md](CURRENT_STATE.md),
+then the next eligible task under `tasks/`. Read PROJECT and ARCHITECTURE for scope
+and runtime ownership; verify acceptance against ACCEPTANCE_CRITERIA.
+
+Chat history is not a source of truth. Inspect the repository, callers and tests
+before editing. Work one bounded task: analyze → implement → test → fix/retest →
+verify acceptance → update CURRENT_STATE and task receipt → review diff → commit.
+Proceed to another task only within the active request and after prerequisite gates.
+For documentation-only requests, finish documentation without launching the roadmap.
+
+[RULES.md](RULES.md) is the canonical immutable rule set. The original rules below
+remain preserved; their broad reputation objective is historical context, while
+MASTER_PLAN sections 1–3 and the current registry define money-only production.
+See DECISIONS D002. Current progress belongs to CURRENT_STATE, not old phase labels.
+
+---
+
 # MASTER RULES — SCAN-GIT-REPO IMPROVEMENT PROJECT
 
 You are working on the repository:

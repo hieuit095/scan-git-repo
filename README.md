@@ -1,3 +1,10 @@
+> Current project navigation: [PROJECT](PROJECT.md) · [ARCHITECTURE](ARCHITECTURE.md)
+> · [RULES](RULES.md) · [PLAN](PLAN.md) · [CURRENT_STATE](CURRENT_STATE.md).
+> Several sections below describe historical modes and sinks. Current production
+> uses four money tracks, `target_repo.json` and a derived actionable handoff.
+> Use the linked architecture and runtime code for current behavior; legacy feature
+> descriptions do not establish acceptance or activate friendly-only discovery.
+
 # Bounty Hunter Radar
 
 > **Autonomous Zero-Trust intelligence system for discovering paid GitHub bounty issues, funded open-source ecosystems, and high-quality training-ground repositories — with a triple-sink storage architecture.**

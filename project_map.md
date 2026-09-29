@@ -1,4 +1,9 @@
-﻿# Ecosystem Due Diligence Radar — Project Map
+> Historical architecture map: portions below describe an older runtime.
+> Use [ARCHITECTURE.md](ARCHITECTURE.md) for the current code-grounded map and
+> [CURRENT_STATE.md](CURRENT_STATE.md) for evidence/status. Do not implement from
+> old removed-query, single-sink, provider or filter descriptions without checking code.
+
+# Ecosystem Due Diligence Radar — Project Map
 
 > **Version:** 5.3 (Community Vitality PR Filter + OpenRouter Free Fleet)
 > **Last Updated:** April 2026

@@ -1,3 +1,9 @@
+> Documentation navigation (2026-09-29): this file remains the detailed product
+> constitution. RULES.md consolidates immutable constraints; PLAN.md maps the
+> executable roadmap; CURRENT_STATE.md owns current evidence and task status.
+> Phase labels in sections 35–41 and 54 are historical snapshots, not present
+> completion claims. See ARCHITECTURE.md for code observed at revision 405eda4.
+
 # MASTER PROJECT PLAN
 
 ## AI Money Opportunity Discovery System

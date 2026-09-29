@@ -1,3 +1,10 @@
+> Execution index (2026-09-29): use [PLAN.md](PLAN.md),
+> [CURRENT_STATE.md](CURRENT_STATE.md) and `tasks/phase-xx.md` for current work.
+> This document preserves the detailed A–H requirements and the 2026-09-26 survey.
+> Its implementation status and test counts are historical. Later code exists;
+> implementation and live acceptance must be checked separately. Provider API
+> details below must be reverified against official documentation when executing B.
+
 # Kế hoạch hoàn thiện Paid Opportunity Radar
 
 > Mốc khảo sát: 2026-09-26, `main` tại `31198b5`. Tài liệu này là kế hoạch triển khai từ mã hiện tại, không thay thế các nguyên tắc zero-trust của `MASTER_PLAN.txt` và `AGENTS.md`.
