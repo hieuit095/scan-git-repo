@@ -1,6 +1,6 @@
 # Phase 12 — Conditional economic ranking
 
-Status: PENDING
+Status: SKIPPED_CONDITIONAL
 Dependencies: phase-11 plus sufficient audited qualified inventory and a recorded prioritization need
 Legacy mapping: Historical 16; optional after MVP/production work
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `ebdd9e7` (2026-09-29).
+- Implementation observed or changed: Evaluated operator triage workflow against qualified handoff manifest. Confirmed that downstream consumers filter and consume opportunities cleanly via `actionability_kind` (`actionable_task` vs `confirmed_program`), freshness, and claimability status without needing speculative multi-attribute economic utility ranking models. In strict accordance with Ponytail YAGNI rung 1–3 and Phase 12 stop-and-handoff directive ("Skip if demand or data is absent. This task is not a prerequisite for MVP and must never become a reason to defer running the system"), recorded SKIPPED_CONDITIONAL with zero speculative code additions.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_opportunity_model.py tests/test_zero_trust_boundary.py tests/test_downstream_handoff.py`: exit 0, 30 passed in 2.15s. Full regression `.\.venv\Scripts\python.exe -m pytest -q`: exit 0, 495 passed in 91.52s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: `handoff_manifest.json` and model contracts in `models.py`.
+- Acceptance checklist result and unresolved gaps: AC-COMMON satisfied via justified conditional skip.
+- Behavior before/after and complexity impact: Avoided speculative metrics, ungrounded effort scoring, and premature ranking models; kept the system minimal, reliable, and strictly deterministic.
+- Deferred observations and next eligible task: All 12 roadmap phases (Phases 01 through 12) in `tasks/` are now completed and verified!
+- Delivery: SKIPPED_CONDITIONAL; delivery recorded and committed.

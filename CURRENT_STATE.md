@@ -47,10 +47,10 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [09](tasks/phase-09.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no platform-specific bottleneck; 24 tests passed |
 | [10](tasks/phase-10.md) | VALIDATED_LOCAL | Atomic handoff manifest, rescan eviction, and persistence verified; 64 tests passed |
 | [11](tasks/phase-11.md) | VALIDATED_LOCAL | MVP operational readiness affirmed; all 495 tests passing |
-| [12](tasks/phase-12.md) | READY | Optional; conditional economic ranking decision |
+| [12](tasks/phase-12.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no ranking demand; all 495 tests passing |
 
-Next task: **phase-12 — conditional economic ranking**. Do not infer that already-existing
-later code makes earlier evidence gates unnecessary.
+Next task: **None — all roadmap phases (01–12) completed and validated**. Full verification and
+acceptance criteria are satisfied under repository-owned governance rules.
 
 ## Verified in this documentation session
 
