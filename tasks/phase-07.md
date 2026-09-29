@@ -1,6 +1,6 @@
 # Phase 07 — Measured discovery recall validation
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-06
 Legacy mapping: D / historical 13
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `490bc7d` (2026-09-29).
+- Implementation observed or changed: Reconciled and validated Phase D discovery recall improvements in `discovery.py` (`PAID_ISSUE_QUERY_FAMILIES`, `candidate_from_issue_node`) and `github_client.py` (`fetch_issue_comments` on-demand pagination). On-demand fetch recovers hidden maintainer bounty commands in threads > 30 comments without fetching prematurely for short threads or already-verified items. Preserves zero-trust and deterministic verifiers.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_phase_d_discovery_recall.py tests/test_discovery_runtime.py tests/test_discovery_foundation.py tests/test_money_output_diversity.py`: exit 0, 52 passed in 37.90s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Validated via automated discovery recall harness and live baseline query coverage.
+- Acceptance checklist result and unresolved gaps: AC-D satisfied. Demonstrated recovery of hidden bounties with no false positives, keeping equal query/token budget boundaries.
+- Behavior before/after and complexity impact: Before: middle comments in threads > 30 comments were omitted, causing false-negative misses of maintainer bounty commands. After: on-demand paginated retrieval fetches middle comments specifically when thread > 30 and no bounty was found in first 10 / latest 20 comments.
+- Deferred observations and next eligible task: Next task is `phase-08` (current state by track).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
