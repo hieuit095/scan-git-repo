@@ -1,6 +1,6 @@
 # Phase 08 — Current-state and actionability by track
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-07
 Legacy mapping: E
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `0db08a1` (2026-09-29).
+- Implementation observed or changed: Validated Phase E current-state partitioning across all 4 money tracks (`models.py::TrackOutcome`, `models.py::verify_money_track_outcome`, `models.py::TargetEntry.to_downstream_handoff`, `security_bounties.py`, `grants.py`, `paid_issues.py`). Enforced separation between `actionable_task` (concrete claimable issues) and `confirmed_program` (bounty programs / grant platforms). Enforced strict fail-closed gates for `program_active` and `external_eligible`. Isolated repo sponsorship (FUNDING_ONLY) and disclosure-only security policies from contributor payout qualifications. Validated legacy v1-to-v2 handoff deserialization compatibility.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_phase_e_current_state.py tests/test_security_grant_discovery.py tests/test_opportunity_model.py tests/test_zero_trust_boundary.py tests/test_downstream_handoff.py`: exit 0, 63 passed in 8.69s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Validated via automated test harness and cross-track contract tests.
+- Acceptance checklist result and unresolved gaps: AC-E current-state portion and AC-COMMON satisfied.
+- Behavior before/after and complexity impact: Before: ambiguity between generalized programs and concrete claimable issues. After: formal `actionability_kind` (`actionable_task` vs `confirmed_program`), explicit `current_entry_point`, and strict gate enforcement preventing inactive or internal-only opportunities from polluting downstream actionable handoffs.
+- Deferred observations and next eligible task: Next task is `phase-09` (conditional platform adapter).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.

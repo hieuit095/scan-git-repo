@@ -43,13 +43,13 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [05](tasks/phase-05.md) | VALIDATED_LOCAL | Offline contract gates passed; live provider entitlement documented as INTEGRATION_PENDING (quota exhausted/missing key) per protocol |
 | [06](tasks/phase-06.md) | VALIDATED_LOCAL | Evaluated 3-mode harness; fail-closed zero-trust boundary confirmed; KEEP_RULES decision affirmed; 86 tests passed |
 | [07](tasks/phase-07.md) | VALIDATED_LOCAL | On-demand intermediate comment retrieval & query families validated; 52 tests passed |
-| [08](tasks/phase-08.md) | READY | Current-source audits by track required |
-| [09](tasks/phase-09.md) | PENDING | Conditional adapter decision after measured gap review |
+| [08](tasks/phase-08.md) | VALIDATED_LOCAL | Actionability partitioning & current-state liveness gates verified; 63 tests passed |
+| [09](tasks/phase-09.md) | READY | Conditional adapter decision after measured gap review |
 | [10](tasks/phase-10.md) | PENDING | Operational acceptance required |
 | [11](tasks/phase-11.md) | PENDING | Multi-day/multi-repo readiness evidence required |
 | [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
 
-Next task: **phase-08 — current state by track**. Do not infer that already-existing
+Next task: **phase-09 — conditional platform adapter**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session
