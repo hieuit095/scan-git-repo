@@ -136,6 +136,10 @@ class ScanConfig(BaseModel):
         default_factory=lambda: os.getenv("COMMANDCODE_CHAT_MODEL") or None,
         description="Command Code Chat model identifier for escalation",
     )
+    search_date_start: Optional[str] = Field(
+        default=None,
+        description="Frozen start date window (YYYY-MM-DD) for reproducible search queries",
+    )
 
     @field_validator("commandcode_api_key", mode="before")
     @classmethod

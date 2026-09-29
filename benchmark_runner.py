@@ -359,16 +359,17 @@ class BenchmarkRunner:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         if not date_start:
-            # Deterministic frozen date window
-            date_start = "2026-03-26"
+            # Deterministic frozen date window: 2-year window (2024-09-26) matching scanner default
+            date_start = "2024-09-26"
 
         planned_queries = self.plan_queries(date_start)
 
-        # Clone config with output_dir isolation
+        # Clone config with output_dir isolation and synchronized date window
         run_config = self.base_config.model_copy(
             update={
                 "output_dir": str(output_dir),
                 "dry_run": dry_run,
+                "search_date_start": date_start,
             }
         )
 
@@ -450,6 +451,9 @@ class BenchmarkRunner:
             elif len(executed_queries) != len(planned_queries):
                 is_valid_run = False
                 invalidation_reason = f"Query mismatch: executed {len(executed_queries)} != planned {len(planned_queries)}"
+            elif sorted(executed_queries) != sorted(planned_queries):
+                is_valid_run = False
+                invalidation_reason = f"Query identity mismatch between planned ({planned_queries}) and executed ({executed_queries})"
             else:
                 is_valid_run = True
 
@@ -568,6 +572,7 @@ class BenchmarkRunner:
         num_runs: int = 3,
         base_output_dir: Optional[Path] = None,
         dry_run: bool = False,
+        date_start: Optional[str] = None,
     ) -> BenchmarkSuiteReport:
         """Run N benchmark iterations and produce a consolidated baseline audit report."""
         if base_output_dir is None:
@@ -590,6 +595,7 @@ class BenchmarkRunner:
                 run_id=run_id,
                 output_dir=run_output_dir,
                 dry_run=dry_run,
+                date_start=date_start,
             )
             all_manifests.append(manifest)
             all_audit_records.extend(audit_recs)
@@ -707,6 +713,7 @@ def main() -> None:
     parser.add_argument("--max-pages", type=int, default=1, help="Max search pages per query variant (default: 1)")
     parser.add_argument("--channels", nargs="+", default=["paid_issue"], help="Channels to execute (default: paid_issue)")
     parser.add_argument("--queries-per-channel", type=int, default=3, help="Max queries per channel (default: 3)")
+    parser.add_argument("--date-start", type=str, default="2024-09-26", help="Frozen start date window (default: 2024-09-26)")
 
     args = parser.parse_args()
 
@@ -732,6 +739,7 @@ def main() -> None:
         num_runs=args.runs,
         base_output_dir=Path(args.output_dir),
         dry_run=args.dry_run,
+        date_start=args.date_start,
     )
 
     print("\n" + "=" * 70)

@@ -570,10 +570,10 @@ class Scanner:
                 iteration += 1
                 lang, star_min, star_max = self.sharder.get_current_shard()
 
-                # Fixed 2-year window
+                # Fixed 2-year window or frozen benchmark date window
                 now = datetime.now(timezone.utc)
                 date_end = now.strftime("%Y-%m-%d")
-                date_start = (now - timedelta(days=730)).strftime("%Y-%m-%d")
+                date_start = self._config.search_date_start or (now - timedelta(days=730)).strftime("%Y-%m-%d")
 
                 logger.info(
                     "--- Iter %d/%s (Targets: %d/%d, Lang: %s, Stars: %d..%d) ---",

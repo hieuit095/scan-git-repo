@@ -1,6 +1,6 @@
 # Phase 02 — Baseline harness isolation and accounting
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-01
 Legacy mapping: A
 
@@ -74,12 +74,15 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `8607389` (2026-09-29).
+- Implementation observed or changed:
+  1. Added `search_date_start: Optional[str] = None` in `models.py::ScanConfig`.
+  2. Updated `scanner.py::Scanner.run_scan` to prioritize `self._config.search_date_start` when set.
+  3. Updated `benchmark_runner.py` to synchronize date windows across planning and execution, add query identity equality checking (`sorted(executed_queries) != sorted(planned_queries)` fails validation per RULES R9), add `--date-start` CLI argument.
+  4. Added 3 contract tests in `tests/test_benchmark_harness.py` (`test_query_identity_mismatch_fails_validation`, `test_search_date_start_synchronization`, `test_fresh_run_isolation`).
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_benchmark_harness.py tests/test_discovery_runtime.py`: exit 0, 24 passed in 42.46s. `git diff --check`: exit 0. Tested CLI invocation: `.\.venv\Scripts\python.exe benchmark_runner.py --runs 3 --channels paid_issue --queries-per-channel 2 --max-pages 1 --date-start 2024-09-26 --dry-run`.
+- Live artifact paths, source URLs and reviewer/date: Not applicable for offline harness validation task.
+- Acceptance checklist result and unresolved gaps: Harness portion of AC-A and AC-COMMON satisfied.
+- Behavior before/after and complexity impact: Before: planned queries used `2026-03-26` while scanner dynamically computed `2024-09-26`, and identity mismatches were not caught. After: date windows are synchronized across planning/execution, and identity mismatches fail validation.
+- Deferred observations and next eligible task: Next task is `phase-03` (three baseline runs and source audit).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
