@@ -36,8 +36,8 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 
 | Task | Status | Evidence / blocker |
 | --- | --- | --- |
-| [01](tasks/phase-01.md) | READY | Reconcile local artifacts and all acceptance gaps |
-| [02](tasks/phase-02.md) | PENDING | Existing harness needs production-accounting acceptance |
+| [01](tasks/phase-01.md) | VALIDATED_LOCAL | Local artifacts and all acceptance gaps reconciled; full test suite 490/490 passed |
+| [02](tasks/phase-02.md) | READY | Baseline harness isolation, query planning date sync and accounting |
 | [03](tasks/phase-03.md) | PENDING | Live runs and source audits required |
 | [04](tasks/phase-04.md) | PENDING | Provider activation gap documented below |
 | [05](tasks/phase-05.md) | PENDING | Live entitlement/model/endpoint evidence required |
@@ -49,7 +49,7 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [11](tasks/phase-11.md) | PENDING | Multi-day/multi-repo readiness evidence required |
 | [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
 
-Next task: **phase-01 — evidence inventory**. Do not infer that already-existing
+Next task: **phase-02 — baseline harness isolation and accounting**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session

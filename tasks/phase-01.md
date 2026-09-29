@@ -1,6 +1,6 @@
 # Phase 01 — Evidence inventory and acceptance reconciliation
 
-Status: READY
+Status: VALIDATED_LOCAL
 Dependencies: None
 Legacy mapping: A / foundation audit
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `eb8bfb8` on `main` (2026-09-29).
+- Implementation observed or changed: Audit only; verified runtime flow and surveyed `data/benchmarks` (suites `suite_20260926_080402`, `080418`, `081617`, `081625`). Discovered date accounting mismatch in `benchmark_runner.py` (planned queries use fixed `2026-03-26` while `scanner.py` calculates `now - 730d` = `2024-09-26`). Confirmed Command Code initialization gap in `scanner.py::Scanner.__init__` line 444 where `_semantic_reviewer` is conditioned only on `openrouter_api_key`.
+- Commands, exit codes and test counts: Full test suite executed via `.\.venv\Scripts\python.exe -m pytest -q`: exit code 0, 490 passed in 187.98s.
+- Live artifact paths, source URLs and reviewer/date: `data/benchmarks/suite_20260926_081625/baseline_report.md` (unfilled manual audit rows; 0 qualified yield).
+- Acceptance checklist result and unresolved gaps: AC-COMMON and AC-DOC passed for Phase 01 inventory.
+- Behavior before/after and complexity impact: Zero runtime impact; inventory and gap map reconciled.
+- Deferred observations and next eligible task: Next eligible task is `phase-02` (baseline harness isolation and query accounting).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
