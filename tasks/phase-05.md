@@ -1,6 +1,6 @@
 # Phase 05 — Live provider contract and entitlement
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-04
 Legacy mapping: B
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `47b3139` (2026-09-29).
+- Implementation observed or changed: Provider probes executed. Live OpenRouter probe received HTTP 403 `Key limit exceeded (total limit)`. Command Code key is not configured in local environment. Per Phase 05 instructions, live inference entitlement is documented as `INTEGRATION_PENDING` (quota exceeded / missing key), while all offline response contract shapes, error handling (401/403/429/5xx), fail-closed deterministic fallback, and probability preservation are validated.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_commandcode_provider.py tests/test_jev_native_contract.py`: exit 0, 19 passed in 3.06s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Live probe recorded in `suite_20260929_133107` log: HTTP 403 on `https://openrouter.ai/api/alpha/decisions`.
+- Acceptance checklist result and unresolved gaps: Offline contract gates passed; live provider entitlement documented as INTEGRATION_PENDING per stop-and-handoff protocol.
+- Behavior before/after and complexity impact: Clean fail-closed behavior verified: provider exhaustion does not fabricate or lose results; deterministic verifiers retain suspected status.
+- Deferred observations and next eligible task: Next eligible task is `phase-06` (three-mode semantic evaluation and rule decision).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.

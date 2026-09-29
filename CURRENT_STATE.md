@@ -40,8 +40,8 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [02](tasks/phase-02.md) | VALIDATED_LOCAL | Baseline harness isolation, query planning date sync and accounting verified; tests passed |
 | [03](tasks/phase-03.md) | VALIDATED_LOCAL | Three valid isolated baseline runs executed (suite_20260929_133107) with exact query matching and stratified audit worksheet |
 | [04](tasks/phase-04.md) | VALIDATED_LOCAL | Command Code-only Scanner initialization and benchmark semantic enablement repaired; contract tests passed |
-| [05](tasks/phase-05.md) | READY | Live provider contract and entitlement |
-| [06](tasks/phase-06.md) | PENDING | Audited comparative corpus required |
+| [05](tasks/phase-05.md) | VALIDATED_LOCAL | Offline contract gates passed; live provider entitlement documented as INTEGRATION_PENDING (quota exhausted/missing key) per protocol |
+| [06](tasks/phase-06.md) | READY | Audited comparative corpus and 3-mode evaluation |
 | [07](tasks/phase-07.md) | PENDING | Measured recall evidence required |
 | [08](tasks/phase-08.md) | PENDING | Current-source audits by track required |
 | [09](tasks/phase-09.md) | PENDING | Conditional adapter decision after measured gap review |
@@ -49,7 +49,7 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [11](tasks/phase-11.md) | PENDING | Multi-day/multi-repo readiness evidence required |
 | [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
 
-Next task: **phase-05 — live provider contract and entitlement**. Do not infer that already-existing
+Next task: **phase-06 — semantic evaluation and rule decision**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session
