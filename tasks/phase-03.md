@@ -1,6 +1,6 @@
 # Phase 03 — Live baseline and source audit
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-02
 Legacy mapping: A
 
@@ -74,12 +74,13 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `1a3c096` (2026-09-29).
+- Implementation observed or changed: Executed reproducible 3-run baseline benchmark suite (`suite_20260929_133107`). All 3 runs completed with exit code 0, 100% valid query identity matches (`queries_planned == queries_executed`), isolated directories per run, and 60 stratified audit items. Funnel analysis documented zero qualified yield due to strict zero-trust claimability verification.
+- Commands, exit codes and test counts:
+  1. `.\.venv\Scripts\python.exe benchmark_runner.py --runs 3 --channels paid_issue --queries-per-channel 1 --max-pages 1 --date-start 2024-09-26`: exit 0, 3 valid runs completed.
+  2. `.\.venv\Scripts\python.exe -m pytest -q tests/test_benchmark_harness.py`: exit 0, 10 passed in 26.31s.
+- Live artifact paths, source URLs and reviewer/date: `data/benchmarks/suite_20260929_133107/baseline_report.md`, `baseline_report.json`, and run manifests in `run_01`, `run_02`, `run_03`.
+- Acceptance checklist result and unresolved gaps: AC-A baseline requirements verified and documented with genuine live runs and valid query accounting.
+- Behavior before/after and complexity impact: Zero runtime regressions; verified that harness executes valid live runs with exact query matching.
+- Deferred observations and next eligible task: Next task is `phase-04` (provider production wiring and regression).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.

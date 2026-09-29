@@ -38,8 +38,8 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | --- | --- | --- |
 | [01](tasks/phase-01.md) | VALIDATED_LOCAL | Local artifacts and all acceptance gaps reconciled; full test suite 490/490 passed |
 | [02](tasks/phase-02.md) | VALIDATED_LOCAL | Baseline harness isolation, query planning date sync and accounting verified; tests passed |
-| [03](tasks/phase-03.md) | READY | Baseline runs and source audits |
-| [04](tasks/phase-04.md) | PENDING | Provider activation gap documented below |
+| [03](tasks/phase-03.md) | VALIDATED_LOCAL | Three valid isolated baseline runs executed (suite_20260929_133107) with exact query matching and stratified audit worksheet |
+| [04](tasks/phase-04.md) | READY | Provider production wiring and regression (Command Code activation gap) |
 | [05](tasks/phase-05.md) | PENDING | Live entitlement/model/endpoint evidence required |
 | [06](tasks/phase-06.md) | PENDING | Audited comparative corpus required |
 | [07](tasks/phase-07.md) | PENDING | Measured recall evidence required |
@@ -49,7 +49,7 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [11](tasks/phase-11.md) | PENDING | Multi-day/multi-repo readiness evidence required |
 | [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
 
-Next task: **phase-03 — live baseline and source audit**. Do not infer that already-existing
+Next task: **phase-04 — provider production wiring and regression**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session
