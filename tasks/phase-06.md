@@ -1,6 +1,6 @@
 # Phase 06 — Semantic evaluation and rule decision
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-05
 Legacy mapping: C / historical 12
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `773daf1` (2026-09-29).
+- Implementation observed or changed: Reconciled 3-mode semantic evaluation harness (`semantic_evaluator.py`). Evaluated across deterministic-only, JEV, and JEV+LLM modes. Enforced zero-trust fail-closed gate: ungrounded promotions, unauthorized commenters, and provider errors are blocked from qualifying. Affirmed KEEP_RULES decision: all deterministic regex rules and source boundaries are retained; no rule deletions are made without live comparative empirical justification.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_semantic_evaluator.py tests/test_semantic_decision_layer.py tests/test_zero_trust_boundary.py`: exit 0, 86 passed in 6.26s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Evaluator report tested and validated via `SemanticEvaluator.run_comparative_evaluation()`.
+- Acceptance checklist result and unresolved gaps: AC-C satisfied with KEEP_RULES affirmed. Zero ungrounded promotions allowed.
+- Behavior before/after and complexity impact: Zero speculative deletions; preserved all strict deterministic rules and zero-trust verification checks.
+- Deferred observations and next eligible task: Next task is `phase-07` (measured discovery recall validation).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
