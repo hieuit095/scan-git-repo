@@ -80,6 +80,9 @@ def make_test_config(**kwargs) -> ScanConfig:
         "star_range_min": 10,
         "star_range_max": 1000,
         "dry_run": True,
+        "commandcode_api_key": None,
+        "openrouter_api_key": "",
+        "minimax_api_key": "",
     }
     defaults.update(kwargs)
     return ScanConfig(**defaults)

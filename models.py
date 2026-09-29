@@ -113,27 +113,27 @@ class ScanConfig(BaseModel):
         default_factory=lambda: _env_int("SEMANTIC_LLM_MAX_TOKENS", 700), ge=64)
     # Phase B: Command Code Provider API and provider separation
     jev_provider: str = Field(
-        default_factory=lambda: (os.getenv("JEV_PROVIDER") or "openrouter").lower().strip(),
+        default="openrouter",
         description="Provider for JEV semantic review: openrouter | commandcode",
     )
     semantic_llm_provider: str = Field(
-        default_factory=lambda: (os.getenv("SEMANTIC_LLM_PROVIDER") or "openrouter").lower().strip(),
+        default="openrouter",
         description="Provider for semantic LLM escalation: openrouter | commandcode",
     )
     commandcode_api_key: Optional[str] = Field(
-        default_factory=lambda: os.getenv("COMMANDCODE_API_KEY") or None,
+        default=None,
         description="Command Code Provider API Key",
     )
     commandcode_base_url: str = Field(
-        default_factory=lambda: os.getenv("COMMANDCODE_BASE_URL", "https://api.commandcode.ai").strip(),
+        default="https://api.commandcode.ai",
         description="Command Code Provider API Base URL",
     )
     commandcode_jev_model: str = Field(
-        default_factory=lambda: os.getenv("COMMANDCODE_JEV_MODEL", "typesafe/jev").strip(),
+        default="typesafe/jev",
         description="Command Code JEV model identifier",
     )
     commandcode_chat_model: Optional[str] = Field(
-        default_factory=lambda: os.getenv("COMMANDCODE_CHAT_MODEL") or None,
+        default=None,
         description="Command Code Chat model identifier for escalation",
     )
     search_date_start: Optional[str] = Field(
@@ -253,6 +253,12 @@ class ScanConfig(BaseModel):
             "daemon_sleep_minutes": int(os.getenv("DAEMON_SLEEP_MINUTES", "15")),
             "continuous_mode": os.getenv("CONTINUOUS_MODE", "false").lower() == "true",
             "max_split_depth": int(os.getenv("MAX_SPLIT_DEPTH", "3")),
+            "jev_provider": (os.getenv("JEV_PROVIDER") or "openrouter").lower().strip(),
+            "semantic_llm_provider": (os.getenv("SEMANTIC_LLM_PROVIDER") or "openrouter").lower().strip(),
+            "commandcode_api_key": os.getenv("COMMANDCODE_API_KEY") or None,
+            "commandcode_base_url": os.getenv("COMMANDCODE_BASE_URL", "https://api.commandcode.ai").strip(),
+            "commandcode_jev_model": os.getenv("COMMANDCODE_JEV_MODEL", "typesafe/jev").strip(),
+            "commandcode_chat_model": os.getenv("COMMANDCODE_CHAT_MODEL") or None,
         }
         merged = {k: v for k, v in env_map.items()}
         for k, v in cli_overrides.items():

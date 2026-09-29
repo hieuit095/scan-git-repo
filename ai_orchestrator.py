@@ -60,21 +60,26 @@ class AIOrchestrator:
 
         # Decide primary and fallbacks list
         chain = []
-        if preferred == "jev":
+        is_cmdc_jev = (getattr(self.config, "jev_provider", "") or "").lower().strip() == "commandcode" and self.commandcode
+
+        if preferred in ("jev", "commandcode"):
+            if is_cmdc_jev: chain.append(("CommandCode:Jev", self._analyze_batch_commandcode))
             if self.jev: chain.append(("TypeSafe:Jev", self.jev.analyze_batch))
             if self.openrouter: chain.append(("OpenRouter", self.openrouter.analyze_batch))
             if self.minimax and now >= self._minimax_cooldown_until: chain.append(("MiniMax", self.minimax.analyze_batch))
         elif preferred == "openrouter":
             if self.openrouter: chain.append(("OpenRouter", self.openrouter.analyze_batch))
+            if is_cmdc_jev: chain.append(("CommandCode:Jev", self._analyze_batch_commandcode))
             if self.jev: chain.append(("TypeSafe:Jev", self.jev.analyze_batch))
             if self.minimax and now >= self._minimax_cooldown_until: chain.append(("MiniMax", self.minimax.analyze_batch))
         else: # minimax
             if self.minimax and now >= self._minimax_cooldown_until: chain.append(("MiniMax", self.minimax.analyze_batch))
+            if is_cmdc_jev: chain.append(("CommandCode:Jev", self._analyze_batch_commandcode))
             if self.jev: chain.append(("TypeSafe:Jev", self.jev.analyze_batch))
             if self.openrouter: chain.append(("OpenRouter", self.openrouter.analyze_batch))
 
         if not chain:
-            logger.critical("❌ No AI analyzer configured or available (check OPENROUTER_API_KEY / MINIMAX_API_KEY).")
+            logger.critical("❌ No AI analyzer configured or available (check COMMANDCODE_API_KEY / OPENROUTER_API_KEY / MINIMAX_API_KEY).")
             return []
 
         # Attempt in order
@@ -126,6 +131,49 @@ class AIOrchestrator:
         if last_exc:
             raise last_exc
         return []
+
+    def _analyze_batch_commandcode(self, targets: List[MacroTargetData]) -> List[AIVerdict]:
+        """Call Command Code SystemOne (typesafe/jev) for batch repository analysis."""
+        from jev_analyzer import (
+            _build_target_state,
+            _get_decision_questions,
+            parse_jev_signals,
+            evaluate_signals_to_verdict,
+        )
+
+        verdicts: List[AIVerdict] = []
+        questions = _get_decision_questions()
+        model = getattr(self.config, "commandcode_jev_model", "typesafe/jev") or "typesafe/jev"
+
+        for target in targets:
+            state_text = _build_target_state(target)
+            try:
+                data = self.commandcode.decide_systemone(state_text, questions, model=model)
+                signals = parse_jev_signals(data)
+                verdict = evaluate_signals_to_verdict(target, signals, state_text)
+                verdicts.append(verdict)
+            except Exception as exc:
+                logger.error("CommandCode Jev evaluation failed for %s: %s", target.repo_url, exc)
+                verdicts.append(AIVerdict(
+                    ref_id=target.ref_id,
+                    target_url=target.repo_url,
+                    entry_type="repo",
+                    verification_status="SUSPECTED",
+                    language=target.language or "unknown",
+                    funding_scale="unknown",
+                    payout_platform="unknown",
+                    evidence_url="",
+                    legitimacy_score=1,
+                    friendliness_score=5,
+                    roi_summary="Error",
+                    reasoning=f"CommandCode JEV error: {exc}",
+                    priority_score="Standard Recon",
+                    repo_summary=target.description or "",
+                    opportunity_types=[],
+                    evidences=[],
+                    requires_deep_review=True,
+                ))
+        return verdicts
 
     # ── Phase 11: semantic ESCALATION (distinct from provider FAILOVER) ───────
     # FAILOVER  = provider A failed -> provider B (above, analyze_batch).

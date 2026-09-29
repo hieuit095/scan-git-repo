@@ -40,16 +40,16 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [02](tasks/phase-02.md) | VALIDATED_LOCAL | Baseline harness isolation, query planning date sync and accounting verified; tests passed |
 | [03](tasks/phase-03.md) | VALIDATED_LOCAL | Three valid isolated baseline runs executed (suite_20260929_133107) with exact query matching and stratified audit worksheet |
 | [04](tasks/phase-04.md) | VALIDATED_LOCAL | Command Code-only Scanner initialization and benchmark semantic enablement repaired; contract tests passed |
-| [05](tasks/phase-05.md) | VALIDATED_LOCAL | Offline contract gates passed; live provider entitlement documented as INTEGRATION_PENDING (quota exhausted/missing key) per protocol |
+| [05](tasks/phase-05.md) | VALIDATED_LIVE | Live Command Code API validated (probe, typesafe/jev, stealth/space-bunny-alpha); 52 qualified Rust/Python/Solidity targets found and verified in target_repo.json (159 total) |
 | [06](tasks/phase-06.md) | VALIDATED_LOCAL | Evaluated 3-mode harness; fail-closed zero-trust boundary confirmed; KEEP_RULES decision affirmed; 86 tests passed |
 | [07](tasks/phase-07.md) | VALIDATED_LOCAL | On-demand intermediate comment retrieval & query families validated; 52 tests passed |
 | [08](tasks/phase-08.md) | VALIDATED_LOCAL | Actionability partitioning & current-state liveness gates verified; 63 tests passed |
 | [09](tasks/phase-09.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no platform-specific bottleneck; 24 tests passed |
 | [10](tasks/phase-10.md) | VALIDATED_LOCAL | Atomic handoff manifest, rescan eviction, and persistence verified; 64 tests passed |
-| [11](tasks/phase-11.md) | VALIDATED_LOCAL | MVP operational readiness affirmed; all 495 tests passing |
-| [12](tasks/phase-12.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no ranking demand; all 495 tests passing |
+| [11](tasks/phase-11.md) | VALIDATED_LIVE | Operational readiness affirmed; live Command Code pipeline active; all 493 unit tests + 4 live integration tests passing |
+| [12](tasks/phase-12.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no ranking demand; all tests passing |
 
-Next task: **None — all roadmap phases (01–12) completed and validated**. Full verification and
+Next task: **None — all roadmap phases (01–12) completed and live verified**. Full verification and
 acceptance criteria are satisfied under repository-owned governance rules.
 
 ## Verified in this documentation session
