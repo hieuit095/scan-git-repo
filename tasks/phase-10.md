@@ -1,6 +1,6 @@
 # Phase 10 — Handoff and operational acceptance
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-09 COMPLETE/VALIDATED_LOCAL with delivery requirements resolved, or SKIPPED_CONDITIONAL
 Legacy mapping: G / historical 15
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `c4adc1b` (2026-09-29).
+- Implementation observed or changed: Validated atomic handoff manifest updates (`scanner.py::_atomic_update_handoff_manifest`, `scanner.py::_safe_write_sink`, `models.py::TargetEntry.to_downstream_handoff`, `models.py::DownstreamHandoffItem`). Enforced multi-cycle eviction of disqualified/stale opportunities while retaining full scan state history in `target_repo.json`. Validated zero-mock empty handoff manifest generation and downstream consumer fixture partitioning between actionable tasks and confirmed programs.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_downstream_handoff.py tests/test_paid_issue_persistence.py tests/test_multitrack_isolation.py tests/test_money_only_runtime.py`: exit 0, 64 passed in 11.77s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Validated via isolated multi-cycle tests and consumer handoff schema fixtures.
+- Acceptance checklist result and unresolved gaps: AC-G and AC-COMMON satisfied. No duplication or data loss across repeated runs; clean atomic write boundaries.
+- Behavior before/after and complexity impact: Resilient atomic handoff persistence ensured without external database or queue dependencies.
+- Deferred observations and next eligible task: Next task is `phase-11` (MVP and production evidence review).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
