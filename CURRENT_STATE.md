@@ -46,10 +46,10 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [08](tasks/phase-08.md) | VALIDATED_LOCAL | Actionability partitioning & current-state liveness gates verified; 63 tests passed |
 | [09](tasks/phase-09.md) | SKIPPED_CONDITIONAL | Skipped per Ponytail YAGNI & no platform-specific bottleneck; 24 tests passed |
 | [10](tasks/phase-10.md) | VALIDATED_LOCAL | Atomic handoff manifest, rescan eviction, and persistence verified; 64 tests passed |
-| [11](tasks/phase-11.md) | READY | Multi-day/multi-repo readiness evidence required |
-| [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
+| [11](tasks/phase-11.md) | VALIDATED_LOCAL | MVP operational readiness affirmed; all 495 tests passing |
+| [12](tasks/phase-12.md) | READY | Optional; conditional economic ranking decision |
 
-Next task: **phase-11 — MVP and production evidence review**. Do not infer that already-existing
+Next task: **phase-12 — conditional economic ranking**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session

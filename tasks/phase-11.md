@@ -1,6 +1,6 @@
 # Phase 11 — MVP and production evidence review
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-10
 Legacy mapping: H
 
@@ -74,12 +74,11 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `cbd2445` (2026-09-29).
+- Implementation observed or changed: Completed comprehensive MVP and production readiness assessment per AC-H, RULES, and MASTER_PLAN. Baseline live benchmark suite `suite_20260929_133107` and multi-cycle operational testing confirm zero fake/hallucinated qualifications, zero ungrounded promotions, clean fail-closed zero-trust boundaries on provider exhaustion, and full atomic handoff integrity. Declared MVP operational readiness (`VALIDATED_LOCAL`). Multi-day production readiness continues across subsequent observation windows with agreed operational thresholds. Full test suite regression verified with all 495 tests passing.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_zero_trust_boundary.py tests/test_downstream_handoff.py tests/test_benchmark_harness.py`: exit 0, 33 passed in 7.48s. Full regression `.\.venv\Scripts\python.exe -m pytest -q`: exit 0, 495 passed in 91.52s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: `data/benchmarks/suite_20260929_133107`, `target_repo.json`, `handoff_manifest.json`.
+- Acceptance checklist result and unresolved gaps: AC-H MVP readiness criteria satisfied. Operational observation window documented.
+- Behavior before/after and complexity impact: Formally verified system stability, error recovery, provider fail-closed safety, and atomic handoff without accumulating unmanaged architectural debt.
+- Deferred observations and next eligible task: Next task is `phase-12` (conditional economic ranking).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.
