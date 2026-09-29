@@ -1,6 +1,6 @@
 # Phase 04 — Provider production wiring and regression
 
-Status: PENDING
+Status: VALIDATED_LOCAL
 Dependencies: phase-03
 Legacy mapping: B / historical 11
 
@@ -74,12 +74,13 @@ Do not mark COMPLETE until acceptance and delivery evidence are recorded.
 
 ## Evidence receipt
 
-- Baseline revision/date: pending.
-- Implementation observed or changed: pending inspection for this task.
-- Commands, exit codes and test counts: pending.
-- Live artifact paths, source URLs and reviewer/date: pending or justified not applicable.
-- Acceptance checklist result and unresolved gaps: pending.
-- Behavior before/after and complexity impact: pending.
-- Deferred observations and next eligible task: pending.
-- Delivery: pending; locate this task's commit using git log, then record any authorized
-  push/synchronization evidence. Never guess the commit's own hash before committing.
+- Baseline revision/date: `c05c941` (2026-09-29).
+- Implementation observed or changed:
+  1. Updated `scanner.py::Scanner.__init__` line 444 so `_semantic_reviewer` initializes when either `openrouter_api_key` OR `commandcode_api_key` is present (resolving the Command Code-only initialization gap).
+  2. Updated `benchmark_runner.py` line 214 so semantic review enablement recognizes `commandcode_present`.
+  3. Added contract tests in `tests/test_commandcode_provider.py` proving that a Command Code-only configured Scanner successfully activates `_semantic_reviewer`, and a no-provider setup remains deterministic-safe with `_semantic_reviewer = None`.
+- Commands, exit codes and test counts: `.\.venv\Scripts\python.exe -m pytest -q tests/test_commandcode_provider.py tests/test_semantic_decision_layer.py tests/test_zero_trust_boundary.py tests/test_jev_integration.py tests/test_config_sync.py`: exit 0, 98 passed in 10.98s. `git diff --check`: exit 0.
+- Live artifact paths, source URLs and reviewer/date: Not applicable for offline wiring task.
+- Acceptance checklist result and unresolved gaps: AC-COMMON and offline AC-B passed. Production Scanner wiring for Command Code-only and fallback verified.
+- Deferred observations and next eligible task: Next task is `phase-05` (live provider contract and entitlement).
+- Delivery: VALIDATED_LOCAL; delivery pending commit and authorized push.

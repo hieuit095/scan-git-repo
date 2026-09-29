@@ -39,8 +39,8 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [01](tasks/phase-01.md) | VALIDATED_LOCAL | Local artifacts and all acceptance gaps reconciled; full test suite 490/490 passed |
 | [02](tasks/phase-02.md) | VALIDATED_LOCAL | Baseline harness isolation, query planning date sync and accounting verified; tests passed |
 | [03](tasks/phase-03.md) | VALIDATED_LOCAL | Three valid isolated baseline runs executed (suite_20260929_133107) with exact query matching and stratified audit worksheet |
-| [04](tasks/phase-04.md) | READY | Provider production wiring and regression (Command Code activation gap) |
-| [05](tasks/phase-05.md) | PENDING | Live entitlement/model/endpoint evidence required |
+| [04](tasks/phase-04.md) | VALIDATED_LOCAL | Command Code-only Scanner initialization and benchmark semantic enablement repaired; contract tests passed |
+| [05](tasks/phase-05.md) | READY | Live provider contract and entitlement |
 | [06](tasks/phase-06.md) | PENDING | Audited comparative corpus required |
 | [07](tasks/phase-07.md) | PENDING | Measured recall evidence required |
 | [08](tasks/phase-08.md) | PENDING | Current-source audits by track required |
@@ -49,7 +49,7 @@ exhaustively inspected. Product acceptance remains unverified, not disproven.
 | [11](tasks/phase-11.md) | PENDING | Multi-day/multi-repo readiness evidence required |
 | [12](tasks/phase-12.md) | PENDING | Optional; no established ranking demand |
 
-Next task: **phase-04 — provider production wiring and regression**. Do not infer that already-existing
+Next task: **phase-05 — live provider contract and entitlement**. Do not infer that already-existing
 later code makes earlier evidence gates unnecessary.
 
 ## Verified in this documentation session
@@ -76,11 +76,10 @@ MASTER_PLAN section 29; local documentation delivery is tracked separately.
 
 ## Deferred observations
 
-1. `scanner.py::Scanner.__init__` gates SemanticReviewer on an OpenRouter key,
-   so Command Code-only credentials do not activate this branch. Task 04 owns a
-   reproduction, production-path regression and minimal fix.
-2. `benchmark_runner.py` defaults semantic enablement from OpenRouter presence.
-   Tasks 02/04 must verify configuration parity before provider comparisons.
+1. [RESOLVED in Phase 04] `scanner.py::Scanner.__init__` now activates `_semantic_reviewer`
+   when either `openrouter_api_key` or `commandcode_api_key` is present.
+2. [RESOLVED in Phase 04] `benchmark_runner.py` defaults semantic review enablement
+   from either `openrouter_present` or `commandcode_present`.
 3. README and project_map contain old triple/single-sink and friendliness narratives;
    navigation notices now point to current architecture. Full operator-documentation
    cleanup belongs to task 10 and must follow verified runtime behavior.

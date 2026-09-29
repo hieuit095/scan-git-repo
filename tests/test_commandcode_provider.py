@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -334,4 +335,43 @@ def test_fail_closed_python_gate_with_commandcode_high_confidence():
 
     # Deterministic verifier must FAIL CLOSED to verified == False
     assert verified is False
+
+
+def test_scanner_initialization_with_commandcode_only_enables_semantic_review():
+    """Verify Phase 04 / Phase B: Command Code-only config activates SemanticReviewer in Scanner."""
+    from scanner import Scanner
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gitscan_scanner_cc_"))
+    try:
+        cfg = ScanConfig(
+            github_tokens=["test_token_123"],
+            openrouter_api_key="",
+            commandcode_api_key="cc_secret_test_key",
+            target_languages=["python"],
+            semantic_review_enabled=True,
+            output_dir=str(tmp_dir),
+        )
+        scanner = Scanner(cfg)
+        assert scanner._semantic_reviewer is not None
+        assert scanner.ai_orchestrator.commandcode is not None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_scanner_initialization_without_provider_keeps_semantic_reviewer_none():
+    """Verify that no-provider config keeps SemanticReviewer as None (pure deterministic-safe)."""
+    from scanner import Scanner
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gitscan_scanner_noprov_"))
+    try:
+        cfg = ScanConfig(
+            github_tokens=["test_token_123"],
+            openrouter_api_key="",
+            commandcode_api_key=None,
+            target_languages=["python"],
+            semantic_review_enabled=True,
+            output_dir=str(tmp_dir),
+        )
+        scanner = Scanner(cfg)
+        assert scanner._semantic_reviewer is None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 

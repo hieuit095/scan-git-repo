@@ -211,7 +211,10 @@ class BenchmarkRunner:
                 min_qualified_repos=10,
                 max_repos=20,
                 max_iterations=1,
-                semantic_review_enabled=self.credentials_status["openrouter_present"],
+                semantic_review_enabled=bool(
+                    self.credentials_status["openrouter_present"]
+                    or self.credentials_status.get("commandcode_present", False)
+                ),
                 semantic_llm_enabled=False,  # Single-pass Jev for deterministic baseline
             )
 

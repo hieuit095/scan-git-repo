@@ -437,11 +437,13 @@ class Scanner:
         self._start_time: float = time.time()
         self._last_flush_time: float = time.time()
 
-        # Phase 11: semantic review (JEV primary, one optional LLM escalation).
+        # Phase 11 / Phase B: semantic review (JEV primary, one optional LLM escalation).
         # Constructed from config only; provider absence keeps it a no-op, so
         # disabling semantic review reproduces Phase 10 behaviour exactly.
+        # Phase 04 / Phase B: activates if OpenRouter OR Command Code credentials exist.
         self._semantic_reviewer: Optional[SemanticReviewer] = None
-        if self._config.semantic_review_enabled and self._config.openrouter_api_key:
+        has_semantic_key = bool(self._config.openrouter_api_key or self._config.commandcode_api_key)
+        if self._config.semantic_review_enabled and has_semantic_key:
             self._semantic_reviewer = SemanticReviewer(
                 self._config,
                 jev_call=self.ai_orchestrator.analyze_semantic_issue,
